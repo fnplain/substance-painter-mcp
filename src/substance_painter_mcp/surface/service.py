@@ -116,6 +116,8 @@ class Session:
                     name = spec[5:]
                     if name in ("ambient_occlusion", "curvature", "thickness", "height", "opacity") and v.ndim == 2:
                         v = v[:, 0]
+                    if name == "ambient_occlusion":
+                        self.baked_health.setdefault("ambient_occlusion", {})[key] = self._seam_health(key, img)
                     if name == "world_space_normals" and v.ndim == 2:
                         self.baked_health.setdefault("world_space_normals", {})[key] = self._normal_check(at, v)
                     if name == "position" and v.ndim == 2:
@@ -134,6 +136,22 @@ class Session:
                              "curvature from Painter now drive the offline dirt / cavity / ao / curvature previews")
         if self.preview and "basecolor" in self.painter:
             out["compare"] = self.compare()
+        return out
+
+    def _seam_health(self, key, img) -> dict:
+        """Share of smooth UV-seam edges where a baked map jumps. Painter's generators that
+        read the map (dirt, ambient occlusion, cavity) carry every jump into the paint."""
+        from . import verify as V
+
+        g = img if img.ndim == 2 else img[..., 0]
+        r = V.seams(self.mesh, {key: np.asarray(g, np.float32)}, threshold=0.12, atlases=self.atlases, per_edge=True)
+        d = np.asarray(r["per_edge"]["edge_diff"]) if isinstance(r.get("per_edge"), dict) else np.asarray(r["edge_diff"])
+        share = float((d > 0.12).mean()) if len(d) else 0.0
+        out = {"seam_edges": int(len(d)), "breaks": int((d > 0.12).sum()), "share": round(share, 3),
+               "agrees": bool(share <= 0.05)}
+        if not out["agrees"]:
+            out["meaning"] = ("the baked map jumps across UV seams: masks that read it are painted from the "
+                              "engine's own seam-continuous occlusion instead of Painter's generator")
         return out
 
     def _normal_check(self, at, rgb) -> dict:
@@ -582,6 +600,13 @@ def compile_native(session: Session, doc: dict, scene: dict, out_dir: str | None
         avoid.add("facing")
         notes.append({"facing": "painted as a bitmap", "why": "Painter's baked world-space normals differ from the "
                       "smooth surface", "measured": bad})
+    bad = {k: v for k, v in session.baked_health.get("ambient_occlusion", {}).items() if not v["agrees"]}
+    if bad:
+        ops = [o for o in ("cavity", "ao", "dirt") if o not in (doc.get("native_terms") or [])]
+        avoid.update(ops)
+        if ops:
+            notes.append({"terms": ops, "now": "painted as bitmaps from the engine's occlusion",
+                          "why": "Painter's baked ambient occlusion jumps across UV seams", "measured": bad})
     for L in doc.get("layers", []):
         L = dict(L)
         L["mask"] = session._resolve(L.get("mask", "all"))
