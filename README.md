@@ -215,6 +215,7 @@ The bridge binds to loopback only. It executes arbitrary Python inside Painter b
 | `painter_export_engine` | Packed export for Unreal, Unity URP / HDRP, Godot or glTF, with the written files verified |
 | `painter_batch` | Several ops in one round trip, one undo step, one texture recompute |
 | `painter_undo` | Undo / redo history steps |
+| `painter_history` | List recent history entries and the undo cursor |
 | `painter_list_ops` / `painter_call` / `painter_exec` | Escape hatches |
 
 The surface engine (paint by description, offline views, reference pictures, read-back of

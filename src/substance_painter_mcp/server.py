@@ -1302,6 +1302,13 @@ def painter_undo(steps: int = 1, redo: bool = False) -> str:
 
 
 @mcp.tool()
+def painter_history(limit: int = 20) -> str:
+    """The last history entries in Painter (newest last) and the undo cursor, to see what a
+    painter_undo would revert before calling it."""
+    return _call("history.list", {"limit": limit})
+
+
+@mcp.tool()
 def painter_export_engine(profile: str, out_dir: str, size: int | None = None,
                           texture_sets_json: str | list[Any] | None = None, file_format: str = "png",
                           dry_run: bool = False) -> str:

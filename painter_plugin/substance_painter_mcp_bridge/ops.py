@@ -1171,32 +1171,122 @@ def _history_action(which: str) -> Any:
                              else QtGui.QKeySequence.StandardKey.Redo)
     seen = []
     by_text = None
-    for act in spui.get_main_window().findChildren(QtGui.QAction):
-        text = str(act.text()).replace("&", "").strip()
-        if not text:
+    try:
+        from shiboken6 import isValid
+    except ImportError:  # pragma: no cover
+        def isValid(_obj):
+            return True
+    from PySide6 import QtWidgets
+
+    mw = spui.get_main_window()
+    # confirmed live (12.x): Undo/Redo are owned by the Edit menu, not children of the main
+    # window, and the text carries the step name ("Undo Claude: build ...").
+    # Painter deletes and recreates menu actions, so every access to a wrapper may raise.
+    pool = []
+    for m in mw.findChildren(QtWidgets.QMenu):
+        try:
+            if isValid(m):
+                pool.extend(m.actions())
+        except RuntimeError:
             continue
-        if act.shortcut() == std and which in text.lower():
-            return act
-        if text.lower() == which or text.lower().startswith(which + " "):
-            by_text = by_text or act
-        if act.shortcut().toString():
-            seen.append(f"{text} [{act.shortcut().toString()}]")
+    try:
+        pool.extend(mw.findChildren(QtGui.QAction))
+    except RuntimeError:
+        pass
+    for act in pool:
+        try:
+            if not isValid(act):
+                continue
+            text = str(act.text()).replace("&", "").strip()
+            if not text:
+                continue
+            key = act.shortcut()
+            low = text.lower()
+            if key == std and which in low:
+                return act
+            if low == which or low.startswith(which + " "):
+                by_text = by_text or act
+            if key.toString():
+                seen.append(f"{text} [{key.toString()}]")
+        except RuntimeError:
+            continue
     if by_text is not None:
         return by_text
     raise OpError(f"Could not find Painter's {which} action. Actions with shortcuts: {seen[:40]}", kind="unsupported")
+
+
+def _undo_stack() -> Any:
+    """Painter's real QUndoStack, reached through the History panel's QUndoView.
+
+    Confirmed live (12.x): the main window owns one QUndoView whose ``stack()`` is the project
+    history; ``undo()``/``redo()``/``text(i)`` work from the plugin thread. Returns None if a
+    future build hides it, and the callers fall back to the Edit menu action.
+    """
+    from PySide6 import QtWidgets
+
+    try:
+        from shiboken6 import isValid
+    except ImportError:  # pragma: no cover
+        def isValid(_obj):
+            return True
+    for view in spui.get_main_window().findChildren(QtWidgets.QUndoView):
+        try:
+            if not isValid(view):
+                continue
+            stack = view.stack()
+            if stack is None and view.group() is not None:
+                stack = view.group().activeStack()
+            if stack is not None:
+                return stack
+        except RuntimeError:
+            continue
+    return None
 
 
 def _history(which: str, params: dict[str, Any]) -> dict[str, Any]:
     _require_project()
     steps = max(1, min(int(params.get("steps", 1)), 50))
     done = 0
+    names = []
+    stack = _undo_stack()
     for _ in range(steps):
+        if stack is not None:
+            if not (stack.canUndo() if which == "undo" else stack.canRedo()):
+                break
+            names.append(str(stack.undoText() if which == "undo" else stack.redoText()))
+            stack.undo() if which == "undo" else stack.redo()
+            done += 1
+            continue
         act = _history_action(which)
-        if not act.isEnabled():
+        try:
+            if not act.isEnabled():
+                break
+            name = str(act.text()).replace("&", "").strip()
+        except RuntimeError:
             break
-        act.trigger()
+        try:
+            act.trigger()
+        except RuntimeError:
+            pass  # the action is rebuilt while the step is applied
+        names.append(name)
         done += 1
-    return {which: done, "requested": steps, "note": "" if done == steps else f"nothing more to {which}"}
+    return {which: done, "requested": steps, "steps": names,
+            "via": "undo_stack" if stack is not None else "menu_action",
+            "note": "" if done == steps else f"nothing more to {which}"}
+
+
+@op("history.list")
+def history_list(params: dict[str, Any]) -> dict[str, Any]:
+    """The last ``limit`` history entries, newest last, and where the cursor is."""
+    _require_project()
+    stack = _undo_stack()
+    if stack is None:
+        raise OpError("Painter's undo stack is not reachable in this build", kind="unsupported")
+    limit = max(1, min(int(params.get("limit", 20)), 200))
+    count, index = stack.count(), stack.index()
+    first = max(0, count - limit)
+    return {"count": count, "index": index, "can_undo": stack.canUndo(), "can_redo": stack.canRedo(),
+            "entries": [{"i": i, "text": str(stack.text(i)), "applied": i < index} for i in range(first, count)]}
 
 
 @op("history.undo")

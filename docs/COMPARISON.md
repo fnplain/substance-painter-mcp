@@ -44,7 +44,7 @@ All of them wrap Painter's Python API. None paints: MrReverso's README says so d
 |---|---|---|
 | One undo step and one recompute per operation | MCP Pro, vvvssfffg | paint documents, native builds, line masks and `painter_batch` run inside `ScopedModification` |
 | Batch several calls in one round trip | MCP Pro | `painter_batch`, with `$0.uid` references between calls |
-| Undo / redo | MCP Pro | `painter_undo` (triggers Painter's own Edit menu action; the Python API has no undo call) |
+| Undo / redo | MCP Pro | `painter_undo`, `painter_history` (Painter's own QUndoStack, reached through the History panel; the Python API has no undo call) |
 | Engine export profiles with verification | vvvssfffg, MrReverso, MCP Pro | `painter_export_engine`: unreal, unity_urp, unity_hdrp, godot, gltf; reports missing files and omitted channels |
 | Per-channel capture without the window | MrReverso | `painter_surface_readback` + `painter_surface_view(mode="painter", channel=...)`, from any labelled view |
 
@@ -76,6 +76,5 @@ and `painter_batch` reach every bridge op, and `painter_exec` reaches the whole 
   ends that do not meet. Hand-traced or section-plane lines are still better.
 * Offline generator previews (edge wear, dirt) approximate Painter's; exact only after
   `painter_surface_build` and a read-back.
-* The read-back, batch, undo and engine-profile ops were written against the documented API
-  and tested offline with stand-in data; see `docs/api-findings.md` for what has and has not
-  been confirmed in a running Painter.
+* The read-back, batch, undo and engine-profile ops are confirmed in a running Painter 12.x
+  on one project; `docs/api-findings.md` lists the few names still unconfirmed.
