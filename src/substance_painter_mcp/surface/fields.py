@@ -287,7 +287,7 @@ def halfspace_v(at: Atlas, dom, origin, normal, feather: float = 0.0):
     s = (_take(at, at.P, dom) - np.asarray(origin, np.float32)) @ n.astype(np.float32)
     if feather > 0:
         return np.clip(s / feather + 0.5, 0, 1).astype(np.float32)
-    return _aa(s, _take(at, at.TEX, dom))
+    return _aa(s, _take(at, at.TEXC, dom))
 
 
 def box_v(at: Atlas, dom, lo, hi, feather: float = 0.0):

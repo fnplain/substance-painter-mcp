@@ -62,9 +62,18 @@ def seam_edges(mesh: Mesh, weld: float | None = None):
     return mesh._seams
 
 
-def seams(mesh: Mesh, masks: dict[str, str], samples: int = 5, inset: float = 0.25, res: int | None = None,
-          threshold: float = 0.5, max_crease: float = 50.0, atlases: dict | None = None):
+def seams(mesh: Mesh, masks: dict, samples: int = 5, inset: float = 0.25, res: int | None = None,
+          threshold: float = 0.5, max_crease: float = 50.0, atlases: dict | None = None,
+          per_edge: bool = False):
     """Sample each UV-seam edge from both sides (``inset`` texels inside each triangle).
+
+    Each side is read twice: on the edge itself (bilinear over the island and its gutter,
+    what the renderer shows there) and ``inset`` texels in. The inset samples are ``2 * inset`` texels apart on the surface, so a line running along
+    or obliquely across a seam differs between them by its own slope. Each side is also
+    sampled one texel further in; that within-side change is the allowance, and only the
+    difference beyond it counts as a break (``diff``). Without it, crisp thin lines near
+    seams read as dozens of breaks that Painter does not show.
+    ``masks`` values are file paths or float arrays (H, W) in 0..1.
     Seams on creases sharper than ``max_crease`` degrees are skipped: paint may legitimately
     stop at a hard edge (e.g. a wing's top skin line does not wrap onto the bottom skin).
 
@@ -73,7 +82,7 @@ def seams(mesh: Mesh, masks: dict[str, str], samples: int = 5, inset: float = 0.
     resolve that spot at this resolution. They are counted as ``unresolved_seam_edges``."""
     from .atlas import face_tiles
 
-    imgs = {k: _load(v) for k, v in masks.items()}
+    imgs = {k: (_load(v) if isinstance(v, str) else np.asarray(v, np.float32)) for k, v in masks.items()}
     f0, f1, uv0, uv1, p = seam_edges(mesh)
     flat = np.einsum("ij,ij->i", mesh.F_normal[f0], mesh.F_normal[f1]) > np.cos(np.radians(max_crease))
     f0, f1, uv0, uv1, p = f0[flat], f1[flat], uv0[flat], uv1[flat], p[flat]
@@ -92,13 +101,15 @@ def seams(mesh: Mesh, masks: dict[str, str], samples: int = 5, inset: float = 0.
             u = int(name.rsplit(".", 1)[1]) - 1001
             tile = (u % 10, u // 10)
         targets.append((name, img, mesh.mat_id(mat), tile, at))
-    vals, ok = [], np.ones((len(f0), samples), bool)
+    vals, slope, edge, ok = [], [], [], np.ones((len(f0), samples), bool)
     for f, uv in ((f0, uv0), (f1, uv1)):
         pts = uv[:, None, 0] + (uv[:, None, 1] - uv[:, None, 0]) * t[None, :, None]     # (E,S,2)
         c = mesh.tri_uv[f].mean(1)[:, None, :]
         d = c - pts
         d /= np.maximum(np.linalg.norm(d, axis=2, keepdims=True), 1e-12)
         v = np.zeros(pts.shape[:2], np.float32)
+        g = np.zeros(pts.shape[:2], np.float32)
+        v0 = np.zeros(pts.shape[:2], np.float32)
         mats = mesh.F_mat[f]
         for name, img, mid, tile, at in targets:
             sel = mats == mid
@@ -110,6 +121,10 @@ def seams(mesh: Mesh, masks: dict[str, str], samples: int = 5, inset: float = 0.
             q = pts[sel] + d[sel] * (inset / (res or R))
             q = q - np.floor(mesh.tri_uv[f[sel]].mean(1))[:, None, :]           # wrap into the 0..1 tile
             v[sel] = _bilinear(img, q.reshape(-1, 2)).reshape(-1, samples)
+            q2 = q + d[sel] * (1.0 / (res or R))
+            g[sel] = np.abs(_bilinear(img, q2.reshape(-1, 2)).reshape(-1, samples) - v[sel])
+            q0 = pts[sel] - np.floor(mesh.tri_uv[f[sel]].mean(1))[:, None, :]
+            v0[sel] = _bilinear(img, q0.reshape(-1, 2)).reshape(-1, samples)
             if at is not None:
                 x = np.clip((q[..., 0] * R).astype(int), 0, R - 1)
                 y = np.clip(((1 - q[..., 1]) * R).astype(int), 0, R - 1)
@@ -118,7 +133,13 @@ def seams(mesh: Mesh, masks: dict[str, str], samples: int = 5, inset: float = 0.
                 far = ~(np.linalg.norm(pos - P3[sel], axis=-1) <= 2.0 * np.minimum(tex, 1e30))
                 ok[sel] &= ~far
         vals.append(v)
-    diff = np.abs(vals[0] - vals[1]) * ok
+        slope.append(g)
+        edge.append(v0)
+    # 2 * inset texels apart: allow that much of the steeper side's own slope. A crisp
+    # boundary lying on the seam itself passes the inset test badly but reads the same on
+    # the edge (where the renderer blends texels and gutter), so a break must show in both.
+    allow = 2 * inset * np.maximum(slope[0], slope[1])
+    diff = np.minimum(np.maximum(np.abs(vals[0] - vals[1]) - allow, 0), np.abs(edge[0] - edge[1])) * ok
     worst = diff.max(1)
     badi = np.nonzero(worst > threshold)[0]
     badi = badi[np.argsort(-worst[badi])]
@@ -131,6 +152,8 @@ def seams(mesh: Mesh, masks: dict[str, str], samples: int = 5, inset: float = 0.
     painted = (np.maximum(vals[0], vals[1]).max(1) > threshold)
     out = {"seam_edges": int(len(f0)), "painted_seam_edges": int(painted.sum()), "breaks": int(len(badi)),
            "worst": rows}
+    if per_edge:   # judged seam edges: their 3D midpoints and the break size of each
+        out["edge_mid"], out["edge_diff"] = p.mean(1), worst
     if atlases is not None:
         out["unresolved_seam_edges"] = int((painted & ~ok.all(1)).sum())
     return out

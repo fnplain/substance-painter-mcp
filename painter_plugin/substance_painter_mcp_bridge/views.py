@@ -19,7 +19,7 @@ import zlib
 from typing import Any
 
 from . import meshindex as mi
-from . import native
+from . import native, pixels
 from . import visibility as vis
 
 try:  # keep views across module reloads
@@ -314,14 +314,13 @@ def render_mesh(view: dict, mode: str = "shaded", idx=None):
 def _visible_parts(view: dict, ids, idx, step: int = 3, min_px: int = 60) -> list[dict]:
     """Per part: visible pixel count and a label anchor (from the id buffer)."""
     W, H = ids.width(), ids.height()
-    bpl = ids.bytesPerLine()
-    buf = bytes(ids.constBits())[: bpl * H]
+    buf, bpl = pixels.rgb_bytes(ids)
     acc: dict[str, list] = {}
     for y in range(0, H, step):
         row = y * bpl
         for x in range(0, W, step):
-            o = row + x * 4
-            bb, gg, rr = buf[o], buf[o + 1], buf[o + 2]
+            o = row + x * 3
+            rr, gg, bb = buf[o], buf[o + 1], buf[o + 2]
             if rr == 255 and gg == 255 and bb == 255:
                 continue
             t = (rr << 16) | (gg << 8) | bb
@@ -432,18 +431,16 @@ def _wait_idle(max_s: float = 20.0) -> None:
 def occlusion(img, ids, step: int = 4) -> float:
     """Share of 'empty' pixels (no mesh in the id buffer) that are not
     viewport background: high means another window covered the viewport."""
-    W, H = ids.width(), ids.height()
-    bpl_i, bpl_c = ids.bytesPerLine(), img.bytesPerLine()
-    bi = bytes(ids.constBits())[: bpl_i * H]
-    bc = bytes(img.constBits())[: bpl_c * H]
-    bg = []
+    W, H = min(ids.width(), img.width()), min(ids.height(), img.height())
+    bi, bpl_i = pixels.rgb_bytes(ids)
+    bc, bpl_c = pixels.rgb_bytes(img)
     empty = []
     for y in range(int(H * 0.06), int(H * 0.94), step):
         for x in range(int(W * 0.03), int(W * 0.97), step):
-            o = y * bpl_i + x * 4
+            o = y * bpl_i + x * 3
             if bi[o] == 255 and bi[o + 1] == 255 and bi[o + 2] == 255:
-                q = y * bpl_c + x * 4
-                empty.append((bc[q], bc[q + 1], bc[q + 2]))
+                q = y * bpl_c + x * 3
+                empty.append((bc[q + 2], bc[q + 1], bc[q]))
     if not empty:
         return 0.0
     # background is the most common colour among empty pixels
@@ -944,9 +941,7 @@ def _visible_tris(view: dict, idx) -> tuple[Any, set]:
     key = view["id"]
     if key not in _IDCACHE:
         _img, ids = render_mesh(view, "shaded", idx)
-        W, H = ids.width(), ids.height()
-        bpl = ids.bytesPerLine()
-        buf = bytes(ids.constBits())[: bpl * H]
+        buf, bpl = pixels.rgb_bytes(ids)
         _IDCACHE.clear()
         _IDCACHE[key] = (ids, buf, bpl)
     return _IDCACHE[key]
@@ -975,8 +970,8 @@ def fills_from_view(view_id: str, polygons: list, value: float = 1.0, feather_px
         for y in range(br.top(), br.bottom() + 1):
             row = y * bpl
             for x in range(br.left(), br.right() + 1):
-                o = row + x * 4
-                b, g, r = buf[o], buf[o + 1], buf[o + 2]
+                o = row + x * 3
+                r, g, b = buf[o], buf[o + 1], buf[o + 2]
                 if r == 255 and g == 255 and b == 255:
                     continue
                 cand.add((r << 16) | (g << 8) | b)
