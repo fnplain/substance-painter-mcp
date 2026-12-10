@@ -642,12 +642,14 @@ def compile_native(session: Session, doc: dict, scene: dict, out_dir: str | None
         notes.append({"facing": "painted as a bitmap", "why": "Painter's baked world-space normals differ from the "
                       "smooth surface", "measured": bad})
     bad = {k: v for k, v in session.baked_health.get("ambient_occlusion", {}).items() if not v["agrees"]}
-    if bad:
-        ops = [o for o in ("cavity", "ao", "dirt") if o not in (doc.get("native_terms") or [])]
-        avoid.update(ops)
-        if ops:
-            notes.append({"terms": ops, "now": "painted as bitmaps from the engine's occlusion",
-                          "why": "Painter's baked ambient occlusion jumps across UV seams", "measured": bad})
+    if bad and not avoid & {"cavity", "ao", "dirt"}:
+        # Not switched automatically: tried live on the F.3, the engine's 32-direction occlusion
+        # removes the seam jumps (10 to 0 strong breaks) but terraces and loses Painter's grunge,
+        # which looks worse than the faint jumps. It is the caller's choice until that improves.
+        notes.append({"warning": "Painter's baked ambient occlusion jumps across UV seams; dirt, cavity and ao "
+                      "generators carry those jumps", "measured": bad,
+                      "option": 'add "bitmap_terms": ["cavity", "ao", "dirt"] to paint them from the engine\'s '
+                                "seam-continuous occlusion (coarser), or rebake ambient occlusion in Painter"})
     for L in doc.get("layers", []):
         L = dict(L)
         L["mask"] = session._resolve(L.get("mask", "all"))
