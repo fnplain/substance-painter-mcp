@@ -47,27 +47,31 @@ All of them wrap Painter's Python API. None paints: MrReverso's README says so d
 | Undo / redo | MCP Pro | `painter_undo`, `painter_history` (Painter's own QUndoStack, reached through the History panel; the Python API has no undo call) |
 | Engine export profiles with verification | vvvssfffg, MrReverso, MCP Pro | `painter_export_engine`: unreal, unity_urp, unity_hdrp, godot, gltf; reports missing files and omitted channels |
 | Per-channel capture without the window | MrReverso | `painter_surface_readback` + `painter_surface_view(mode="painter", channel=...)`, from any labelled view |
+| Dry run and rollback | vvvssfffg | `painter_batch`: all or nothing by default; `dry_run` runs the calls, reports what changed in the layer stacks, then undoes them |
+| Snapshot and diff of the layer stack | vvvssfffg, MCP Pro | `layers.snapshot` op and `"changes"` in `painter_batch` (nodes added, removed, changed, moved) |
+| Bake preflight | vvvssfffg, MCP Pro | `painter_bake_preflight`: high-poly / cage files, the file URL trap, enabled bakers, plus UV checks from the mesh (no UV area, stacked islands, tile borders, uneven density) |
+| Channel and texture-set management | MCP Pro | `painter_texture_sets`, `painter_set_channel`, `painter_set_resolution` |
+| Project QA | MCP Pro | `painter_audit`: default names, hidden and empty layers, duplicate names, unused project resources. No naming-rule or budget configuration |
+| Refusing bad parameters | (none listed) | ops reject parameters they do not read, with the accepted names |
 
 ## What others have and we still lack
 
 Listed by how much it would matter for an LLM texturing an asset, most useful first.
 
-1. **Dry-run and rollback for arbitrary ops** (vvvssfffg). We have undo and a dry run for
-   engine export only.
-2. **Bake preflight** (vvvssfffg, MCP Pro): checks for missing high-poly, cage, UV problems
-   before a long bake. We report UV overlaps at load, nothing bake specific.
-3. **Channel and texture-set management** (MCP Pro): add / remove channels, change bit depth,
-   resize texture sets, UV tile masks. Reachable only through `painter_call` / `painter_exec`.
-4. **Display, shader, environment and symmetry settings** (MCP Pro, Navelol).
-5. **Project QA** (MCP Pro): naming rules, texture budgets, unused resources.
-6. **Instance layers, compare-mask and colour-selection effects** (vvvssfffg, MCP Pro).
-7. **Sandboxed code execution and filesystem allowlists** (Navelol, vvvssfffg). Our
+1. **Display, shader, environment and symmetry settings** (MCP Pro, Navelol).
+2. **Instance layers, compare-mask and colour-selection effects** (vvvssfffg, MCP Pro).
+3. **UV tile masks and per-tile resolution** (MCP Pro).
+4. **Sandboxed code execution and filesystem allowlists** (Navelol, vvvssfffg). Our
    `painter_exec` runs anything; acceptable for a single-user private setup, not for sharing.
-8. **Remote scripting transport with no plugin install** (MCP Pro, vvvssfffg). We need the
+5. **Workflow record and replay, configurable naming and budget rules** (MCP Pro).
+6. **Remote scripting transport with no plugin install** (MCP Pro, vvvssfffg). We need the
    plugin because stroke injection and viewport access need to live inside Painter's Qt loop.
-9. **macOS / Linux testing.** Only verified on Windows with Painter 12.2.
+7. **Deleting unused project resources.** Nobody can: Painter exposes no API for it. Repaints
+   leave replaced mask images in the .spp; `painter_audit` counts them and File > Clean
+   removes them.
+8. **macOS / Linux testing.** Only verified on Windows with Painter 12.2.
 
-Raw count of thin API wrappers (215 vs our 51) is not on this list on purpose: `painter_call`
+Raw count of thin API wrappers (215 vs our 57) is not on this list on purpose: `painter_call`
 and `painter_batch` reach every bridge op, and `painter_exec` reaches the whole Python API.
 
 ## Known weak spots of ours

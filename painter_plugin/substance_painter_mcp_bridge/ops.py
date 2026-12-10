@@ -23,7 +23,7 @@ import substance_painter.textureset as textureset
 import substance_painter.ui as spui
 
 from . import marshal
-from . import exportcfg, scope
+from . import exportcfg, review, scope
 from .registry import OpError, dispatch, op, op_names, require
 
 # ---------------------------------------------------------------------------
@@ -1137,12 +1137,46 @@ def export_profile(params: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _all_trees() -> dict[str, list[dict[str, Any]]]:
+    """Deep layer trees of every stack, keyed "texture set" (or "texture set/stack")."""
+    out: dict[str, list[dict[str, Any]]] = {}
+    for ts in textureset.all_texture_sets():
+        name = str(_try(ts.name) or ts)
+        stacks = _try(ts.all_stacks) or []
+        for st in stacks:
+            key = name if len(stacks) == 1 else f"{name}/{_try(st.name) or len(out)}"
+            out[key] = [marshal.node(n, deep=True) for n in layerstack.get_root_layer_nodes(st)]
+    return out
+
+
+def _undo_to(index: int) -> bool:
+    """Undo until Painter's history cursor is back at ``index``. False if history is unreachable."""
+    stack = _undo_stack()
+    if stack is None or index is None:
+        return False
+    guard = 0
+    while stack.index() > index and stack.canUndo() and guard < 200:
+        stack.undo()
+        guard += 1
+    return stack.index() <= index
+
+
 @op("bridge.batch")
 def bridge_batch(params: dict[str, Any]) -> dict[str, Any]:
     """Run several ops in one round trip, as one undo step with one texture recompute.
     ``calls``: [{"op", "params"}]; a string "$<i>.<field>" in params is replaced by a field
-    of an earlier call's result (e.g. "$0.uid"). Stops at the first failure."""
+    of an earlier call's result (e.g. "$0.uid").
+
+    All or nothing: if a call fails, the calls before it are undone (``rollback``: false keeps
+    them). ``dry_run``: run everything, report the results and what changed in the layer
+    stacks, then undo it all. ``diff``: report what changed without undoing."""
     calls = require(params, "calls")
+    dry = bool(params.get("dry_run"))
+    rollback = bool(params.get("rollback", True))
+    want_diff = dry or bool(params.get("diff"))
+    hist = _undo_stack() if project.is_open() else None
+    start = hist.index() if hist is not None else None
+    before = review.flatten(_all_trees()) if want_diff and project.is_open() else None
     results: list[Any] = []
     failure = None
     with scope.modification(params.get("name", "Claude: batch"), params.get("scoped", True)) as one:
@@ -1152,15 +1186,148 @@ def bridge_batch(params: dict[str, Any]) -> dict[str, Any]:
                 if name == "bridge.batch":
                     raise OpError("batches cannot be nested", kind="bad_params")
                 results.append(dispatch(name, exportcfg.substitute(call.get("params") or {}, results)))
-            except Exception as exc:  # noqa: BLE001 - report which call failed, keep earlier results
+            except Exception as exc:  # noqa: BLE001 - report which call failed
                 failure = {"failed_at": i, "op": call.get("op") if isinstance(call, dict) else None,
                            "error": str(exc), "not_run": len(calls) - i - 1}
                 break
     out: dict[str, Any] = {"results": results, "single_undo_step": bool(one)}
+    if before is not None:
+        out["changes"] = review.diff(before, review.flatten(_all_trees()))
     if failure:
         out.update(failure)
-        out["hint"] = "earlier calls were applied; history.undo reverts them" if results else ""
+    if dry or (failure and rollback and results):
+        undone = _undo_to(start)
+        out["dry_run" if dry else "rolled_back"] = undone
+        if not undone:
+            out["hint"] = ("could not undo automatically (history not reachable): the calls that ran are "
+                           "still applied; undo in Painter")
+        elif dry:
+            out["hint"] = "nothing was kept: uids of nodes created in a dry run are no longer valid"
+    elif failure and results:
+        out["hint"] = "earlier calls were kept (rollback off); history.undo reverts them"
     return out
+
+
+@op("layers.snapshot")
+def layers_snapshot(params: dict[str, Any]) -> dict[str, Any]:
+    """Flat summary of every node in every stack ({uid: name, type, path, ...}), for diffing.
+    With ``against`` (an earlier snapshot's "nodes"), returns what changed since."""
+    _require_project()
+    now = review.flatten(_all_trees())
+    if params.get("against") is not None:
+        before = {int(k): v for k, v in params["against"].items()}
+        return {"changes": review.diff(before, now), "nodes": now}
+    return {"nodes": now, "count": len(now)}
+
+
+# ---------------------------------------------------------------------------
+# bake preflight, texture sets and channels, project audit
+# ---------------------------------------------------------------------------
+
+
+@op("baking.preflight")
+def baking_preflight(params: dict[str, Any]) -> dict[str, Any]:
+    """Check bake settings before a bake: high-poly and cage files exist and are file URLs,
+    a baker is enabled, distances are sane; lists the maps already baked."""
+    _require_project()
+    info = _texture_set_info([params["texture_set"]] if params.get("texture_set") else None)
+    reports = []
+    for ts in textureset.all_texture_sets():
+        name = str(_try(ts.name) or ts)
+        if name not in info:
+            continue
+        bake_params = baking.BakingParameters.from_texture_set(ts)
+        enabled = [str(marshal.value(u)).split(".")[-1] for u in (_try(bake_params.get_enabled_bakers) or [])]
+        reports.append(review.preflight(name, marshal.properties(bake_params.common()), enabled,
+                                        info[name]["mesh_maps"], lambda p: Path(p).is_file()))
+    return {"ok": all(r["ok"] for r in reports), "texture_sets": reports}
+
+
+def _channel_info(stack: Any) -> list[dict[str, Any]]:
+    out = []
+    for ch_type, ch in (_try(stack.all_channels) or {}).items():
+        out.append({"channel": getattr(ch_type, "name", str(ch_type)),
+                    "format": marshal.value(_try(ch.format)), "bit_depth": _try(ch.bit_depth),
+                    "label": _try(ch.label), "is_color": _try(ch.is_color)})
+    return out
+
+
+@op("textureset.list")
+def textureset_list(params: dict[str, Any]) -> dict[str, Any]:
+    """Texture sets with resolution, channels (type, format, bit depth), UV tiles, mesh names
+    and which mesh maps are baked."""
+    _require_project()
+    info = _texture_set_info()
+    out = []
+    for ts in textureset.all_texture_sets():
+        name = str(_try(ts.name) or ts)
+        res = _try(ts.get_resolution)
+        stacks = _try(ts.all_stacks) or []
+        out.append({"name": name,
+                    "resolution": [getattr(res, "width", None), getattr(res, "height", None)],
+                    "stacks": [{"name": _try(st.name), "channels": _channel_info(st)} for st in stacks],
+                    "uv_tiles": len(_try(ts.all_uv_tiles) or []) if _try(ts.has_uv_tiles) else 0,
+                    "meshes": list(_try(ts.all_mesh_names) or []),
+                    "baked_mesh_maps": info.get(name, {}).get("mesh_maps", [])})
+    return {"texture_sets": out}
+
+
+@op("textureset.set_channel")
+def textureset_set_channel(params: dict[str, Any]) -> dict[str, Any]:
+    """Add, change or remove a channel. ``channel``: BaseColor, Height, Roughness, Metallic,
+    Normal, Opacity, Emissive, AO, User0.. ; ``format``: sRGB8, L8, RGB8, L16, RGB16, L16F,
+    RGB16F, L32F, RGB32F (required to add or change); ``remove``: true to delete the channel."""
+    _require_project()
+    stack = _stack(params.get("texture_set"), params.get("stack_name"))
+    ch_type = _enum_member(textureset.ChannelType, require(params, "channel"), "channel type")
+    has = bool(_try(lambda: stack.has_channel(ch_type)))
+    if params.get("remove"):
+        if not has:
+            return {"removed": False, "note": "the texture set has no such channel"}
+        stack.remove_channel(ch_type)
+        return {"removed": True, "channels": _channel_info(stack)}
+    fmt = _enum_member(textureset.ChannelFormat, require(params, "format"), "channel format")
+    label = params.get("label")
+    if has:
+        stack.edit_channel(ch_type, fmt, label)
+    else:
+        stack.add_channel(ch_type, fmt, label)
+    return {"added": not has, "edited": has, "channels": _channel_info(stack)}
+
+
+@op("textureset.set_resolution")
+def textureset_set_resolution(params: dict[str, Any]) -> dict[str, Any]:
+    """Set a texture set's resolution (powers of two, 128 to 8192; non-square as [w, h])."""
+    _require_project()
+    ts = _texture_set(params.get("texture_set"))
+    size = require(params, "size")
+    w, h = (size if isinstance(size, (list, tuple)) else (size, size))
+    for v in (w, h):
+        if int(v) not in (128, 256, 512, 1024, 2048, 4096, 8192):
+            raise OpError(f"Resolution {v} is not a power of two between 128 and 8192.", kind="bad_params")
+    ts.set_resolution(textureset.Resolution(int(w), int(h)))
+    res = ts.get_resolution()
+    return {"texture_set": str(_try(ts.name) or ts), "resolution": [res.width, res.height]}
+
+
+@op("project.audit")
+def project_audit(params: dict[str, Any]) -> dict[str, Any]:
+    """Tidy-up report: default-named, hidden, zero-opacity layers, empty groups, duplicate
+    names, project resources no layer uses (including replaced mask images from this tool)."""
+    _require_project()
+
+    def urls(getter: Any) -> list[str]:
+        return [str(_try(r.url) or r) for r in (_try(getter) or [])]
+
+    report = review.audit(_all_trees(), urls(resource.list_project_resources),
+                          urls(getattr(resource, "list_layer_stack_resources", lambda: [])))
+    if not hasattr(resource, "list_layer_stack_resources"):
+        report.pop("unused_project_resources", None)
+        report.pop("unused_mask_images_from_this_tool", None)
+        report["note"] = "this Painter version cannot list the resources layers use"
+    report["texture_sets"] = {n: {"resolution": i["size"], "channels": len(i["channels"]),
+                                  "baked_mesh_maps": i["mesh_maps"]} for n, i in _texture_set_info().items()}
+    return report
 
 
 def _history_action(which: str) -> Any:

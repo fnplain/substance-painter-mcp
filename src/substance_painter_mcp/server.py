@@ -1272,7 +1272,8 @@ def painter_surface_readback(maps_json: str | list[Any] | None = None, size: int
 
 
 @mcp.tool()
-def painter_batch(calls_json: str | list[Any], name: str = "Claude: batch") -> str:
+def painter_batch(calls_json: str | list[Any], name: str = "Claude: batch", dry_run: bool = False,
+                  rollback: bool = True, diff: bool = False) -> str:
     """Run several bridge ops in ONE round trip, as ONE undo step with ONE texture recompute.
 
     Much faster than separate calls when building or editing several layers, and the person
@@ -1284,14 +1285,19 @@ def painter_batch(calls_json: str | list[Any], name: str = "Claude: batch") -> s
             call's result, e.g. insert a fill then mask it:
             [{"op": "layers.insert_fill", "params": {"name": "Rust"}},
              {"op": "layers.add_mask", "params": {"uid": "$0.uid", "background": "Black"}}]
-            Stops at the first failing call and reports it; earlier calls stay applied.
+            Stops at the first failing call and reports it.
         name: label of the undo entry in Painter's history.
+        dry_run: run everything, return the results and "changes" (layer-stack nodes added,
+            removed, changed), then undo it all. Use it to try a risky edit safely.
+        rollback: all or nothing (default): if a call fails, the calls before it are undone.
+        diff: return "changes" for a real run too.
     """
     try:
         calls = _json_arg(calls_json, "calls_json")
     except ValueError as exc:
         return json.dumps({"error": str(exc)})
-    return _call("bridge.batch", {"calls": calls, "name": name}, timeout=600)
+    return _call("bridge.batch", {"calls": calls, "name": name, "dry_run": dry_run, "rollback": rollback,
+                                  "diff": diff}, timeout=600)
 
 
 @mcp.tool()
@@ -1338,6 +1344,87 @@ def painter_export_engine(profile: str, out_dir: str, size: int | None = None,
     if sets:
         params["texture_sets"] = sets
     return _call("export.profile", params, timeout=1800)
+
+
+@mcp.tool()
+def painter_bake_preflight(texture_set: str | None = None) -> str:
+    """CHECK BEFORE BAKING. Catches what makes a bake silently useless: a high-poly path
+    that is missing or not a file:/// URL (Painter reports success and bakes nothing), no
+    baker enabled, a missing cage file, zero ray distances. Also lists maps already baked.
+
+    If the surface engine is loaded (painter_surface_load) the mesh's UVs are checked too:
+    faces with no UV area, stacked islands, faces across a tile border, uneven texel density,
+    wasted UV space. "ok": false means fix the listed problems first.
+    """
+    out, err = _call_raw("baking.preflight", {"texture_set": texture_set} if texture_set else {}, timeout=60)
+    if out is None:
+        return err
+    try:
+        S = _surface()
+        if S.mesh is not None:
+            from .surface.verify import uv_report
+
+            out["uv"] = uv_report(S.mesh, S.atlases)
+        else:
+            out["uv"] = "not checked: call painter_surface_load first"
+    except Exception as exc:  # noqa: BLE001
+        out["uv"] = f"not checked: {exc}"
+    return json.dumps(out, indent=2, default=str)
+
+
+@mcp.tool()
+def painter_texture_sets() -> str:
+    """Texture sets: resolution, channels (type, format, bit depth), UV tiles, mesh names
+    and the mesh maps that are baked."""
+    return _call("textureset.list", {})
+
+
+@mcp.tool()
+def painter_set_channel(channel: str, channel_format: str | None = None, remove: bool = False,
+                        texture_set: str | None = None, label: str | None = None) -> str:
+    """Add, change or remove a channel of a texture set.
+
+    Args:
+        channel: BaseColor, Height, Roughness, Metallic, Normal, Opacity, Emissive, AO,
+            Specularlevel, Displacement, User0 .. (an unknown name returns the valid ones).
+        channel_format: required to add or change: sRGB8 (colour), L8 / L16 / L16F / L32F
+            (greyscale), RGB8 / RGB16 / RGB16F / RGB32F. E.g. Emissive sRGB8, Opacity L8,
+            Height L16F.
+        remove: delete the channel (its painted content in every layer is lost; undoable).
+        texture_set: defaults to the first texture set.
+    """
+    params: dict[str, Any] = {"channel": channel}
+    if remove:
+        params["remove"] = True
+    elif not channel_format:
+        return json.dumps({"error": "channel_format is required to add or change a channel"})
+    else:
+        params["format"] = channel_format
+    if texture_set:
+        params["texture_set"] = texture_set
+    if label:
+        params["label"] = label
+    return _call("textureset.set_channel", params)
+
+
+@mcp.tool()
+def painter_set_resolution(size: int, texture_set: str | None = None) -> str:
+    """Set a texture set's resolution (128 .. 8192, power of two). Procedural layers and
+    this tool's masks are resolution independent; after changing it call painter_surface_load
+    again so new masks are compiled at the new size."""
+    params: dict[str, Any] = {"size": size}
+    if texture_set:
+        params["texture_set"] = texture_set
+    return _call("textureset.set_resolution", params)
+
+
+@mcp.tool()
+def painter_audit() -> str:
+    """Tidy-up report before hand-off or export: default-named layers ("Fill layer 3"),
+    hidden and zero-opacity layers, empty groups, duplicate names, project resources no
+    layer uses (including mask images replaced by repaints, which bloat the .spp), and per
+    texture set the resolution, channel count and baked maps."""
+    return _call("project.audit", {}, timeout=120)
 
 
 @mcp.tool()
