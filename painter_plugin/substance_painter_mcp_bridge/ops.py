@@ -296,6 +296,12 @@ def project_create(params: dict[str, Any]) -> dict[str, Any]:
         settings.default_texture_resolution = int(params["default_texture_resolution"])
     if "import_cameras" in params:
         settings.import_cameras = bool(params["import_cameras"])
+    if "project_workflow" in params:
+        # Default (no UDIM), UVTile (one texture set per material holding its tiles) or
+        # TextureSetPerUVTile (legacy). Only settable when the project is created.
+        settings.project_workflow = _enum_member(
+            project.ProjectWorkflow, params["project_workflow"], "project workflow"
+        )
 
     project.create(
         mesh_file_path=mesh,

@@ -220,3 +220,18 @@ def test_openpbr_channel_names_map_to_export_names():
     assert X.doc_map_name("BaseMetalness") == "metallic"
     assert X.doc_map_name("EmissionColor") == "emissive"
     assert X.doc_map_name("BaseColor") == "basecolor"
+
+
+def test_preview_blends_colour_in_linear_light_like_painter(tmp_path):
+    from substance_painter_mcp.surface import compose as C
+
+    s = _session(tmp_path)
+    doc = {"layers": [{"name": "black", "fill": {"basecolor": "#000000", "roughness": 0.0}, "mask": "all"},
+                      {"name": "half", "fill": {"basecolor": "#ffffff", "roughness": 1.0},
+                       "mask": {"scale": ["all", 0.5]}}]}
+    res = s.compile(doc, str(tmp_path / "o"))
+    at = s.atlases["M"]
+    v = s.preview["M"].reshape(-1, 4)[at.vflat][at.INS]
+    assert np.allclose(v[:, :3], C.linear_to_srgb(0.5), atol=0.01)      # 0.735, not 0.5
+    rough = C.flatten(res, s.atlases, channel="roughness")["M"].reshape(-1, 3)[at.vflat][at.INS]
+    assert np.allclose(rough, 0.5, atol=0.01)                            # data channels as is

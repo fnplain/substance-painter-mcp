@@ -90,6 +90,7 @@ def painter_create_project(
     default_texture_resolution: int | None = None,
     normal_map_format: str | None = None,
     import_cameras: bool | None = None,
+    project_workflow: str | None = None,
 ) -> str:
     """Create a project from a mesh.
 
@@ -99,6 +100,9 @@ def painter_create_project(
         default_texture_resolution: Texture set resolution in pixels, e.g. 4096.
         normal_map_format: "OpenGL" or "DirectX".
         import_cameras: Import cameras from the mesh file.
+        project_workflow: "UVTile" for a UDIM mesh (one texture set per material holding its
+            UV tiles; the surface engine paints each tile), "Default" otherwise. Can only be
+            chosen at creation.
     """
     params: dict[str, Any] = {"mesh_file_path": mesh_file_path}
     if template_file_path:
@@ -109,6 +113,8 @@ def painter_create_project(
         params["normal_map_format"] = normal_map_format
     if import_cameras is not None:
         params["import_cameras"] = import_cameras
+    if project_workflow:
+        params["project_workflow"] = project_workflow
     created = _call("project.create", params)
     if '"error"' in created:
         return created
