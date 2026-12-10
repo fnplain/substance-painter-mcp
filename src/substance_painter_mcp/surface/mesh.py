@@ -16,6 +16,17 @@ class Mesh:
         self.F_normal = fn / np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-12)
 
     @property
+    def diag(self) -> float:
+        """Bounding-box diagonal: the mesh's own length scale (models range from 7 cm toy cars
+        to 30 m aircraft, so tolerances are relative to this, never absolute)."""
+        if getattr(self, "_diag", None) is None:
+            self._diag = float(np.linalg.norm(self.V.max(0) - self.V.min(0))) if len(self.V) else 1.0
+        return max(self._diag, 1e-12)
+
+    def weld_tol(self, weld=None) -> float:
+        return float(weld) if weld else 1e-6 * self.diag
+
+    @property
     def tri_pos(self):
         return self.V[self.F_v]  # (F,3,3)
 

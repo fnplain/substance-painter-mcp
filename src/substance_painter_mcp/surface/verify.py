@@ -28,11 +28,12 @@ def _bilinear(img, uv):
             img[y0 + 1, x0] * (1 - fx) * fy + img[y0 + 1, x0 + 1] * fx * fy)
 
 
-def seam_edges(mesh: Mesh, weld: float = 1e-3):
+def seam_edges(mesh: Mesh, weld: float | None = None):
     """Arrays for every pair of triangles sharing a 3D edge whose UVs (or texture set) differ:
     f0, f1 (F,), uv0, uv1 (F,2,2) edge endpoints in each triangle's UVs (same 3D order), p (F,2,3)."""
     if getattr(mesh, "_seams", None) is not None:
         return mesh._seams
+    weld = mesh.weld_tol(weld)
     key = np.round(mesh.V / weld).astype(np.int64)
     _, wid = np.unique(key, axis=0, return_inverse=True)
     wid = wid.reshape(-1)

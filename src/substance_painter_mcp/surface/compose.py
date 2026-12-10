@@ -41,12 +41,60 @@ from __future__ import annotations
 import json
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
 from . import edges as E
 from . import fields as F
 from .atlas import Atlas
+
+
+_TS_POOL = ThreadPoolExecutor(4)
+
+
+class _LRU:
+    """Byte-bounded LRU of numpy arrays (thread-safe enough for our use)."""
+
+    def __init__(self, budget):
+        from collections import OrderedDict
+        import threading
+
+        self.d, self.budget, self.size, self.lock = OrderedDict(), budget, 0, threading.Lock()
+
+    def get(self, k):
+        with self.lock:
+            v = self.d.get(k)
+            if v is not None:
+                self.d.move_to_end(k)
+            return v
+
+    def put(self, k, v):
+        nb = sum(x.nbytes for x in v) if isinstance(v, tuple) else v.nbytes
+        with self.lock:
+            if k in self.d:
+                return
+            self.d[k] = v
+            self.size += nb
+            while self.size > self.budget and len(self.d) > 1:
+                _, old = self.d.popitem(last=False)
+                self.size -= sum(x.nbytes for x in old) if isinstance(old, tuple) else old.nbytes
+
+
+# results of expensive leaf terms, keyed by (atlas, term, texel subset): an edit that only
+# changes cheap terms or levels re-uses the curve distances and noise of the last build
+_MEMO = _LRU(int(os.environ.get("SPMCP_MEMO_MB", "768")) << 20)
+_MEMO_OPS = {"curves", "band", "edges", "noise", "decal", "text"}
+# compiled masks as compact uint8 per valid texel, keyed by PNG path (for previews)
+MASKS = _LRU(int(os.environ.get("SPMCP_MASKS_MB", "512")) << 20)
+
+
+def _dom_key(at, dom):
+    import hashlib
+
+    if dom is at.ALL:
+        return "all"
+    return hashlib.blake2b(np.ascontiguousarray(dom).view(np.uint8), digest_size=16).hexdigest()
 
 
 class DocError(Exception):
@@ -85,95 +133,204 @@ def _text_image(text, font=None, px=256):
     return np.asarray(img, np.float32) / 255.0
 
 
+# relative per-texel cost of a term, used to order the factors of a product so that cheap,
+# selective terms run first and expensive ones (noise, curve distance) only see the texels
+# where the product can still be non-zero
+_COST = {"all": 0, "parts": 0, "not_parts": 0, "box": 1, "halfspace": 1, "gradient": 1, "facing": 1,
+         "disc": 1, "threshold": 1, "decal": 2, "text": 2, "curves": 4, "band": 4, "edges": 4, "noise": 5}
+
+
+def _cost(e) -> int:
+    if not isinstance(e, dict) or len(e) != 1:
+        return 0
+    (op, a), = e.items()
+    if op in _COST:
+        return _COST[op]
+    if op in ("union", "add", "intersect", "mul") and isinstance(a, list):
+        return max((_cost(x) for x in a), default=0)
+    if op in ("levels", "scale", "threshold", "sub") and isinstance(a, list) and a:
+        return max(_cost(x) for x in a if isinstance(x, dict)) if any(isinstance(x, dict) for x in a) else 0
+    if op == "invert":
+        return _cost(a)
+    return 3
+
+
 class Compiler:
-    def __init__(self, mesh, atlases: dict[str, Atlas], base_dir=".", mask_cache: dict | None = None):
+    """Evaluates mask expressions per texel. ``shared_cache`` (optional dict) keeps curve
+    samples and feature edges between compile calls (the session passes one)."""
+
+    def __init__(self, mesh, atlases: dict[str, Atlas], base_dir=".", mask_cache: dict | None = None,
+                 shared_cache: dict | None = None):
         self.mask_cache = mask_cache if mask_cache is not None else {}
+        self.shared = shared_cache if shared_cache is not None else {}
         self.mesh = mesh
         self.atlases = atlases
         self.base_dir = base_dir
-        self._edge_cache = {}
         self.log = []
 
+    # -- shared inputs ----------------------------------------------------------
+    def _samples(self, spec, spacing, split=True):
+        if isinstance(spec, str):
+            path = spec if os.path.isabs(spec) else os.path.join(self.base_dir, spec)
+            key = ("chains", path, os.path.getmtime(path), spacing, split)
+        else:
+            key = ("chains", json.dumps(spec, sort_keys=True, default=_jsonable), spacing, split)
+        smp = self.shared.get(key)
+        if smp is None:
+            chains = _load_chains(spec, self.base_dir)
+            if split:
+                chains = F.split_long_chords(chains)
+            smp = self.shared[key] = F.Samples(chains, spacing)
+        return smp
+
+    def _edges(self, a, spacing):
+        key = ("edges", a.get("kind", "convex"), float(a.get("min_angle", 40)), json.dumps(a.get("parts")),
+               bool(a.get("respect_smoothing", True)), spacing)
+        smp = self.shared.get(key)
+        if smp is None:
+            pl = E.feature_edges(self.mesh, key[2], key[1], a.get("parts"),
+                                 respect_smoothing=key[4])
+            smp = self.shared[key] = F.Samples(pl, spacing)
+        return smp
+
+    def _noise(self, a, at, dom):
+        key = ("noise", json.dumps(a, sort_keys=True))
+        full = at.cache.get(key)
+        args = (float(a.get("scale", 20)), int(a.get("octaves", 4)), int(a.get("seed", 0)),
+                a.get("stretch", (1, 1, 1)))
+        if full is None and len(dom) > 0.5 * at.N:
+            full = at.cache[key] = F.noise_v(at, None, *args)
+        if full is not None:
+            return full if dom is at.ALL else full[dom]
+        return F.noise_v(at, dom, *args)
+
+    # -- evaluation -------------------------------------------------------------
     def eval(self, expr, at: Atlas) -> np.ndarray:
-        one = at.valid.astype(np.float32)
+        """Full res x res coverage image of a mask expression."""
+        return at.image(self.ev(expr, at, at.ALL))
+
+    def ev(self, expr, at: Atlas, dom) -> np.ndarray:
+        """Values of a mask expression for the texel subset ``dom`` (sorted index array)."""
+        n = len(dom)
         if expr == "all" or expr is None:
-            return one
+            return np.ones(n, np.float32)
         if not isinstance(expr, dict) or len(expr) != 1:
             raise DocError(f"mask expression must be a one-key object, got {str(expr)[:80]}")
         (op, a), = expr.items()
-        ev = lambda e: self.eval(e, at)  # noqa: E731
+        if n == 0:
+            return np.zeros(0, np.float32)
+        if op in _MEMO_OPS:
+            mk = (id(at), at.N, at.material, json.dumps(expr, sort_keys=True, default=_jsonable), self.base_dir,
+                  self._stamp(a), _dom_key(at, dom))
+            v = _MEMO.get(mk)
+            if v is None:
+                v = self._leaf(op, a, at, dom)
+                _MEMO.put(mk, v)
+            return v.copy()
+        return self._ev(op, a, at, dom, n)
+
+    def _ev(self, op, a, at, dom, n):
         if op == "all":
-            return one
+            return np.ones(n, np.float32)
         if op == "parts":
-            return F.parts(at, a)
+            return F.parts_v(at, dom, a)
         if op == "not_parts":
-            return one - F.parts(at, a)
+            return 1.0 - F.parts_v(at, dom, a)
         if op == "box":
             lo = a.get("lo", [None] * 3)
             hi = a.get("hi", [None] * 3)
-            return F.box(at, lo, hi, float(a.get("feather", 0)))
+            return F.box_v(at, dom, lo, hi, float(a.get("feather", 0)))
         if op == "halfspace":
-            return F.halfspace(at, a["origin"], a["normal"], float(a.get("feather", 0)))
+            return F.halfspace_v(at, dom, a["origin"], a["normal"], float(a.get("feather", 0)))
         if op == "gradient":
-            return F.gradient(at, a["start"], a["end"], a.get("ease", "linear"))
+            return F.gradient_v(at, dom, a["start"], a["end"], a.get("ease", "linear"))
         if op == "facing":
-            return F.facing(at, a["dir"], float(a.get("lo", 0)), float(a.get("hi", 1)))
+            return F.facing_v(at, dom, a["dir"], float(a.get("lo", 0)), float(a.get("hi", 1)))
+        if op == "disc":
+            return F.disc_v(at, dom, a["center"], float(a["radius"]), a.get("normal"), float(a.get("max_angle", 60)))
+        if op == "union":
+            return np.maximum.reduce([self.ev(e, at, dom) for e in a])
+        if op == "add":
+            return np.clip(sum(self.ev(e, at, dom) for e in a), 0, 1).astype(np.float32)
+        if op in ("mul", "intersect"):
+            return self._product(op, a, at, dom)
+        if op == "sub":
+            va = self.ev(a[0], at, dom)
+            nz = np.nonzero(va > 0)[0]
+            if len(nz):
+                va[nz] = np.clip(va[nz] - self.ev(a[1], at, dom[nz]), 0, 1)
+            return va
+        if op == "invert":
+            return (1.0 - self.ev(a, at, dom)).astype(np.float32)
+        if op == "levels":
+            m, lo, hi = a
+            return np.clip((self.ev(m, at, dom) - lo) / max(hi - lo, 1e-6), 0, 1).astype(np.float32)
+        if op == "scale":
+            return np.clip(self.ev(a[0], at, dom) * float(a[1]), 0, 1).astype(np.float32)
+        if op == "threshold":
+            return (self.ev(a[0], at, dom) >= float(a[1])).astype(np.float32)
+        raise DocError(f"unknown mask operator '{op}'")
+
+    def _stamp(self, a):
+        """Modification times of files a term reads, so edited files are never served stale."""
+        out = []
+        for k in ("chains", "image"):
+            p = a.get(k) if isinstance(a, dict) else None
+            if isinstance(p, str):
+                p = p if os.path.isabs(p) else os.path.join(self.base_dir, p)
+                out.append(os.path.getmtime(p) if os.path.exists(p) else 0)
+        return tuple(out)
+
+    def _leaf(self, op, a, at, dom):
         if op == "noise":
-            key = ("noise", id(at), json.dumps(a, sort_keys=True))
-            if key in self._edge_cache:
-                return self._edge_cache[key]
-            self._edge_cache[key] = F.noise(at, float(a.get("scale", 20)), int(a.get("octaves", 4)), int(a.get("seed", 0)),
-                           a.get("stretch", (1, 1, 1)))
-            return self._edge_cache[key]
+            return self._noise(a, at, dom)
         if op == "curves":
-            return F.curves(at, _load_chains(a["chains"], self.base_dir), float(a.get("width", 1.5)),
-                            float(a.get("gate_cos", 0.0)))
+            w = float(a.get("width", 1.5))
+            smp = self._samples(a["chains"], F.curve_spacing(w, self.mesh.diag), bool(a.get("split_chords", True)))
+            return F.curves_v(at, dom, smp, w, float(a.get("gate_cos", 0.0)))
         if op == "band":
-            return F.band(at, _load_chains(a["chains"], self.base_dir), float(a["radius"]),
-                          float(a.get("power", 1.0)))
+            r = float(a["radius"])
+            smp = self._samples(a["chains"], F.band_spacing(r, self.mesh.diag), bool(a.get("split_chords", True)))
+            return F.band_v(at, dom, smp, r, float(a.get("power", 1.0)))
         if op == "edges":
-            key = (a.get("kind", "convex"), float(a.get("min_angle", 40)), json.dumps(a.get("parts")))
-            if key not in self._edge_cache:
-                self._edge_cache[key] = E.feature_edges(self.mesh, key[1], key[0], a.get("parts"))
-            return F.band(at, self._edge_cache[key], float(a.get("radius", 2.0)), float(a.get("power", 1.0)))
+            r = float(a.get("radius", 2.0))
+            return F.band_v(at, dom, self._edges(a, F.band_spacing(r, self.mesh.diag)), r, float(a.get("power", 1.0)))
         if op == "decal":
             from PIL import Image
 
             p = a["image"] if os.path.isabs(a["image"]) else os.path.join(self.base_dir, a["image"])
             img = np.asarray(Image.open(p).convert("LA"), np.float32) / 255.0
-            cov, _ = F.decal(at, img, a["center"], a["right"], a["up"], a["size"], float(a.get("max_angle", 70)))
+            cov, _ = F.decal_v(at, dom, img, a["center"], a["right"], a["up"], a["size"],
+                               float(a.get("max_angle", 70)))
             return cov
         if op == "text":
             img = _text_image(a["text"], a.get("font"))
             h = float(a["height"])
             w = h * img.shape[1] / img.shape[0]
-            cov, _ = F.decal(at, img, a["center"], a["right"], a["up"], (w, h), float(a.get("max_angle", 70)))
+            cov, _ = F.decal_v(at, dom, img, a["center"], a["right"], a["up"], (w, h), float(a.get("max_angle", 70)))
             return cov
-        if op == "disc":
-            return F.disc(at, a["center"], float(a["radius"]), a.get("normal"), float(a.get("max_angle", 60)))
-        if op == "union":
-            return np.maximum.reduce([ev(e) for e in a])
-        if op == "intersect":
-            return np.minimum.reduce([ev(e) for e in a])
-        if op == "mul":
-            r = one.copy()
-            for e in a:
-                r *= ev(e)
-            return r
-        if op == "add":
-            return np.clip(sum(ev(e) for e in a), 0, 1)
-        if op == "sub":
-            return np.clip(ev(a[0]) - ev(a[1]), 0, 1)
-        if op == "invert":
-            return (one - ev(a)) * one
-        if op == "levels":
-            m, lo, hi = a
-            return np.clip((ev(m) - lo) / max(hi - lo, 1e-6), 0, 1)
-        if op == "scale":
-            return np.clip(ev(a[0]) * float(a[1]), 0, 1)
-        if op == "threshold":
-            return (ev(a[0]) >= float(a[1])).astype(np.float32)
         raise DocError(f"unknown mask operator '{op}'")
+
+    def _product(self, op, terms, at, dom):
+        n = len(dom)
+        pos = np.arange(n)
+        cur = dom
+        acc = None
+        for t in sorted(terms, key=_cost):
+            v = self.ev(t, at, cur)
+            acc = v.astype(np.float32, copy=True) if acc is None else (acc * v if op == "mul" else np.minimum(acc, v))
+            nz = acc > 0
+            if not nz.all():
+                k = np.nonzero(nz)[0]
+                pos, cur, acc = pos[k], cur[k], acc[k]
+            if not len(cur):
+                break
+        out = np.zeros(n, np.float32)
+        if acc is None:
+            out[:] = 1.0
+        elif len(pos):
+            out[pos] = acc
+        return out
 
     def compile(self, doc: dict, out_dir: str, pad: int = 8) -> dict:
         os.makedirs(out_dir, exist_ok=True)
@@ -184,23 +341,30 @@ class Compiler:
             entry = {"name": name, "fill": layer.get("fill"), "opacity": layer.get("opacity", 1.0),
                      "blend": layer.get("blend"), "masks": {}, "coverage": {}}
             want = layer.get("texture_sets")
-            for ts_name, at in self.atlases.items():
-                if want and ts_name not in want:
-                    continue
+            jobs = [(ts_name, at) for ts_name, at in self.atlases.items()
+                    if not want or ts_name in want or getattr(at, "material", None) in want]
+
+            def run(job, li=li, layer=layer, name=name):
+                ts_name, at = job
                 key = json.dumps([ts_name, at.res, pad, layer.get("mask", "all"), layer.get("opacity", 1.0)],
                                  sort_keys=True, default=str)
                 hit = self.mask_cache.get(key)
                 if hit and os.path.exists(hit[0]):
-                    path, cov = hit
+                    return hit[0], hit[1], True
+                v = self.ev(layer.get("mask", "all"), at, at.ALL) * float(layer.get("opacity", 1.0))
+                cov = float(v[at.INS].mean()) if at.INS.any() else 0.0
+                safe = "".join(ch if ch.isalnum() else "_" for ch in f"{li:02d}_{name}_{ts_name}")
+                path = os.path.join(out_dir, safe + ".png")
+                if cov > 0 or layer.get("keep_empty"):
+                    F.to_png(dilate(at.image(v), at, pad), path)
+                    MASKS.put(path, np.clip(v * 255 + 0.5, 0, 255).astype(np.uint8))
+                self.mask_cache[key] = (path, cov)
+                return path, cov, False
+
+            outs = list(_TS_POOL.map(run, jobs)) if len(jobs) > 1 else [run(j) for j in jobs]
+            for (ts_name, _), (path, cov, cached) in zip(jobs, outs):
+                if cached:
                     entry["cached"] = True
-                else:
-                    m = self.eval(layer.get("mask", "all"), at) * at.valid * float(layer.get("opacity", 1.0))
-                    cov = float(m[at.inside].mean()) if at.inside.any() else 0.0
-                    safe = "".join(ch if ch.isalnum() else "_" for ch in f"{li:02d}_{name}_{ts_name}")
-                    path = os.path.join(out_dir, safe + ".png")
-                    if cov > 0 or layer.get("keep_empty"):
-                        F.to_png(dilate(m, at, pad), path)
-                    self.mask_cache[key] = (path, cov)
                 if cov <= 0 and not layer.get("keep_empty"):
                     continue
                 entry["masks"][ts_name] = path
@@ -210,10 +374,31 @@ class Compiler:
         return {"layers": res}
 
 
+def _jsonable(o):
+    if isinstance(o, np.ndarray):
+        return o.tolist()
+    if isinstance(o, (np.floating, np.integer)):
+        return o.item()
+    return str(o)
+
+
 def dilate(m: np.ndarray, at: Atlas, pad: int) -> np.ndarray:
     """Copy island-edge values outward so texture filtering and mips never pull in black."""
     if pad <= 0:
         return m
+    dil = getattr(at, "_dil", None)
+    if dil is not None:
+        # empty texels beyond the atlas' own padded ring take their nearest inside texel
+        key = ("_dil2", pad)
+        cache = at.__dict__.setdefault("_cache", {})
+        if key not in cache:
+            dst, src, d = dil
+            sel = (d > at.pad) & (d <= at.pad + pad)
+            cache[key] = (dst[sel], src[sel])
+        dst, src = cache[key]
+        out = m.copy()
+        out.reshape(-1)[dst] = m.reshape(-1)[src]
+        return out
     key = ("_dil", pad)
     cache = at.__dict__.setdefault("_cache", {})
     if key not in cache:
@@ -233,9 +418,9 @@ def flatten(result: dict, atlases: dict[str, Atlas], channel: str = "basecolor")
     """Alpha-over the compiled layers into one preview texture per texture set (RGB float)."""
     from PIL import Image
 
-    out = {}
-    for ts_name, at in atlases.items():
-        img = np.zeros((at.res, at.res, 3), np.float32)
+    def one(item):
+        ts_name, at = item
+        img = np.zeros((at.N, 3), np.float32)
         for L in result["layers"]:
             fill = (L.get("fill") or {}).get(channel)
             if fill is None or ts_name not in L["masks"]:
@@ -245,7 +430,17 @@ def flatten(result: dict, atlases: dict[str, Atlas], channel: str = "basecolor")
                 col = np.array([int(h[i:i + 2], 16) for i in (0, 2, 4)], np.float32) / 255
             else:
                 col = np.array([float(fill)] * 3, np.float32)
-            m = np.asarray(Image.open(L["masks"][ts_name]), np.float32)[..., None] / 255
-            img = img * (1 - m) + col * m
-        out[ts_name] = img
-    return out
+            p = L["masks"][ts_name]
+            mv = MASKS.get(p)
+            if mv is None:
+                mv = np.asarray(Image.open(p)).reshape(-1)[at.vflat]
+            nz = np.nonzero(mv)[0]
+            if not len(nz):
+                continue
+            m = mv[nz].astype(np.float32)[:, None] * (1 / 255)
+            img[nz] = img[nz] * (1 - m) + col * m
+        out = np.zeros((at.res * at.res, 3), np.float32)
+        out[at.vflat] = img
+        return ts_name, out.reshape(at.res, at.res, 3)
+
+    return dict(_TS_POOL.map(one, atlases.items()))
