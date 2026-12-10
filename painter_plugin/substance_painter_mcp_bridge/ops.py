@@ -1586,3 +1586,15 @@ def surface_scene(params: dict[str, Any]) -> dict[str, Any]:
     bb = project.get_scene_bounding_box()
     return {"center": list(bb.center), "radius": bb.radius,
             "meshes": {s.name(): list(s.all_mesh_names()) for s in ts.all_texture_sets()}}
+
+
+# ---------------------------------------------------------------------------
+# refuse parameters an op does not read (worked out from this file's source)
+# ---------------------------------------------------------------------------
+try:
+    from . import paramcheck, registry
+
+    with open(__file__, encoding="utf-8") as _fh:
+        registry.set_known_params(paramcheck.known_params(_fh.read()))
+except Exception:  # noqa: BLE001 - a convenience check must never stop the bridge loading
+    pass

@@ -43,7 +43,23 @@ def dispatch(name: str, params: dict[str, Any]) -> Any:
     handler = _OPS.get(name)
     if handler is None:
         raise OpError(f"Unknown op {name!r}. Known ops: {', '.join(op_names())}", kind="unknown_op")
-    return handler(params or {})
+    params = params or {}
+    known = _KNOWN.get(name)
+    if known is not None and isinstance(params, dict):
+        unknown = sorted(k for k in params if k not in known)
+        if unknown:
+            raise OpError(f"Unknown parameter(s) {unknown} for {name!r}. It accepts: {sorted(known) or 'none'}",
+                          kind="bad_params")
+    return handler(params)
+
+
+#: op name -> accepted parameter names (see paramcheck); ops absent or None are not checked
+_KNOWN: dict[str, Any] = {}
+
+
+def set_known_params(known: dict[str, Any]) -> None:
+    _KNOWN.clear()
+    _KNOWN.update(known)
 
 
 def op_names() -> list[str]:
