@@ -388,3 +388,13 @@ def test_id_colors_fold_antialiased_borders():
     colors_by_part(img, cols, vflat, res, part, ["Left", "Right"])
     by = {c["color"]: c["parts"] for c in cols}
     assert set(by["#ff0000"]) == {"Left"} and set(by["#0000ff"]) == {"Right"}
+
+
+def test_pbr_metal_preset_with_override(P):
+    uid = fill(P)
+    out = P.call("fill.set", uid=uid, material="pbr:gold", channels={"Roughness": 0.15})
+    assert out["channels"]["BaseColor"] == {"color": "#ffe39d"}
+    assert out["channels"]["SpecularRoughness"] == {"color": 0.15}
+    assert out["channels"]["BaseMetalness"] == {"color": 1.0}
+    with pytest.raises(P.OpError, match="pbr:iron"):
+        P.call("fill.set", uid=uid, material="pbr:unobtainium")

@@ -677,6 +677,45 @@ def _source_value(node: Any, ct: Any, spec: Any, stack: Any, anchors: dict[str, 
     return make_color(spec, srgb=srgb)
 
 
+#: measured metal reflectance (linear RGB F0, Real-Time Rendering 4th ed. / Hoffman 2015);
+#: base colour of a metal = its F0. Roughness is a starting point, override it in channels.
+PBR_METALS = {
+    "iron": (0.560, 0.570, 0.580),
+    "steel": (0.560, 0.570, 0.580),
+    "silver": (0.972, 0.960, 0.915),
+    "aluminium": (0.913, 0.922, 0.924),
+    "aluminum": (0.913, 0.922, 0.924),
+    "gold": (1.000, 0.766, 0.336),
+    "copper": (0.955, 0.638, 0.538),
+    "chromium": (0.550, 0.556, 0.554),
+    "chrome": (0.550, 0.556, 0.554),
+    "nickel": (0.660, 0.609, 0.526),
+    "titanium": (0.542, 0.497, 0.449),
+    "cobalt": (0.662, 0.655, 0.634),
+    "platinum": (0.672, 0.637, 0.585),
+    "zinc": (0.664, 0.824, 0.850),
+    "brass": (0.910, 0.778, 0.423),
+}
+
+
+def _linear_to_srgb_hex(rgb: tuple[float, float, float]) -> str:
+    def enc(c: float) -> float:
+        return 12.92 * c if c <= 0.0031308 else 1.055 * c ** (1 / 2.4) - 0.055
+
+    return "#" + "".join(f"{round(max(0.0, min(1.0, enc(c))) * 255):02x}" for c in rgb)
+
+
+def pbr_channels(name: str) -> dict[str, Any]:
+    """A physically based metal: measured base colour, metallic 1, a roughness to start from."""
+    key = _norm(name.split(":", 1)[1])
+    if key not in PBR_METALS:
+        raise OpError(
+            f"No PBR preset {name!r}. Presets: " + ", ".join("pbr:" + k for k in PBR_METALS),
+            kind="bad_params",
+        )
+    return {"BaseColor": _linear_to_srgb_hex(PBR_METALS[key]), "Metallic": 1.0, "Roughness": 0.3}
+
+
 def apply_fill(
     node: Any, spec: dict[str, Any], anchors: dict[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -690,6 +729,10 @@ def apply_fill(
     stack = node.get_stack()
     warnings: list[str] = []
     channels = spec.get("channels") or {}
+    if isinstance(spec.get("material"), str) and spec["material"].lower().startswith("pbr:"):
+        spec = dict(spec)
+        given = channels if isinstance(channels, dict) else {}
+        channels = {**pbr_channels(spec.pop("material")), **given}
     if not isinstance(channels, dict):
         raise OpError("'channels' must be an object {channel: value}.", kind="bad_params")
     mono = _try(lambda: node.source_mode) is None and _try(node.is_in_mask_stack)

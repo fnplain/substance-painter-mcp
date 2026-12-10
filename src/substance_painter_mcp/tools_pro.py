@@ -51,6 +51,10 @@ def painter_set_fill(uid: int, channels_json: str | dict[str, Any] | None = None
             "roughness only" fill does not paint grey base colour over everything below.
         material: a substance material for the whole fill (shelf name or resource URL);
             tune it with parameters_json (keys, short names or UI labels) and preset.
+            Or a measured PBR metal: "pbr:iron", "pbr:steel", "pbr:aluminium", "pbr:gold",
+            "pbr:copper", "pbr:chrome", "pbr:nickel", "pbr:titanium", "pbr:brass",
+            "pbr:silver", "pbr:zinc", ... (base colour from measured reflectance, metallic 1,
+            roughness 0.3; anything in channels_json overrides it).
         value_json: for a fill EFFECT in a mask: its grey value (0..1) or
             {"resource": "<procedural>", "parameters": {...}} or {"anchor": "<name>"}.
         projection_json: "Triplanar", or {"mode": "Triplanar", "scale": 2, "rotation": 30,
