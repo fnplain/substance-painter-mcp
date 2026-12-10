@@ -288,15 +288,24 @@ def _merge_views(lines, surf, reg_tol, log):
             ln = lines[k]
             shift = ref.m * (target - o)            # rigid: the chain keeps its own shape
             if np.linalg.norm(shift) > 1e-9:
-                Q, Nn = [], []
+                Q, Nn, missed = [], [], 0
                 for p, n in zip(ln.P, ln.N):
                     s = surf.snap(p + shift, n, 4 * reg_tol)
+                    # snap moves along the normal only: over a gap it returns a point in the air,
+                    # so also require a real texel under the result
+                    if s is not None and surf.tree.query(s[0])[0] > 2.5 * surf.texel:
+                        s = None
                     if s is None or np.linalg.norm(s[0] - (p + shift)) > np.linalg.norm(shift) + 2 * surf.texel:
-                        Q.append(p + shift), Nn.append(n)
+                        # no surface under the shifted point (the shift crosses an edge or a gap):
+                        # keep the point where it was, on the surface; a shifted copy would float
+                        # in the air and the line would vanish there
+                        Q.append(p), Nn.append(n)
+                        missed += 1
                     else:
                         Q.append(s[0]), Nn.append(s[1])
-                ln.P, ln.N = np.array(Q), np.array(Nn)
-                ln.describe()
+                if missed <= 0.3 * len(Q):
+                    ln.P, ln.N = np.array(Q), np.array(Nn)
+                    ln.describe()
             ln.meta["merged"] = True
         log.append({"merged_views": [int(lines[k].meta.get("id", k)) for k in g],
                     "shift": [round(float(target - o), 2) for o in offs]})
@@ -564,13 +573,22 @@ def audit(chains, surf: Surface, tol: float | None = None) -> dict:
         fe_set.setdefault(i, []).append(e)
     orphans = [i for i, es in fe_set.items() if len(es) == 2 and lines[i].L < min_len]
     total = sum(l.L for l in lines)
+    # stretches that float off the surface paint nothing: the line silently vanishes there
+    off = []
+    for i, ln in enumerate(lines):
+        d, _ = surf.tree.query(ln.P)
+        far = d > 3.0 * surf.texel + 0.5 * tol
+        if far.any():
+            off.append((i, int(far.sum()), int(np.argmax(d))))
     return {
         "lines": len(lines), "total_length": round(total, 1),
         "free_ends": len(fe), "double_runs": len(dbl), "orphans": len(orphans),
+        "off_surface_runs": len(off), "off_surface_length": round(sum(n for _, n, _ in off) * step, 1),
+        "off_surface_points": [[round(float(x), 1) for x in lines[i].P[j]] for i, _, j in off[:30]],
         "double_length": round(sum(n for _, n in dbl) * step, 1),
         "free_end_points": [[round(float(x), 1) for x in lines[i].P[e]] for i, e in fe[:60]],
         "double_points": [[round(float(x), 1) for x in lines[i].P[int(np.argmax(runs[i]))]] for i, _ in dbl[:30]],
-        "ok": not fe and not dbl and not orphans,
+        "ok": not fe and not dbl and not orphans and not off,
         "tolerance": round(tol, 3),
     }
 
@@ -597,8 +615,14 @@ def repair(chains, surf: Surface, tol: float | None = None, reg_tol: float | Non
         stubs += k
         if not k and not d:
             break
+    # the audit resamples the result; check doubles on the same sampling it will see
+    lines = _lines(_to_chains(lines), step)
+    lines, nd = _trim_doubles(lines, 1.6 * tol, step, log)
+    if nd:
+        lines, _ = _drop_orphans(lines, surf, tol, 0.006 * surf.diag, log)
     out = _to_chains(lines)
     after = audit(out, surf, tol)
-    return out, {"before": {k: before[k] for k in ("lines", "free_ends", "double_runs", "orphans")},
-                 "after": {k: after[k] for k in ("lines", "free_ends", "double_runs", "orphans")},
+    keys = ("lines", "free_ends", "double_runs", "orphans", "off_surface_runs")
+    return out, {"before": {k: before[k] for k in keys},
+                 "after": {k: after[k] for k in keys},
                  "merged_view_groups": merged, "extended_ends": ext, "welded_ends": welded, "trimmed_stubs": stubs, "audit": after, "log": log}
