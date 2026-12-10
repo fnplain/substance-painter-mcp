@@ -523,11 +523,32 @@ def dilate(m: np.ndarray, at: Atlas, pad: int) -> np.ndarray:
     return out
 
 
+_COLOUR_CHANNELS = {"basecolor", "base_color", "color", "emissive", "specular"}
+
+
+def srgb_to_linear(x):
+    x = np.asarray(x, np.float32)
+    return np.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4).astype(np.float32)
+
+
+def linear_to_srgb(x):
+    x = np.clip(np.asarray(x, np.float32), 0, None)
+    return np.where(x <= 0.0031308, x * 12.92, 1.055 * x ** (1 / 2.4) - 0.055).astype(np.float32)
+
+
 def flatten(result: dict, atlases: dict[str, Atlas], channel: str = "basecolor",
             alpha: bool = False) -> dict[str, np.ndarray]:
     """Alpha-over the compiled layers into one preview texture per texture set (RGB float).
-    ``alpha=True`` adds a 4th channel: how much of each texel the layers cover."""
+    ``alpha=True`` adds a 4th channel: how much of each texel the layers cover.
+
+    Colour channels are blended in linear light and returned as sRGB, as Painter does:
+    measured on a read-back of the jet, Painter's base colour at anti-aliased panel-line
+    edges matches a linear-light blend with the mask used as is (3.5-3.9 levels mean error,
+    the residue of estimating the colours either side) and not an sRGB-space blend (11.6-11.8)
+    or a mask decoded as sRGB (17-18). Data channels (roughness, metallic...) blend as is."""
     from PIL import Image
+
+    colour = channel in _COLOUR_CHANNELS
 
     def one(item):
         ts_name, at = item
@@ -542,6 +563,8 @@ def flatten(result: dict, atlases: dict[str, Atlas], channel: str = "basecolor",
                 col = np.array([int(h[i:i + 2], 16) for i in (0, 2, 4)], np.float32) / 255
             else:
                 col = np.array([float(fill)] * 3, np.float32)
+            if colour:
+                col = srgb_to_linear(col)
             p = L["masks"][ts_name]
             mv = MASKS.get(p)
             if mv is None:
@@ -552,6 +575,8 @@ def flatten(result: dict, atlases: dict[str, Atlas], channel: str = "basecolor",
             m = mv[nz].astype(np.float32)[:, None] * (1 / 255)
             img[nz] = img[nz] * (1 - m) + col * m
             cov[nz] = cov[nz] * (1 - m[:, 0]) + m[:, 0]
+        if colour:
+            img = linear_to_srgb(img)
         if alpha:
             img = np.concatenate([img, cov[:, None]], 1)
         out = np.zeros((at.res * at.res, img.shape[1]), np.float32)
