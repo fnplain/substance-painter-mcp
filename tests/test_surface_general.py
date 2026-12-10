@@ -187,3 +187,25 @@ def test_edited_chains_file_is_never_served_from_any_cache(tmp_path, monkeypatch
     s2.load(str(tmp_path / "m.obj"), {"M": 256})
     c = s2.compile(doc, str(tmp_path / "o3"), base_dir=str(tmp_path))["layers"][0]
     assert c.get("cached") and c["coverage"] == b["coverage"]
+
+
+def test_paint_warnings_for_thin_lines_small_text_and_stacked_uvs(tmp_path, monkeypatch):
+    import tempfile
+
+    from substance_painter_mcp.surface.service import Session, check
+
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    (tmp_path / "m.obj").write_text(quads_obj(stacked=True))
+    s = Session()
+    s.load(str(tmp_path / "m.obj"), {"M": 128})
+    tex = float(np.median(s.atlases["M"].TEX))
+    doc = {"layers": [
+        {"name": "thin", "fill": {"basecolor": "#000000"},
+         "mask": {"curves": {"chains": [{"points": [[-9, 0, 3], [9, 0, 3]]}], "width": 0.5 * tex}}},
+        {"name": "label", "fill": {"basecolor": "#ffffff"},
+         "mask": {"text": {"text": "AB", "center": [5, 0, 5], "right": [1, 0, 0], "up": [0, 0, -1], "height": 2.0}}}]}
+    w = check(s, s.compile(doc, str(tmp_path / "o")), symmetric=False)["warnings"]
+    assert any("'thin'" in x and "texels" in x for x in w)
+    assert any("'label'" in x and "hard to read" in x for x in w)
+    assert any("'label'" in x and "stacked UVs" in x for x in w)
+    assert not any("'thin'" in x and "stacked" in x for x in w)       # symmetric paint is fine there
