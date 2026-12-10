@@ -252,3 +252,137 @@ def colour_key(img: np.ndarray, colour, tol: float = 0.12, soft: float = 0.5) ->
         colour = [int(h[i:i + 2], 16) / 255 for i in (0, 2, 4)]
     d = np.linalg.norm(a[..., :3] - np.asarray(colour, np.float32)[:3], axis=-1)
     return np.clip(1 - (d - tol) / max(tol * soft, 1e-6), 0, 1).astype(np.float32)
+
+
+# --- line centrelines ------------------------------------------------------------
+def thin(mask: np.ndarray, max_iter: int = 200) -> np.ndarray:
+    """Zhang-Suen thinning (vectorized): 1-pixel-wide 8-connected skeleton of a binary mask."""
+    m = np.pad(mask.astype(bool), 1)
+    for _ in range(max_iter):
+        changed = False
+        for step in (0, 1):
+            P = m
+            n = [np.roll(P, s, (0, 1)) for s in ((1, 0), (1, -1), (0, -1), (-1, -1), (-1, 0), (-1, 1), (0, 1), (1, 1))]
+            # p2..p9 clockwise from north: north = row above = roll(+1 on axis 0)
+            p2, p3, p4, p5, p6, p7, p8, p9 = n
+            B = sum(x.astype(np.uint8) for x in n)
+            seq = [p2, p3, p4, p5, p6, p7, p8, p9, p2]
+            A = sum(((~seq[i]) & seq[i + 1]).astype(np.uint8) for i in range(8))
+            if step == 0:
+                c = ~(p2 & p4 & p6) & ~(p4 & p6 & p8)
+            else:
+                c = ~(p2 & p4 & p8) & ~(p2 & p6 & p8)
+            rm = P & (B >= 2) & (B <= 6) & (A == 1) & c
+            if rm.any():
+                m = m & ~rm
+                changed = True
+        if not changed:
+            break
+    return m[1:-1, 1:-1]
+
+
+_NB = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]
+
+
+def skeleton_paths(skel: np.ndarray, min_len: int = 8):
+    """Split a 1-px skeleton into simple pixel paths between endpoints/junctions.
+    Returns a list of (n, 2) arrays of (x, y) pixel centres."""
+    H, W = skel.shape
+    sk = skel.copy()
+    pad = np.pad(sk, 1)
+    deg = sum(np.roll(pad, s, (0, 1)) for s in _NB)[1:-1, 1:-1] * sk
+    node = sk & (deg != 2)
+    visited = np.zeros_like(sk)
+    paths = []
+
+    def nbrs(y, x):
+        for dy, dx in _NB:
+            yy, xx = y + dy, x + dx
+            if 0 <= yy < H and 0 <= xx < W and sk[yy, xx]:
+                yield yy, xx
+
+    def walk(y0, x0, y1, x1):
+        path = [(y0, x0), (y1, x1)]
+        visited[y1, x1] |= not node[y1, x1]
+        py, px, y, x = y0, x0, y1, x1
+        while not node[y, x]:
+            nxt = None
+            for yy, xx in nbrs(y, x):
+                if (yy, xx) != (py, px) and not (visited[yy, xx] and not node[yy, xx]) and (yy, xx) not in path[-3:]:
+                    nxt = (yy, xx)
+                    break
+            if nxt is None:
+                break
+            py, px, (y, x) = y, x, nxt
+            path.append((y, x))
+            if not node[y, x]:
+                visited[y, x] = True
+        return path
+
+    for y0, x0 in zip(*np.nonzero(node)):
+        for y1, x1 in list(nbrs(y0, x0)):
+            if visited[y1, x1] and not node[y1, x1]:
+                continue
+            p = walk(y0, x0, y1, x1)
+            if len(p) >= min_len:
+                paths.append(np.array([(x + 0.5, y + 0.5) for y, x in p]))
+    # junction clusters: both ends of every path meet at the cluster centre, so T and X
+    # junctions stay closed instead of leaving 1-2 px gaps
+    lab, n = ndimage.label(node & (deg > 2), structure=np.ones((3, 3)))
+    if n:
+        cen = np.array(ndimage.center_of_mass(np.ones_like(lab), lab, range(1, n + 1)))[:, ::-1] + 0.5
+        for p in paths:
+            for end in (0, -1):
+                li = lab[int(p[end, 1]), int(p[end, 0])]
+                if li:
+                    p[end] = cen[li - 1]
+    # closed loops with no node at all
+    rest = sk & ~visited & ~node
+    while rest.any():
+        y, x = map(int, np.argwhere(rest)[0])
+        node[y, x] = True
+        nb = list(nbrs(y, x))
+        if nb:
+            p = walk(y, x, *nb[0])
+            if len(p) >= min_len:
+                paths.append(np.array([(xx + 0.5, yy + 0.5) for yy, xx in p]))
+        visited[y, x] = True
+        rest = sk & ~visited & ~node
+    return paths
+
+
+def simplify(P: np.ndarray, tol: float = 0.7) -> np.ndarray:
+    """Ramer-Douglas-Peucker on a 2D polyline."""
+    if len(P) < 3:
+        return P
+    keep = np.zeros(len(P), bool)
+    keep[0] = keep[-1] = True
+    stack = [(0, len(P) - 1)]
+    while stack:
+        a, b = stack.pop()
+        if b <= a + 1:
+            continue
+        d = P[b] - P[a]
+        L = np.hypot(*d)
+        seg = P[a + 1:b] - P[a]
+        dist = np.abs(seg[:, 0] * d[1] - seg[:, 1] * d[0]) / L if L > 1e-9 else np.hypot(seg[:, 0], seg[:, 1])
+        i = int(np.argmax(dist))
+        if dist[i] > tol:
+            keep[a + 1 + i] = True
+            stack += [(a, a + 1 + i), (a + 1 + i, b)]
+    return P[keep]
+
+
+def line_centrelines(strength: np.ndarray, inside: np.ndarray, threshold: float = 0.4,
+                     min_len_px: float = 12, edge_margin_px: int = 3, smooth_px: float = 0.8):
+    """Dark-line strength (view frame) -> simplified centreline polylines in view pixels.
+    ``inside``: where the model is (lines on the silhouette outline itself are dropped)."""
+    s = np.nan_to_num(strength)
+    if smooth_px > 0:
+        s = ndimage.gaussian_filter(s, smooth_px)
+    inner = ndimage.binary_erosion(inside, iterations=edge_margin_px)
+    m = (s > threshold) & inner
+    m = ndimage.binary_opening(m, structure=np.ones((2, 2))) | (m & (s > 1.5 * threshold))
+    sk = thin(m)
+    paths = skeleton_paths(sk, min_len=int(min_len_px))
+    return [simplify(p, 0.7) for p in paths if np.hypot(*np.diff(p, axis=0).T).sum() >= min_len_px]

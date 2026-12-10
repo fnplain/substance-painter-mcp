@@ -142,6 +142,48 @@ class Session:
                                "trace {'ref_id':..,'points':..}; or paint from it with mask "
                                "{'reference': {'ref_id':.., 'mode': 'color'|'dark_lines'|'luma', 'color': '#rrggbb'}}")}
 
+    def reference_lines(self, ref_id, threshold=0.4, width_px=2.5, min_len_px=12, out=None):
+        """Panel lines / outlines of a registered reference as clean 3D chains: dark-line
+        strength -> centrelines (thinning, junctions closed, simplified) -> lifted onto the
+        surface through the view. Paint them with {"curves": {"chains": <path>, "width": w}}
+        at any constant world width, or edit the JSON first."""
+        import json as _json
+
+        from PIL import Image, ImageDraw
+
+        from . import register as G
+
+        ref = self.shared_cache.get("refs", {}).get(ref_id)
+        if ref is None:
+            raise KeyError(f"unknown ref_id {ref_id!r}")
+        cam, gb = self.views[ref_id]
+        strength = G.warp_image(G.dark_lines(ref["image"], width_px), ref["A"], gb.mask.shape)[..., 0]
+        paths = G.line_centrelines(strength, gb.mask, threshold, min_len_px)
+        chains = []
+        for p in paths:
+            for c in self.trace(None, p.tolist(), ref_id=ref_id, raw=True, step_px=1.0):
+                P = np.asarray(c["points"])
+                # keep the trace light: resample to ~2 px steps (curves densify again anyway)
+                step = 2
+                idx = np.unique(np.r_[np.arange(0, len(P), step), len(P) - 1])
+                chains.append({"points": P[idx].round(4).tolist(),
+                               "normals": np.asarray(c["normals"])[idx].round(4).tolist(), "closed": False})
+        path = out or os.path.join(tempfile.gettempdir(), "substance_painter_mcp_surface", f"lines_{ref_id}.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            _json.dump(chains, fh)
+        # preview: centrelines over the reference overlay
+        prev = Image.open(os.path.join(tempfile.gettempdir(), "substance_painter_mcp_surface",
+                                       f"reference_{ref_id}.jpg")).convert("RGB")
+        d = ImageDraw.Draw(prev)
+        for p in paths:
+            d.line([(x + R.ANN_LEFT, y + R.ANN_TOP) for x, y in p], fill=(230, 30, 30), width=2)
+        ppath = os.path.join(tempfile.gettempdir(), "substance_painter_mcp_surface", f"lines_{ref_id}.jpg")
+        prev.save(ppath, quality=90)
+        length = sum(float(np.linalg.norm(np.diff(np.asarray(c["points"]), axis=0), axis=1).sum()) for c in chains)
+        return {"chains": path, "count": len(chains), "total_length_world": round(length, 1),
+                "preview": ppath, "use": {"curves": {"chains": path, "width": 1.5}}}
+
     def _ref_points(self, ref_id, points):
         from . import register as G
 
@@ -151,12 +193,14 @@ class Session:
         cam, gb = self.views[ref_id]
         return cam, gb, G.apply(ref["A"], points).tolist()
 
-    def trace(self, view_id, points, closed=False, step_px=1.0, ref_id=None):
+    def trace(self, view_id, points, closed=False, step_px=1.0, ref_id=None, raw=False):
         """Polyline drawn on a view image -> 3D surface polyline (points + normals).
         Splits where the line leaves the model or jumps in depth (crosses onto another part
         far behind)."""
-        annotated = True
-        if ref_id:
+        annotated = not raw
+        if ref_id and raw:
+            cam, gb = self.views[ref_id]
+        elif ref_id:
             cam, gb, points = self._ref_points(ref_id, points)
             annotated = False
         else:
