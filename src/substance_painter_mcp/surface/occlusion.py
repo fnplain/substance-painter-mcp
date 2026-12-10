@@ -36,7 +36,16 @@ def ambient_occlusion(mesh: Mesh, atlases: dict[str, Atlas], directions: int = 3
     with _AO_LOCK:          # texture sets compile in parallel threads: bake once, share
         if all(key in a.cache for a in atlases.values()):
             return {k: a.cache[key] for k, a in atlases.items()}
-        return _bake(mesh, atlases, directions, px, bias_px, key)
+        name = f"ao_{directions}_{px}_{bias_px:g}"
+        disk = {k: a.aux_load(name) for k, a in atlases.items()}      # 6 s on the jet, once per mesh
+        if all(v is not None for v in disk.values()):
+            for k, a in atlases.items():
+                a.cache[key] = disk[k].astype(np.float32)
+            return {k: a.cache[key] for k, a in atlases.items()}
+        out = _bake(mesh, atlases, directions, px, bias_px, key)
+        for k, a in atlases.items():
+            a.aux_save(name, out[k])
+        return out
 
 
 def depth_map(mesh: Mesh, cam, budget: int = 1 << 22) -> np.ndarray:

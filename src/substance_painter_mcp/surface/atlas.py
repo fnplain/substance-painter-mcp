@@ -130,6 +130,7 @@ class Atlas:
             shift = np.zeros(2)
         faces = np.nonzero(sel)[0]
         self.faces = faces
+        self.cache_path = cache_path
         if cache_path and self._load(cache_path):
             self._derive()
             return
@@ -150,6 +151,33 @@ class Atlas:
         if cache_path:
             self._save(cache_path)
         self._derive()
+
+    # -- derived data kept beside the atlas on disk (ambient occlusion...), keyed by name --
+    def aux_load(self, name: str):
+        import os
+
+        p = f"{self.cache_path}.{name}.npy" if self.cache_path else None
+        if p and os.path.exists(p):
+            try:
+                a = np.load(p, allow_pickle=False)
+                if a.shape[0] == self.N:
+                    return a
+            except Exception:  # noqa: BLE001 - a broken cache file is just a miss
+                pass
+        return None
+
+    def aux_save(self, name: str, arr) -> None:
+        import os
+
+        if not self.cache_path:
+            return
+        p = f"{self.cache_path}.{name}.npy"
+        tmp = p + f".{os.getpid()}.tmp.npy"
+        try:
+            np.save(tmp, np.asarray(arr))
+            os.replace(tmp, p)
+        except OSError:
+            pass
 
     # -- disk cache (tri/bary per texel; everything else is derived in ~1 s) --
     def _save(self, path):
