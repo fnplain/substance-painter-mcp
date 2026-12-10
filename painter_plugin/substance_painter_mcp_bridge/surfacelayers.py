@@ -22,10 +22,92 @@ def apply(params: dict[str, Any]) -> dict[str, Any]:
             uids = layer.get("layer_uids") or {}
             entry = {"name": layer["name"], "texture_sets": {}}
             for ts_name, png in (layer.get("masks") or {}).items():
-                r = panels._install_mask(ts_name, png, layer["name"], uids.get(ts_name), layer.get("fill"))
+                tile = _udim_key(ts_name)
+                if tile is None:
+                    target = _legacy_tile_set(ts_name) or ts_name
+                    r = panels._install_mask(target, png, layer["name"], uids.get(ts_name), layer.get("fill"))
+                else:
+                    r = _install_tile(tile, png, layer["name"], uids.get(ts_name), layer.get("fill"))
                 entry["texture_sets"][ts_name] = r.get("layer_uid")
             out.append(entry)
     return {"layers": out, "seconds": round(time.time() - t0, 2), "single_undo_step": bool(one)}
+
+
+def _udim_key(key: str):
+    """"Body.1002" -> ("Body", 1, 0, 1002) when Body is a texture set with UV tiles; else None.
+    The server compiles one mask per UDIM tile and names it this way."""
+    import re
+
+    import substance_painter.textureset as ts
+
+    m = re.fullmatch(r"(.+)\.(\d{4})", key)
+    if not m:
+        return None
+    names = {s.name() for s in ts.all_texture_sets()}
+    if key in names or m.group(1) not in names:
+        return None
+    n = int(m.group(2)) - 1001
+    return m.group(1), n % 10, n // 10, int(m.group(2))
+
+
+def _legacy_tile_set(key: str):
+    """Legacy "texture set per UV tile" projects: find the texture set holding tile "Body.1002"."""
+    import re
+
+    import substance_painter.textureset as ts
+
+    m = re.fullmatch(r"(.+)\.(\d{4})", key)
+    if not m:
+        return None
+    names = {s.name() for s in ts.all_texture_sets()}
+    base, udim = m.groups()
+    for cand in (f"{base}_{udim}", f"{base}.{udim}", f"{base} {udim}", f"{base}{udim}"):
+        if cand in names:
+            return cand
+    return None
+
+
+def _tile_mask(node, tset, u: int, v: int) -> None:
+    """Limit a layer to one UV tile (geometry mask). 0.3.7 API first, older setters after."""
+    import substance_painter.layerstack as ls
+
+    tile = tset.uv_tile(u, v)
+    params_cls = getattr(ls, "GeometryMaskUVTilesParams", None)
+    if params_cls is not None:
+        for kw in ({"uv_tiles": [tile], "inclusion_list": True}, {"uv_tiles": [tile]}):
+            try:
+                node.set_geometry_mask(params_cls(**kw))
+                return
+            except TypeError:
+                continue
+    node.set_geometry_mask_type(ls.GeometryMaskType.UVTile)
+    node.set_geometry_mask_enabled_uv_tiles([tile])
+
+
+def _install_tile(tile, png: str, name: str, layer_uid=None, fill=None) -> dict:
+    """UDIM texture set: one fill layer per tile, inside a group named after the layer, each
+    limited to its tile by a geometry mask and holding that tile's mask image. The image is
+    applied in UV projection, which repeats across tiles; the geometry mask keeps only its own."""
+    import substance_painter.layerstack as ls
+    import substance_painter.textureset as ts
+
+    ts_name, u, v, udim = tile
+    if layer_uid is not None:
+        return panels._install_mask(ts_name, png, name, layer_uid, fill)
+    tset = ts.TextureSet.from_name(ts_name)
+    stack = tset.get_stack()
+    group = next((n for n in ls.get_root_layer_nodes(stack)
+                  if n.get_name() == name and n.get_type() == ls.NodeType.GroupLayer), None)
+    if group is None:
+        group = ls.insert_group(ls.InsertPosition.from_textureset_stack(stack))
+        group.set_name(name)
+    r = panels._install_mask(ts_name, png, f"{name} {udim}", None, fill, group=group.uid())
+    node = ls.get_node_by_uid(int(r["layer_uid"]))
+    if isinstance(node, list):
+        node = node[0]
+    _tile_mask(node, tset, u, v)
+    r["udim"] = udim
+    return r
 
 
 def mesh_info(params: dict[str, Any]) -> dict[str, Any]:

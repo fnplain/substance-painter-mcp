@@ -471,3 +471,21 @@ the rest is deterministic and scriptable.
   if this version has it; without it the unused-resource part is left out).
 * `resource` has no call to delete a project or session resource
   (`replace_project_resources` swaps, it does not remove).
+* UDIM (written from the 0.3.7 reference, not yet run): `project.Settings(project_workflow=
+  ProjectWorkflow.UVTile)` at creation (`painter_create_project(project_workflow="UVTile")`).
+  The engine compiles one mask per tile ("Body.1002"); `surface.apply` installs each as a
+  fill layer inside a group named after the layer, limited to its tile by a geometry mask
+  (`set_geometry_mask(GeometryMaskUVTilesParams(uv_tiles=[ts.uv_tile(u, v)], ...))`, falling
+  back to the deprecated `set_geometry_mask_type(UVTile)` + `set_geometry_mask_enabled_uv_tiles`).
+  Assumed: a bitmap in UV projection repeats on every tile, so tile 1002 samples its image at
+  u - 1. Legacy per-tile texture sets are looked up as "Body_1002" and similar.
+  Test mesh: `/mnt/project-files/engine/udim_test.obj` (two quads, tiles 1001 and 1002).
+
+## Measured on a real read-back (jet, native stack, 2048)
+
+* Painter composites base colour in **linear light**, and uses an imported 8-bit mask PNG
+  **as is** (no sRGB decoding). Fitted at anti-aliased panel-line edges: linear blend with the
+  mask as is, 3.5-3.9 levels mean error; sRGB-space blend 11.6-11.8; mask decoded as sRGB
+  17-18. The preview (`compose.flatten`) now blends colour channels the same way.
+* Mask bitmaps land exactly on their texels: best correlation at shift (0, 0), none when V is
+  flipped.
