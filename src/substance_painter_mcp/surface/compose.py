@@ -55,6 +55,7 @@ from .atlas import Atlas
 
 
 _TS_POOL = ThreadPoolExecutor(4)
+_LAYER_POOL = ThreadPoolExecutor(int(os.environ.get("SPMCP_LAYER_THREADS", str(min(8, (os.cpu_count() or 4))))))
 _CHAIN_LOCK = __import__("threading").RLock()
 
 
@@ -546,6 +547,9 @@ class Compiler:
     def compile(self, doc: dict, out_dir: str, pad: int = 8) -> dict:
         os.makedirs(out_dir, exist_ok=True)
         res = []
+        pending = []
+        # anchors make later layers depend on earlier ones: keep those documents in order
+        sequential = '"anchor"' in json.dumps(doc.get("layers", []), default=str)
         for li, layer in enumerate(doc.get("layers", [])):
             t = time.time()
             name = layer.get("name", f"layer {li}")
@@ -598,16 +602,29 @@ class Compiler:
                 self.mask_cache[key] = (path, cov)
                 return path, cov, False
 
-            outs = list(_TS_POOL.map(run, jobs)) if len(jobs) > 1 else [run(j) for j in jobs]
-            for (ts_name, _), (path, cov, cached) in zip(jobs, outs):
+            def timed(job, run=run):
+                t0 = time.time()
+                r = run(job)
+                return r + (time.time() - t0,)
+
+            res.append(entry)
+            if sequential:
+                outs = list(_TS_POOL.map(timed, jobs)) if len(jobs) > 1 else [timed(j) for j in jobs]
+                pending.append((entry, layer, jobs, outs))
+            else:
+                # layers are independent: every (layer, texture set) runs at once, so cheap
+                # layers no longer wait behind the curve distances of the expensive ones
+                pending.append((entry, layer, jobs, [_LAYER_POOL.submit(timed, j) for j in jobs]))
+        for entry, layer, jobs, outs in pending:
+            outs = [o.result() if hasattr(o, "result") else o for o in outs]
+            for (ts_name, _), (path, cov, cached, sec) in zip(jobs, outs):
                 if cached:
                     entry["cached"] = True
+                entry["seconds"] = round(entry.get("seconds", 0.0) + sec, 2)
                 if cov <= 0 and not layer.get("keep_empty"):
                     continue
                 entry["masks"][ts_name] = path
                 entry["coverage"][ts_name] = round(cov, 5)
-            entry["seconds"] = round(time.time() - t, 2)
-            res.append(entry)
         out = {"layers": res}
         if self.linework:
             out["linework"] = self.linework
