@@ -187,3 +187,28 @@ def test_baked_maps_feed_the_engine(tmp_path):
     direct = s.compile({"layers": [{"name": "d", "fill": {"basecolor": "#ffffff"},
                                     "mask": {"baked": "ambient_occlusion"}}]}, str(tmp_path / "o3"))
     assert 0.3 < direct["layers"][0]["coverage"]["M"] < 0.7
+
+
+def test_position_map_confirms_or_refutes_the_atlas(tmp_path):
+    s = _session(tmp_path)
+    at = s.atlases["M"]
+    lo, hi = s.mesh.V.min(0), s.mesh.V.max(0)
+
+    def bake(flip_v=False):
+        # Painter-style position map: world position normalised by the bounding box, axes permuted
+        pos = at.image(np.zeros(at.N)).reshape(at.res, at.res)
+        img = np.zeros((at.res, at.res, 3), np.float32)
+        norm = (at.P - lo) / np.maximum(hi - lo, 1e-9)
+        for c, axis in enumerate((2, 0, 1)):
+            pos = at.image(norm[:, axis])
+            img[..., c] = pos
+        if flip_v:
+            img = img[::-1]
+        return _png(tmp_path, f"pos{int(flip_v)}.png", (img * 255 + 0.5).astype(np.uint8))
+
+    good = s.readback([{"texture_set": "M", "map": "mesh:position", "files": {"": bake()}}])
+    c = good["atlas_vs_painter_position"]["M"]
+    assert c["agrees"] and c["median_error"] < 0.005
+    bad = s.readback([{"texture_set": "M", "map": "mesh:position", "files": {"": bake(True)}}])
+    c = bad["atlas_vs_painter_position"]["M"]
+    assert not c["agrees"] and "reload" in c["meaning"]
