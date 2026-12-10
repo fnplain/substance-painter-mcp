@@ -212,3 +212,11 @@ def test_position_map_confirms_or_refutes_the_atlas(tmp_path):
     bad = s.readback([{"texture_set": "M", "map": "mesh:position", "files": {"": bake(True)}}])
     c = bad["atlas_vs_painter_position"]["M"]
     assert not c["agrees"] and "reload" in c["meaning"]
+
+
+def test_openpbr_channel_names_map_to_export_names():
+    # Painter 12 lists SpecularRoughness / BaseMetalness; the export wants roughness / metallic
+    assert X.doc_map_name("ChannelType.SpecularRoughness") == "roughness"
+    assert X.doc_map_name("BaseMetalness") == "metallic"
+    assert X.doc_map_name("EmissionColor") == "emissive"
+    assert X.doc_map_name("BaseColor") == "basecolor"

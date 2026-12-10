@@ -434,6 +434,18 @@ the rest is deterministic and scriptable.
   `export.profile` (unreal) at 512: 0.4 s, 6 files, channels the project lacks are listed
   as omitted instead of failing the export.
 
+* Channel names: `Stack.all_channels()` on 12.x reports the OpenPBR members
+  (`SpecularRoughness`, `BaseMetalness`, `EmissionColor`), while export `srcMapName` still
+  takes `roughness` / `metallic` / `emissive` (it also accepts the new names, case and
+  underscores ignored). `doc_map_name` maps them; without that the packed exports silently
+  left roughness and metallic out.
+* `bridge.batch` with `dry_run` and with a failing call: both undo back to the recorded
+  history index; one `ScopedModification` is one index. `baking.preflight`,
+  `textureset.list`, `textureset.set_channel` (add and remove Emissive), `set_resolution`,
+  `project.audit` and the strict parameter check all run. `set_resolution` to the current
+  size still adds a history entry. The baked position map agrees with the engine's atlas on
+  the F.3 (median error 0.1 % of the model size, the 8-bit step).
+
 ## Researched from the 12.x documentation, not yet confirmed in a running Painter
 
 * The virtual map name `Glossiness`, and `meshMap` names `thickness`,

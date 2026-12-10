@@ -25,7 +25,12 @@ _PRESET = "mcp_inline"
 def doc_map_name(channel_type_name: str) -> str:
     """``layerstack.ChannelType`` member name -> export ``srcMapName``."""
     n = str(channel_type_name).split(".")[-1].lower()
-    return {"ao": "ambientOcclusion", "ambientocclusion": "ambientOcclusion"}.get(n, n)
+    # Painter 11+ reports the OpenPBR member names (confirmed live on 12.x: all_channels()
+    # gives SpecularRoughness / BaseMetalness / EmissionColor); the export still resolves the
+    # classic names, so map back to them.
+    return {"ao": "ambientOcclusion", "ambientocclusion": "ambientOcclusion",
+            "specularroughness": "roughness", "basemetalness": "metallic",
+            "emissioncolor": "emissive"}.get(n, n)
 
 
 def _src(kind: str, name: str, grey: bool, dest: str | None = None) -> list[dict]:
