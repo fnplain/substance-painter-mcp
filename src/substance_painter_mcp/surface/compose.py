@@ -163,6 +163,73 @@ def _cost(e) -> int:
     return 3
 
 
+_CODE_STAMP = None
+
+
+def _code_stamp() -> str:
+    """Hash of the surface engine's own source: results cached on disk by an older version of
+    the engine are never reused after an update."""
+    global _CODE_STAMP
+    if _CODE_STAMP is None:
+        import hashlib
+
+        h = hashlib.blake2b(digest_size=8)
+        here = os.path.dirname(os.path.abspath(__file__))
+        for f in sorted(os.listdir(here)):
+            if f.endswith(".py"):
+                with open(os.path.join(here, f), "rb") as fh:
+                    h.update(f.encode() + fh.read())
+        _CODE_STAMP = h.hexdigest()
+    return _CODE_STAMP
+
+
+def _layer_disk(at, key: str):
+    """Where a compiled layer mask lives on disk between sessions (beside the atlas cache)."""
+    import hashlib
+
+    cp = getattr(at, "cache_path", None)
+    if not cp:
+        return None
+    h = hashlib.blake2b((cp + "|" + _code_stamp() + "|" + key).encode(), digest_size=16).hexdigest()
+    return os.path.join(os.path.dirname(cp), "layers", h)
+
+
+def _save_layer(disk: str, png: str, compact, cov: float) -> None:
+    import shutil
+
+    try:
+        os.makedirs(os.path.dirname(disk), exist_ok=True)
+        shutil.copyfile(png, disk + ".png.tmp")
+        os.replace(disk + ".png.tmp", disk + ".png")
+        np.save(disk + ".tmp.npy", compact)
+        os.replace(disk + ".tmp.npy", disk + ".npy")
+        _write_json(disk + ".json", {"coverage": cov})
+    except OSError:
+        pass
+
+
+def _read_json(path):
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def _write_json(path, data):
+    if not path:
+        return
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, default=_jsonable)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
 class Compiler:
     """Evaluates mask expressions per texel. ``shared_cache`` (optional dict) keeps curve
     samples and feature edges between compile calls (the session passes one)."""
@@ -210,11 +277,17 @@ class Compiler:
                 has_normals = bool(out) and all(c.get("normals") is not None and all(
                     n is not None for n in c["normals"]) for c in out)
                 if repair and has_normals:
-                    surf = self.shared.get("linework_surface")
-                    if surf is None:
-                        surf = self.shared["linework_surface"] = LW.Surface(self.mesh, self.atlases)
-                    out, report = LW.repair(out, surf)
-                    report.pop("log", None)
+                    disk = self._repair_cache_path(out)
+                    hit = _read_json(disk)
+                    if hit is not None:
+                        out, report = hit["chains"], hit["report"]
+                    else:
+                        surf = self.shared.get("linework_surface")
+                        if surf is None:
+                            surf = self.shared["linework_surface"] = LW.Surface(self.mesh, self.atlases)
+                        out, report = LW.repair(out, surf)
+                        report.pop("log", None)
+                        _write_json(disk, {"chains": out, "report": report})
                     self.shared[("linework", key)] = dict(report, chains=label)
                     self.shared[rkey] = out
                     self.shared[("linework", rkey)] = self.shared[("linework", key)]
@@ -227,6 +300,20 @@ class Compiler:
             if rpt is not None:
                 self.linework[label] = rpt
         return out
+
+    def _repair_cache_path(self, chains):
+        """Repaired chains on disk, beside the atlas cache: keyed by the mesh (atlas cache
+        names), the input chains and the repair code itself, so any change re-runs it."""
+        import hashlib
+
+        paths = sorted(a.cache_path for a in self.atlases.values() if getattr(a, "cache_path", None))
+        if not paths:
+            return None
+        h = hashlib.blake2b(digest_size=16)
+        h.update("|".join(paths).encode())
+        h.update(_code_stamp().encode())
+        h.update(json.dumps(chains, sort_keys=True, default=_jsonable).encode())
+        return os.path.join(os.path.dirname(paths[0]), f"repaired_{h.hexdigest()}.json")
 
     def _samples(self, spec, spacing, split=True, prune=0.0, repair=True):
         chains = self._chains(spec, split, prune, repair)
@@ -350,6 +437,20 @@ class Compiler:
                 out.append(os.path.getmtime(p) if os.path.exists(p) else 0)
         return tuple(out)
 
+    def _tree_stamp(self, expr):
+        """File stamps of every term in a mask expression (chains files, decal images, refs)."""
+        out = []
+        if isinstance(expr, dict):
+            for v in expr.values():
+                st = self._stamp(v)
+                if st:
+                    out.append(st)
+                out += self._tree_stamp(v)
+        elif isinstance(expr, list):
+            for v in expr:
+                out += self._tree_stamp(v)
+        return out
+
     def _leaf(self, op, a, at, dom):
         if op == "noise":
             return self._noise(a, at, dom)
@@ -456,15 +557,30 @@ class Compiler:
 
             def run(job, li=li, layer=layer, name=name):
                 ts_name, at = job
+                # the files a mask reads are part of its identity: an edited chains file or
+                # decal image must never be served from the cache
                 key = json.dumps([ts_name, at.res, pad, layer.get("mask", "all"), layer.get("opacity", 1.0),
                                   at.cache.get("baked_stamp", 0), layer.get("mask_bits", doc.get("mask_bits")),
-                                  F.MASK_BITS],
+                                  F.MASK_BITS, self.base_dir, self._tree_stamp(layer.get("mask", "all"))],
                                  sort_keys=True, default=str)
                 # anchors feed later layers, and anchor refs depend on earlier ones: never cached
-                live = bool(layer.get("anchor")) or '"anchor"' in key
+                live = bool(layer.get("anchor")) or '"anchor"' in key or '"ref"' in key or '"baked"' in key
                 hit = None if live else self.mask_cache.get(key)
                 if hit and os.path.exists(hit[0]):
                     return hit[0], hit[1], True
+                disk = None if live else _layer_disk(at, key)
+                if disk is not None and os.path.exists(disk + ".json"):
+                    meta = _read_json(disk + ".json")
+                    if meta is not None and os.path.exists(disk + ".png"):
+                        safe = "".join(ch if ch.isalnum() else "_" for ch in f"{li:02d}_{name}_{ts_name}")
+                        path = os.path.join(out_dir, safe + ".png")
+                        import shutil
+
+                        shutil.copyfile(disk + ".png", path)
+                        if os.path.exists(disk + ".npy"):
+                            MASKS.put(path, np.load(disk + ".npy"))
+                        self.mask_cache[key] = (path, meta["coverage"])
+                        return path, meta["coverage"], True
                 v = self.ev(layer.get("mask", "all"), at, at.ALL)
                 if layer.get("anchor"):
                     self.anchors[(layer["anchor"], ts_name)] = v.copy()
@@ -475,7 +591,10 @@ class Compiler:
                 if cov > 0 or layer.get("keep_empty"):
                     bits = F.mask_bits(v[at.INS], layer.get("mask_bits", doc.get("mask_bits")))
                     F.to_png(dilate(at.image(v), at, pad), path, bits)
-                    MASKS.put(path, np.clip(v * 255 + 0.5, 0, 255).astype(np.uint8))
+                    compact = np.clip(v * 255 + 0.5, 0, 255).astype(np.uint8)
+                    MASKS.put(path, compact)
+                    if disk is not None:
+                        _save_layer(disk, path, compact, cov)
                 self.mask_cache[key] = (path, cov)
                 return path, cov, False
 

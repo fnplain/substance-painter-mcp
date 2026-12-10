@@ -514,8 +514,9 @@ def disc(at: Atlas, center, radius: float, normal=None, max_angle: float = 60.0)
 #: mask PNG bit depth: 8, 16, or "auto" (16 for soft masks, see mask_bits). Painter blends
 #: colour in linear light, so an 8-bit soft mask between a dark and a light colour steps by up
 #: to 13 sRGB levels near the dark end (one mask step of 1/255 is 0.004 linear = sRGB 13):
-#: visible bands in fades, soot and grime.
-MASK_BITS: int | str = 8
+#: visible bands in fades, soot and grime. Confirmed live (12.x): Painter keeps 16-bit mask
+#: precision (ramp error 7.7 vs 36.3 / 65535 with 8 bit) and applies no curve to 16-bit masks.
+MASK_BITS: int | str = "auto"
 
 
 def mask_bits(v: np.ndarray, setting=None) -> int:

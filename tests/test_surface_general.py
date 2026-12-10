@@ -158,3 +158,32 @@ def test_line_centrelines_close_junctions():
     ends = np.vstack([p[[0, -1]] for p in paths])
     centre = ends[np.linalg.norm(ends - [44.5, 29.5], axis=1) < 3]
     assert len(centre) == 4 and np.ptp(centre, axis=0).max() < 1e-6   # all four meet at one point
+
+
+def test_edited_chains_file_is_never_served_from_any_cache(tmp_path, monkeypatch):
+    """The layer cache (in memory and on disk) keys on the files a mask reads."""
+    import json
+    import time
+
+    import tempfile
+    from substance_painter_mcp.surface.service import Session
+
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    (tmp_path / "m.obj").write_text(quads_obj())
+    chains = tmp_path / "c.json"
+    chains.write_text(json.dumps([{"points": [[-8, 0, 2], [8, 0, 2]], "closed": False}]))
+    doc = {"layers": [{"name": "L", "fill": {"basecolor": "#000000"},
+                       "mask": {"curves": {"chains": "c.json", "width": 1.0}}}]}
+    s = Session()
+    s.load(str(tmp_path / "m.obj"), {"M": 256})
+    a = s.compile(doc, str(tmp_path / "o1"), base_dir=str(tmp_path))["layers"][0]
+    time.sleep(0.02)
+    chains.write_text(json.dumps([{"points": [[-8, 0, 2], [8, 0, 2]], "closed": False},
+                                  {"points": [[-8, 0, 6], [8, 0, 6]], "closed": False}]))
+    b = s.compile(doc, str(tmp_path / "o2"), base_dir=str(tmp_path))["layers"][0]
+    assert not b.get("cached") and b["coverage"]["M"] > 1.8 * a["coverage"]["M"]
+    # a fresh session (new process in practice) reuses the compiled layer from disk
+    s2 = Session()
+    s2.load(str(tmp_path / "m.obj"), {"M": 256})
+    c = s2.compile(doc, str(tmp_path / "o3"), base_dir=str(tmp_path))["layers"][0]
+    assert c.get("cached") and c["coverage"] == b["coverage"]

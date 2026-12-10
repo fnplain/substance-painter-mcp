@@ -89,9 +89,11 @@ whole livery is a single Ctrl+Z, or `painter_undo`.
 | step | before | now |
 |---|---|---|
 | load: geometry atlases | 8.4 s | 4.1 s, 1.6 s from the disk cache |
-| demo1 document, full compile (11 layers) | 78.5 s | 8-9 s |
+| demo1 document, full compile (11 layers, with line repair) | 78.5 s | 12-13 s |
+| same document in a new session (MCP server restarted) | 78.5 s | 0.9 s |
 | re-send unchanged document | 2 s | 0.6 s |
-| edit edge-wear levels / panel-line width | ~20 s | 0.8 s / 2.1 s |
+| edit edge-wear levels / panel-line width | ~20 s | 0.8 s / 2.3 s |
+| ambient occlusion for dirt / cavity previews | 17.6 s | 6 s once per mesh, then from disk |
 
 How: masks are evaluated on compact per-texel arrays; a product evaluates its cheapest,
 most selective factor first and every later factor only where the result can still be
@@ -100,6 +102,17 @@ shapes query a spatial grid; KD-tree queries are parallel and k=8 only where the
 gate needs it; expensive terms are memoised by texel subset so edits recompute only what
 changed; texture sets compile in parallel; atlases rasterize vectorized, in parallel, and
 are cached on disk. Inside UV islands the masks are identical to the old engine.
+
+Kept on disk beside the atlases, so a restarted server does not redo them: compiled layer
+masks, repaired line work and the ambient occlusion bake. Each entry is keyed by the mesh,
+the layer's own description, the contents' modification times of every file it reads
+(chains files, decal images) and a hash of the engine's source, so an edited file or an
+updated engine never gets an old result.
+
+Masks with broad soft areas (fades, grime, soot) are written as 16-bit PNGs, hard masks and
+lines as 8-bit (`"mask_bits"`: 8, 16 or "auto" per document or layer). Painter blends colour
+in linear light, where one 8-bit mask step near the dark end is up to 13 sRGB levels: bands.
+Checked live: Painter keeps the 16-bit precision and reads both depths the same way.
 
 ## Any mesh
 * Tolerances are relative to the model size (a 7 cm toy car and a 28 m jet behave alike).
