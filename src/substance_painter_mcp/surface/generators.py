@@ -45,6 +45,9 @@ def _name(comp, at):
 
 
 def _ao(comp, at, dom):
+    baked = at.cache.get(("baked", "ambient_occlusion"))      # Painter's own bake, once read back
+    if baked is not None and baked.ndim == 1:
+        return baked[dom]
     return O.ambient_occlusion(comp.mesh, comp.atlases)[_name(comp, at)][dom]
 
 
@@ -75,6 +78,9 @@ def dirt(comp, a, at, dom):
 
 
 def curvature(comp, a, at, dom):
+    baked = at.cache.get(("baked", "curvature"))
+    if baked is not None and baked.ndim == 1:
+        return _levels(baked[dom], 1 - float(a.get("balance", 0.5)), float(a.get("contrast", 0.0)))
     tex = at.tex_med
     cv = _edge_band(comp, at, dom, "convex", 20, tex * 3) - _edge_band(comp, at, dom, "concave", 20, tex * 3)
     c = np.clip(0.5 + 0.5 * cv, 0, 1)

@@ -1,0 +1,189 @@
+"""Read-back of Painter's maps, export configurations, batching references, undo scope.
+
+Everything here runs without Painter: the export configs are pure data, and the read-back
+is fed PNGs written by the test instead of ones exported by Painter."""
+import importlib.util
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+pytest.importorskip("scipy")
+PIL = pytest.importorskip("PIL")
+from PIL import Image  # noqa: E402
+
+from substance_painter_mcp.surface.service import Session  # noqa: E402
+
+from test_surface_general import quads_obj  # noqa: E402
+
+_BRIDGE = Path(__file__).resolve().parents[1] / "painter_plugin" / "substance_painter_mcp_bridge"
+
+
+def _load(name):
+    spec = importlib.util.spec_from_file_location(f"_bridge_{name}", _BRIDGE / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+X = _load("exportcfg")
+INFO = {"Body": {"channels": ["basecolor", "roughness", "metallic", "height", "normal"],
+                 "mesh_maps": ["ambient_occlusion", "curvature"], "tiles": False, "size": 2048},
+        "Glass": {"channels": ["basecolor", "roughness", "opacity"], "mesh_maps": [], "tiles": True, "size": 1024}}
+
+
+def test_readback_config_only_asks_for_maps_that_exist():
+    cfg, expected, skipped = X.readback_config(INFO, ["basecolor", "metallic", "mesh:curvature", "virtual:Normal_OpenGL"],
+                                               1024, "/out")
+    assert skipped == {"Glass": ["metallic", "mesh:curvature"]}
+    assert {(e["texture_set"], e["map"]) for e in expected} == {
+        ("Body", "basecolor"), ("Body", "metallic"), ("Body", "mesh:curvature"), ("Body", "virtual:Normal_OpenGL"),
+        ("Glass", "basecolor"), ("Glass", "virtual:Normal_OpenGL")}
+    by = {e["rootPath"]: e["exportPreset"] for e in cfg["exportList"]}
+    presets = {p["name"]: p for p in cfg["exportPresets"]}
+    body = presets[by["Body"]]["maps"]
+    assert all(m["parameters"]["paddingAlgorithm"] and m["parameters"]["sizeLog2"] == 10 for m in body)
+    grey = next(m for m in body if "doc-metallic" in m["fileName"])
+    assert [c["destChannel"] for c in grey["channels"]] == ["L"]
+    mesh = next(m for m in body if "mesh-curvature" in m["fileName"])
+    assert {c["srcMapType"] for c in mesh["channels"]} == {"meshMap"} and len(mesh["channels"]) == 3
+    assert all(".$udim" in m["fileName"] for m in presets[by["Glass"]]["maps"])
+    assert cfg["exportParameters"][0]["parameters"]["paddingAlgorithm"] == "infinite"
+
+
+def test_match_files_handles_udims_and_windows_paths():
+    _, expected, _ = X.readback_config(INFO, ["basecolor"], 512, "/out")
+    files = X.match_files(["C:\\out\\Body__doc-basecolor.png", "/out/Glass__doc-basecolor.1001.png",
+                           "/out/Glass__doc-basecolor.1002.png", "/out/Body__doc-basecolor_old.png"], expected)
+    got = {e["texture_set"]: e["files"] for e in files}
+    assert got["Body"] == {"": "C:\\out\\Body__doc-basecolor.png"}
+    assert sorted(got["Glass"]) == ["1001", "1002"]
+
+
+@pytest.mark.parametrize("profile", sorted(X.PROFILES))
+def test_profiles_pack_only_available_channels(profile):
+    cfg, expected, omitted = X.profile_config(profile, INFO, "/out")
+    names = {e["file"] for e in expected}
+    # no texture set has an emissive channel: the file is not written, and that is reported
+    assert not any(n.lower().endswith(("emissive", "emission")) for n in names)
+    assert any("emissive" in o for o in omitted["Body"])
+    assert any("metallic" in o for o in omitted["Glass"])
+    for p in cfg["exportPresets"]:
+        for m in p["maps"]:
+            dests = [c["destChannel"] for c in m["channels"]]
+            assert len(dests) == len(set(dests)), m["fileName"]
+            assert "sizeLog2" not in m["parameters"] or m["parameters"]["sizeLog2"] in (10, 11)
+    hits = X.verify_files([f"/out/{e['file']}.png" for e in expected[1:]], expected)
+    assert [h["file"] for h in hits if not h["files"]] == [expected[0]["file"]]
+
+
+def test_unknown_profile_and_map_kind_are_refused():
+    with pytest.raises(ValueError, match="unknown profile"):
+        X.profile_config("cryengine", INFO, "/out")
+    with pytest.raises(ValueError, match="unknown map kind"):
+        X.readback_config(INFO, ["baked:ao"], 512, "/out")
+
+
+def test_batch_references():
+    res = [{"uid": 7, "layers": [{"uid": 9}]}, "plain"]
+    assert X.substitute({"uid": "$0.uid", "x": ["$0.layers.0.uid", "$1", "$notref", "cost $5"]}, res) == {
+        "uid": 7, "x": [9, "plain", "$notref", "cost $5"]}
+    with pytest.raises(ValueError, match="not run yet"):
+        X.substitute("$3.uid", res)
+    with pytest.raises(ValueError, match="no 'nope'"):
+        X.substitute("$0.nope", res)
+
+
+def test_scope_is_reentrant_and_optional(monkeypatch):
+    import types
+
+    opened = []
+
+    class Scoped:
+        def __init__(self, name):
+            opened.append(name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    pkg = types.ModuleType("substance_painter")
+    ls = types.ModuleType("substance_painter.layerstack")
+    ls.ScopedModification = Scoped
+    pkg.layerstack = ls
+    monkeypatch.setitem(sys.modules, "substance_painter", pkg)
+    monkeypatch.setitem(sys.modules, "substance_painter.layerstack", ls)
+    S = _load("scope")
+    with S.modification("outer") as a:
+        with S.modification("inner") as b:
+            pass
+    assert (a, b, opened) == (True, False, ["outer"])
+    with S.modification("off", enabled=False) as c:
+        pass
+    assert c is False and opened == ["outer"]
+    del ls.ScopedModification            # older Painter: plain block
+    with S.modification("old") as d:
+        pass
+    assert d is False
+
+
+def _session(tmp_path):
+    p = tmp_path / "m.obj"
+    p.write_text(quads_obj())
+    s = Session()
+    s.load(str(p), {"M": 256})
+    return s
+
+
+def _png(tmp_path, name, arr):
+    path = str(tmp_path / name)
+    Image.fromarray(arr).save(path)
+    return path
+
+
+def test_readback_compare_finds_what_painter_shows_differently(tmp_path):
+    s = _session(tmp_path)
+    doc = {"layers": [{"name": "base", "fill": {"basecolor": "#808080"}, "mask": "all"},
+                      {"name": "red", "fill": {"basecolor": "#ff0000"}, "mask": {"parts": ["Left"]}}]}
+    s.compile(doc, str(tmp_path / "out"))
+    want = (np.clip(s.preview["M"][..., :3], 0, 1) * 255 + 0.5).astype(np.uint8)
+    # read back at half the resolution, as a real read-back would be
+    same = np.asarray(Image.fromarray(want).resize((128, 128), Image.BILINEAR))
+    r = s.readback([{"texture_set": "M", "map": "basecolor", "files": {"": _png(tmp_path, "a.png", same)}}])
+    assert r["compare"]["M"]["share_off"] < 0.03 and "where" not in r["compare"]["M"]
+    # Painter did not refresh the red layer: the left quad is still grey there
+    stale = np.full((128, 128, 3), 128, np.uint8)
+    r = s.readback([{"texture_set": "M", "map": "basecolor", "files": {"": _png(tmp_path, "b.png", stale)}}])
+    c = r["compare"]["M"]
+    assert 0.4 < c["share_off"] < 0.6 and c["where"]["parts"] == ["Left"] and c["where"]["center"][0] < 0
+    assert [b["layer"] for b in c["layers_not_showing_as_planned"]] == ["red"]
+    for mode in ("painter", "difference"):
+        v = s.view("top", mode, px=200, labels=False, grid=False)
+        assert os.path.getsize(v["image"]) > 0
+
+
+def test_baked_maps_feed_the_engine(tmp_path):
+    s = _session(tmp_path)
+    ao = np.zeros((64, 64), np.uint8)
+    ao[:, 32:] = 255                                  # right half of UV space open, left half occluded
+    with pytest.raises(Exception, match="has not been read back"):
+        s.compile({"layers": [{"name": "c", "fill": {"basecolor": "#ffffff"},
+                               "mask": {"baked": "ambient_occlusion"}}]}, str(tmp_path / "o0"))
+    doc = {"layers": [{"name": "c", "fill": {"basecolor": "#ffffff"}, "mask": {"cavity": {}}}]}
+    before = s.compile(doc, str(tmp_path / "o1"))["layers"][0]["coverage"].get("M", 0.0)
+    r = s.readback([{"texture_set": "M", "map": "mesh:ambient_occlusion", "files": {"": _png(tmp_path, "ao.png", ao)}}])
+    assert "engine" in r
+    at = s.atlases["M"]
+    v = at.cache[("baked", "ambient_occlusion")]
+    assert v.shape == (at.N,) and 0.4 < v.mean() < 0.6
+    after = s.compile(doc, str(tmp_path / "o2"))
+    assert not after["layers"][0].get("cached")       # the bake invalidated the cached mask
+    assert abs(after["layers"][0]["coverage"]["M"] - before) > 0.2
+    direct = s.compile({"layers": [{"name": "d", "fill": {"basecolor": "#ffffff"},
+                                    "mask": {"baked": "ambient_occlusion"}}]}, str(tmp_path / "o3"))
+    assert 0.3 < direct["layers"][0]["coverage"]["M"] < 0.7

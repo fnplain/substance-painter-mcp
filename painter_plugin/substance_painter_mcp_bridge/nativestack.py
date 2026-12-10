@@ -17,7 +17,7 @@ import substance_painter.layerstack as ls
 import substance_painter.resource as rs
 import substance_painter.textureset as ts
 
-from . import panels
+from . import panels, scope
 
 
 def _res(kind: str, name: str):
@@ -71,69 +71,71 @@ def build(params: dict[str, Any]) -> dict[str, Any]:
     group_name = params.get("group", "Claude stack")
     anchors: dict[tuple, Any] = {}
     out = []
-    for L in params["layers"]:
-        made = {}
-        for tsn in L.get("texture_sets") or [s.name() for s in ts.all_texture_sets()]:
-            stack = ts.TextureSet.from_name(tsn).get_stack()
-            g = _group(stack, group_name)
-            for old in _children(g):
-                if old.get_name() == L["name"]:
-                    ls.delete_node(old)
-            pos = ls.InsertPosition.inside_node(g, ls.NodeStack.Substack)
-            if L.get("material"):
-                node = ls.insert_smart_material(pos, _res("smartmaterial", L["material"]))
-            else:
-                node = ls.insert_fill(pos)
-                panels._apply_fill(node, L.get("fill"))
-            node.set_name(L["name"])
-            if L.get("opacity") is not None and L.get("material") is None:
-                for ch in node.active_channels:
-                    node.set_opacity(float(L["opacity"]), ch)
-            gm = (L.get("geometry_meshes") or {}).get(tsn)
-            if gm:
-                node.set_geometry_mask_type(ls.GeometryMaskType.Mesh)
-                node.set_geometry_mask_enabled_meshes(gm)
-            if not L.get("no_mask") and L.get("effects"):
-                node.add_mask(ls.MaskBackground.Black)
-                mpos = ls.InsertPosition.inside_node(node, ls.NodeStack.Mask)
-                for e in L["effects"]:
-                    k = e["kind"]
-                    if k == "bitmap":
-                        png = (e.get("png") or {}).get(tsn)
-                        if not png:
+    with scope.modification(params.get("undo_name", f"Claude: build {group_name}"),
+                            params.get("scoped", True)) as one:
+        for L in params["layers"]:
+            made = {}
+            for tsn in L.get("texture_sets") or [s.name() for s in ts.all_texture_sets()]:
+                stack = ts.TextureSet.from_name(tsn).get_stack()
+                g = _group(stack, group_name)
+                for old in _children(g):
+                    if old.get_name() == L["name"]:
+                        ls.delete_node(old)
+                pos = ls.InsertPosition.inside_node(g, ls.NodeStack.Substack)
+                if L.get("material"):
+                    node = ls.insert_smart_material(pos, _res("smartmaterial", L["material"]))
+                else:
+                    node = ls.insert_fill(pos)
+                    panels._apply_fill(node, L.get("fill"))
+                node.set_name(L["name"])
+                if L.get("opacity") is not None and L.get("material") is None:
+                    for ch in node.active_channels:
+                        node.set_opacity(float(L["opacity"]), ch)
+                gm = (L.get("geometry_meshes") or {}).get(tsn)
+                if gm:
+                    node.set_geometry_mask_type(ls.GeometryMaskType.Mesh)
+                    node.set_geometry_mask_enabled_meshes(gm)
+                if not L.get("no_mask") and L.get("effects"):
+                    node.add_mask(ls.MaskBackground.Black)
+                    mpos = ls.InsertPosition.inside_node(node, ls.NodeStack.Mask)
+                    for e in L["effects"]:
+                        k = e["kind"]
+                        if k == "bitmap":
+                            png = (e.get("png") or {}).get(tsn)
+                            if not png:
+                                continue
+                            r = rs.import_project_resource(png, rs.Usage.TEXTURE,
+                                                           name=f"claude_{L['name']}_{tsn}_{int(time.time() * 1000)}",
+                                                           group="claude_masks")
+                            eff = ls.insert_fill(mpos)
+                            eff.set_source(None, r.identifier())
+                            eff.set_name("shape (bitmap)")
+                        elif k == "generator":
+                            eff = ls.insert_generator_effect(mpos, _res("generator", e["resource"]))
+                            _set_params(eff.get_source(), e.get("params", {}), e.get("colors", ()))
+                        elif k == "filter":
+                            eff = ls.insert_filter_effect(mpos, _res("filter", e["resource"]))
+                            _set_params(eff.get_source(), e.get("params", {}))
+                        elif k == "anchor_ref":
+                            a = anchors.get((tsn, e["anchor"]))
+                            if a is None:
+                                continue
+                            eff = ls.insert_fill(mpos)
+                            eff.set_source(None, a)
+                            eff.set_name(f"from anchor '{e['anchor']}'")
+                        else:
                             continue
-                        r = rs.import_project_resource(png, rs.Usage.TEXTURE,
-                                                       name=f"claude_{L['name']}_{tsn}_{int(time.time() * 1000)}",
-                                                       group="claude_masks")
-                        eff = ls.insert_fill(mpos)
-                        eff.set_source(None, r.identifier())
-                        eff.set_name("shape (bitmap)")
-                    elif k == "generator":
-                        eff = ls.insert_generator_effect(mpos, _res("generator", e["resource"]))
-                        _set_params(eff.get_source(), e.get("params", {}), e.get("colors", ()))
-                    elif k == "filter":
-                        eff = ls.insert_filter_effect(mpos, _res("filter", e["resource"]))
-                        _set_params(eff.get_source(), e.get("params", {}))
-                    elif k == "anchor_ref":
-                        a = anchors.get((tsn, e["anchor"]))
-                        if a is None:
-                            continue
-                        eff = ls.insert_fill(mpos)
-                        eff.set_source(None, a)
-                        eff.set_name(f"from anchor '{e['anchor']}'")
-                    else:
-                        continue
-                    try:
-                        eff.set_blending_mode(getattr(ls.BlendingMode, e.get("blend", "Normal")))
-                    except Exception:  # noqa: BLE001
-                        pass
-                    if e.get("opacity") is not None:
-                        eff.set_opacity(float(e["opacity"]))
-                for f in L.get("filters") or []:
-                    eff = ls.insert_filter_effect(mpos, _res("filter", f["resource"]))
-                    _set_params(eff.get_source(), f.get("params", {}))
-                if L.get("anchor"):
-                    anchors[(tsn, L["anchor"])] = ls.insert_anchor_point_effect(mpos, L["anchor"])
-            made[tsn] = node.uid()
-        out.append({"name": L["name"], "layers": made})
-    return {"layers": out, "seconds": round(time.time() - t0, 2)}
+                        try:
+                            eff.set_blending_mode(getattr(ls.BlendingMode, e.get("blend", "Normal")))
+                        except Exception:  # noqa: BLE001
+                            pass
+                        if e.get("opacity") is not None:
+                            eff.set_opacity(float(e["opacity"]))
+                    for f in L.get("filters") or []:
+                        eff = ls.insert_filter_effect(mpos, _res("filter", f["resource"]))
+                        _set_params(eff.get_source(), f.get("params", {}))
+                    if L.get("anchor"):
+                        anchors[(tsn, L["anchor"])] = ls.insert_anchor_point_effect(mpos, L["anchor"])
+                made[tsn] = node.uid()
+            out.append({"name": L["name"], "layers": made})
+    return {"layers": out, "seconds": round(time.time() - t0, 2), "single_undo_step": bool(one)}

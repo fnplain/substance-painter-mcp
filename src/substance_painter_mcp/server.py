@@ -1181,7 +1181,7 @@ def painter_surface_load(refresh: bool = False) -> str:
 @mcp.tool()
 def painter_surface_view(view: str = "top", mode: str = "parts", fit_json: str | list[Any] | None = None,
                          hide_parts_json: str | list[Any] | None = None, labels: bool = True,
-                         grid: bool = True, size: int = 1100) -> list:
+                         grid: bool = True, size: int = 1100, channel: str = "basecolor") -> list:
     """LOOK at the model with a world-coordinate grid and part names drawn on it.
 
     Offline render (does not touch Painter's window). Read world coordinates straight off
@@ -1191,15 +1191,19 @@ def painter_surface_view(view: str = "top", mode: str = "parts", fit_json: str |
 
     Args:
         view: top, bottom, left, right, front, back, three_quarter_front, three_quarter_rear.
-        mode: parts (colour per part), clay, or painted (preview of the last
-            painter_surface_paint document).
+        mode: parts (colour per part), clay, painted (preview of the last
+            painter_surface_paint document), painter (what Painter really shows, after
+            painter_surface_readback) or difference (white where Painter's base colour
+            differs from the preview).
+        channel: for mode painter: any map that was read back ("basecolor", "roughness",
+            "mesh:curvature", ...). Maps other than basecolor are shown unlit.
         fit_json: zoom: a part name, list of part names, or [[x,y,z lo], [x,y,z hi]] box.
         hide_parts_json: part names to hide (e.g. landing gear).
     """
     try:
         fit = _json_arg(fit_json, "fit_json")
         hide = _json_arg(hide_parts_json, "hide_parts_json") or []
-        r = _surface().view(view, mode, fit, hide, px=size, labels=labels, grid=grid)
+        r = _surface().view(view, mode, fit, hide, px=size, labels=labels, grid=grid, channel=channel)
     except Exception as exc:  # noqa: BLE001
         return [json.dumps({"error": str(exc)})]
     out: list = [json.dumps({k: v for k, v in r.items() if k != "image"}, indent=2, default=str)]
@@ -1207,6 +1211,126 @@ def painter_surface_view(view: str = "top", mode: str = "parts", fit_json: str |
     if img is not None:
         out.append(img)
     return out
+
+
+@mcp.tool()
+def painter_surface_readback(maps_json: str | list[Any] | None = None, size: int = 1024,
+                             texture_sets_json: str | list[Any] | None = None,
+                             view: str | None = "three_quarter_front") -> list:
+    """SEE WHAT PAINTER REALLY MADE, without touching its window or camera.
+
+    Exports the project's actual texture maps at a small size and loads them into the
+    surface engine. Use it after painting, building a native stack or baking to check the
+    real result from any angle (painter_surface_view mode="painter"), not just the preview.
+
+    Also returned: "compare" = where Painter's base colour differs from the preview of the
+    last painter_surface_paint document (a mask Painter did not refresh, a hidden layer...).
+    Baked mesh maps become engine inputs: {"baked": "curvature"} / {"baked":
+    "ambient_occlusion"} masks, and the offline dirt / cavity / ao / curvature previews then
+    use Painter's own bake instead of an approximation.
+
+    Args:
+        maps_json: document channels by name ("basecolor", "roughness", "metallic", "height",
+            "normal", "opacity", "emissive"), baked mesh maps as "mesh:<name>"
+            (ambient_occlusion, curvature, position, thickness, world_space_normals, id,
+            normal_base) and converted maps as "virtual:<name>" (Normal_OpenGL, AO_Mixed).
+            Default: basecolor, roughness, metallic, height, baked AO and curvature.
+            Maps a texture set does not have are skipped and listed.
+        size: export resolution (power of two). 1024 is enough to judge a result.
+        view: render this view of the real base colour straight away (null to skip).
+    """
+    try:
+        S = _surface()
+        S.need()
+        params: dict[str, Any] = {"size": size}
+        maps = _json_arg(maps_json, "maps_json")
+        if maps:
+            params["maps"] = maps
+        sets = _json_arg(texture_sets_json, "texture_sets_json")
+        if sets:
+            params["texture_sets"] = sets
+    except Exception as exc:  # noqa: BLE001
+        return [json.dumps({"error": str(exc)})]
+    got, err = _call_raw("export.maps", params, timeout=600)
+    if got is None:
+        return [err]
+    out: list = []
+    try:
+        summary = S.readback(got.get("maps") or [])
+        summary.update({k: got[k] for k in ("skipped", "failed", "seconds") if got.get(k)})
+        if got.get("status") and "success" not in str(got["status"]).lower():
+            summary["export_status"] = [got["status"], got.get("message")]
+        out.append(json.dumps(summary, indent=2, default=str))
+        if view and "basecolor" in summary["maps"]:
+            r = S.view(view, "painter", labels=False, grid=False)
+            img = _image(r["image"])
+            if img is not None:
+                out.append(img)
+    except Exception as exc:  # noqa: BLE001
+        out.append(json.dumps({"error": str(exc)}))
+    return out
+
+
+@mcp.tool()
+def painter_batch(calls_json: str | list[Any], name: str = "Claude: batch") -> str:
+    """Run several bridge ops in ONE round trip, as ONE undo step with ONE texture recompute.
+
+    Much faster than separate calls when building or editing several layers, and the person
+    can revert all of it with a single Ctrl+Z (or painter_undo).
+
+    Args:
+        calls_json: [{"op": "<op name from painter_list_ops>", "params": {...}}, ...].
+            A string "$<i>.<field>" inside params is replaced with a field of the i-th
+            call's result, e.g. insert a fill then mask it:
+            [{"op": "layers.insert_fill", "params": {"name": "Rust"}},
+             {"op": "layers.add_mask", "params": {"uid": "$0.uid", "background": "Black"}}]
+            Stops at the first failing call and reports it; earlier calls stay applied.
+        name: label of the undo entry in Painter's history.
+    """
+    try:
+        calls = _json_arg(calls_json, "calls_json")
+    except ValueError as exc:
+        return json.dumps({"error": str(exc)})
+    return _call("bridge.batch", {"calls": calls, "name": name}, timeout=600)
+
+
+@mcp.tool()
+def painter_undo(steps: int = 1, redo: bool = False) -> str:
+    """Undo (or redo) history steps in Painter. A painter_surface_paint document, a
+    painter_surface_build stack and a painter_batch are each one step."""
+    return _call("history.redo" if redo else "history.undo", {"steps": steps})
+
+
+@mcp.tool()
+def painter_export_engine(profile: str, out_dir: str, size: int | None = None,
+                          texture_sets_json: str | list[Any] | None = None, file_format: str = "png",
+                          dry_run: bool = False) -> str:
+    """Export packed textures for a game engine and VERIFY the files.
+
+    Profiles: unreal (BaseColor, Normal DirectX, OcclusionRoughnessMetallic, Emissive),
+    unity_urp (BaseMap+alpha, Normal, MetallicSmoothness, Occlusion, Emission),
+    unity_hdrp (BaseMap, Normal, MaskMap, Emission), godot (albedo, normal, orm, emission),
+    gltf (baseColor, normal, occlusionRoughnessMetallic, emissive).
+
+    The export is built from the channels each texture set actually has. The result lists
+    every expected file with the paths written, "missing_files" (expected, not written) and
+    "omitted_channels" (packed channels left empty because the texture set has no such
+    channel). For any other layout use painter_export_textures with a preset.
+
+    Args:
+        size: texture size in pixels (power of two); default: each texture set's own size.
+        dry_run: return the export configuration and expected files without exporting.
+    """
+    try:
+        sets = _json_arg(texture_sets_json, "texture_sets_json")
+    except ValueError as exc:
+        return json.dumps({"error": str(exc)})
+    params: dict[str, Any] = {"profile": profile, "out_dir": out_dir, "format": file_format, "dry_run": dry_run}
+    if size:
+        params["size"] = size
+    if sets:
+        params["texture_sets"] = sets
+    return _call("export.profile", params, timeout=1800)
 
 
 @mcp.tool()

@@ -1,0 +1,81 @@
+# How this compares with other Substance Painter MCP servers
+
+Checked December 2026 from each project's public README or product page. Tool counts are the
+authors' own. This is a private fork of `jwang47/substance-painter-mcp`; nothing here was
+tested by running the other servers.
+
+## The others, in one line each
+
+| Project | Transport | Size | Notable |
+|---|---|---|---|
+| jwang47/substance-painter-mcp (our upstream) | plugin + socket | ~30 tools | baking, smart materials, generator parameter tuning, screenshot |
+| vvvssfffg-blip fork of jwang47 | remote scripting | 74 tools | dry-run previews, rollback, snapshot diff, bake preflight and cancel, instance layers, every effect type, engine export profiles with file verification, filesystem allowlists |
+| MrReverso / elliezu SubstancePainterMCP | startup script + Unix socket (macOS) | 86 tools | viewport, turntable and per-channel capture, export profile with omitted-file check |
+| Navelol/substance-painter-mcp | plugin + TCP | ~48 tools | sandboxed `execute_python` (AST checked), camera / environment / tone mapping |
+| dcc-mcp-substance3d-painter | HTTP MCP server inside Painter | small typed set | no separate server process |
+| MCP Pro for Painter (paid, $15) | remote scripting, no plugin | 215 tools | broadest API coverage: channels, UV tiles, symmetry, display and shader settings, naming / budget validation, unused-resource audit, workflow record and replay, events, undo with one-step mutations, async bake and export |
+
+All of them wrap Painter's Python API. None paints: MrReverso's README says so directly
+("Painter's Python API has no brush strokes"), and none of the others lists a stroke tool.
+
+## What only this one does
+
+* **Real brush strokes and paths.** Tablet events injected into the viewport under an
+  orthographic camera, so a stroke lands where a UV or world coordinate says it should.
+* **Painting by description in world space.** A layer document ("panel lines here, wear on
+  convex edges, grey above this plane, serial number on the fin") is evaluated on a per-texel
+  3D atlas outside Painter and installed as fill layers with masks. Seam-free, in world units,
+  any mesh, UDIMs, about 8 s for a full aircraft livery and under 1 s for an edit.
+* **Eyes that do not depend on the Painter window.** Offline labelled orthographic views with
+  a world grid and part names, pixel picking to 3D, lines traced on a view.
+* **Reference pictures.** A blueprint or photo is registered to the model by silhouette;
+  colours, dark lines or line centrelines are taken from it onto the surface.
+* **A closed loop.** `painter_surface_readback` exports what Painter really computed and
+  compares it with the plan, naming the layers that do not show as planned. Baked AO and
+  curvature from Painter feed the offline engine.
+* **Native, editable result when possible.** `painter_surface_build` turns the same document
+  into geometry masks, generators, anchors and smart materials; only what Painter cannot
+  express becomes a bitmap.
+* Self-checks on every paint call: seam continuity, left / right symmetry, parts touched.
+
+## What others have and we now match
+
+| Capability | Who had it | Here |
+|---|---|---|
+| One undo step and one recompute per operation | MCP Pro, vvvssfffg | paint documents, native builds, line masks and `painter_batch` run inside `ScopedModification` |
+| Batch several calls in one round trip | MCP Pro | `painter_batch`, with `$0.uid` references between calls |
+| Undo / redo | MCP Pro | `painter_undo` (triggers Painter's own Edit menu action; the Python API has no undo call) |
+| Engine export profiles with verification | vvvssfffg, MrReverso, MCP Pro | `painter_export_engine`: unreal, unity_urp, unity_hdrp, godot, gltf; reports missing files and omitted channels |
+| Per-channel capture without the window | MrReverso | `painter_surface_readback` + `painter_surface_view(mode="painter", channel=...)`, from any labelled view |
+
+## What others have and we still lack
+
+Listed by how much it would matter for an LLM texturing an asset, most useful first.
+
+1. **Dry-run and rollback for arbitrary ops** (vvvssfffg). We have undo and a dry run for
+   engine export only.
+2. **Bake preflight** (vvvssfffg, MCP Pro): checks for missing high-poly, cage, UV problems
+   before a long bake. We report UV overlaps at load, nothing bake specific.
+3. **Channel and texture-set management** (MCP Pro): add / remove channels, change bit depth,
+   resize texture sets, UV tile masks. Reachable only through `painter_call` / `painter_exec`.
+4. **Display, shader, environment and symmetry settings** (MCP Pro, Navelol).
+5. **Project QA** (MCP Pro): naming rules, texture budgets, unused resources.
+6. **Instance layers, compare-mask and colour-selection effects** (vvvssfffg, MCP Pro).
+7. **Sandboxed code execution and filesystem allowlists** (Navelol, vvvssfffg). Our
+   `painter_exec` runs anything; acceptable for a single-user private setup, not for sharing.
+8. **Remote scripting transport with no plugin install** (MCP Pro, vvvssfffg). We need the
+   plugin because stroke injection and viewport access need to live inside Painter's Qt loop.
+9. **macOS / Linux testing.** Only verified on Windows with Painter 12.2.
+
+Raw count of thin API wrappers (215 vs our 51) is not on this list on purpose: `painter_call`
+and `painter_batch` reach every bridge op, and `painter_exec` reaches the whole Python API.
+
+## Known weak spots of ours
+
+* Line work extracted automatically from a reference is a first draft: fragments, wobble and
+  ends that do not meet. Hand-traced or section-plane lines are still better.
+* Offline generator previews (edge wear, dirt) approximate Painter's; exact only after
+  `painter_surface_build` and a read-back.
+* The read-back, batch, undo and engine-profile ops were written against the documented API
+  and tested offline with stand-in data; see `docs/api-findings.md` for what has and has not
+  been confirmed in a running Painter.
