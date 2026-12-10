@@ -1,0 +1,49 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# Tooling
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Substance Painter artefacts — large binaries, never commit
+*.spp
+*.spt
+*.spsm
+*.sbsar
+*.fbx
+*.glb
+*.gltf
+
+# Baked / exported texture output
+out/
+exports/
+*.png
+*.jpg
+*.tga
+*.exr
+!docs/**/*.png
+
+# Local machine-specific config
+.env
+local.config.json
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.spp
+*.png
+*.jpg
+*.tgz
+.venv/

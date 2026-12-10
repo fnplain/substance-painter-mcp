@@ -1,0 +1,417 @@
+# Substance Painter API findings
+
+Verified against the **installed** SDK rather than the online docs:
+
+* Substance 3D Painter **12.1.1**
+* Python API **0.3.5** (`resources/python/modules/substance_painter/_version.py`)
+* Bundled CPython **3.13.9** at `resources/pythonsdk/python.exe`
+
+Much of the material online refers to API 0.3.4 / Painter 11.0.0, so everything below is
+one version newer than most documentation assumes.
+
+Everything marked **verified live** was exercised against a running Painter through the
+bridge (`scripts/smoke_test.py`), not just read out of the source.
+
+Module source is readable on disk at:
+
+```
+<install>/resources/python/modules/substance_painter/
+```
+
+This is the authoritative reference — the shipped `.py` files are the real signatures.
+
+---
+
+## Key questions answered
+
+### 1. Does `insert_smart_material` exist? ✅ Yes
+
+`layerstack.insert_smart_material(position, smart_material)` is present at
+`layerstack.py:2293`. The resource must have `Usage.SMART_MATERIAL`.
+
+Also present and useful:
+
+| Call | Purpose |
+| -- | -- |
+| `insert_smart_mask` | Instantiate a smart mask into a mask stack |
+| `create_smart_material` / `export_as_smart_material` | Save a group back out as a reusable smart material |
+| `create_smart_mask` / `export_as_smart_mask` | Same for masks |
+| `insert_generator_effect` | Insert a generator (both `position` and resource are arguments; resource is optional) |
+| `insert_filter_effect` | Insert a filter, resource optional |
+| `insert_anchor_point_effect` | Anchor points, for referencing one layer's output from another |
+
+`create_smart_material` matters more than it first appears: once a look is dialled in, it
+can be captured as a shelf resource and reapplied to the next asset without re-deriving
+it.
+
+### 2. Are smart-material / generator parameters settable? ✅ Yes, and introspectable
+
+This was flagged as the unknown that would cap the project's usefulness. It resolves
+well.
+
+`source.SourceSubstance` (`source.py:769`) exposes:
+
+| Method | Returns |
+| -- | -- |
+| `get_properties()` | `Dict[str, Property]` — full schema |
+| `get_parameters()` | `Dict[str, PropertyValue]` — current values |
+| `set_parameters(dict)` | writes values |
+| `get_preset_list()` | named presets on the substance |
+| `apply_preset(name)` | applies one |
+| `set_source(identifier, source)` | feed an image input |
+
+And `properties.Property` carries `name`, `short_name`, `label`, `widget_type`,
+`enum_values` and `value`.
+
+That metadata is what makes conversational tuning viable: the model can *discover* that a
+generator exposes a "Dirt Level" slider with a given range, instead of guessing parameter
+names. The bridge surfaces it through `source.get_parameters`.
+
+**Caveat on where the parameters live.** The accessor differs by node type:
+
+* `GeneratorEffectNode`, `FilterEffectNode` → `get_source()`
+* `FillLayerNode`, `FillEffectNode` → `get_material_source()` (via `SourceEditorMixin`)
+
+Generators are the ones that carry the wear knobs, so both paths are handled in
+`ops._tunable_source`. Getting this wrong silently targets the wrong object.
+
+A smart material is a *group of layers*, so "tuning the smart material" means walking
+into the group and tuning the generator effects inside it — `painter_layer_tree` returns
+the whole hierarchy with uids in one call for exactly this reason.
+
+**Verified live.** Walking into an inserted smart material, its internal generator
+`mg_edge_damages` exposed 5 parameters (`Level`, `Contrast`, `Damages_Intensity`, ...),
+each with a label and widget type. Setting `Level` from `0.5` to `0.83` round-tripped
+correctly. Conversational tuning is real, not theoretical.
+
+### 3. `BakingParameters` high-poly config ⚠️ Discoverable, not statically named
+
+There are **no** dedicated methods for the high-poly path or cage distance. The typed
+API surface is only:
+
+```
+from_texture_set(ts)      common()                  baker(MeshMapUsage)
+set(dict)                 get/set_curvature_method  get/set_enabled_bakers
+is_baker_enabled          set_baker_enabled         get/set_enabled_uv_tiles
+```
+
+High-poly path, cage, max frontal/rear distance and antialiasing are **string-keyed
+entries in `common()`**, which returns `Dict[str, Property]`. `set()` is a static method
+taking `{Property: value}` — you pass the Property *object* from `common()`, not the
+string.
+
+Practical consequence: **read the keys before writing them**. The bridge's
+`baking.set_parameters` rejects unknown keys with the list of valid ones rather than
+silently dropping them — a silently ignored high-poly path produces a plausible but wrong
+bake, which is worse than an error.
+
+**The actual keys**, read from a live 12.1.1 session (`common()`):
+
+```
+OutputSize        DilationWidth     ApplyDiffusion    LowAsHigh
+HipolyMesh        CageMode          MaxHeight         MaxDepth
+RelativeScale     SmoothNormals     SkewFaceBehavior  OffsetMap
+CageMesh          IgnoreBackface    FilterMethod      LowpolySuffix
+HipolySuffix      BackfaceCullingSuffix               SubSampling
+```
+
+The ones that matter:
+
+* `HipolyMesh` — path to the high-poly scene
+* `MaxHeight` / `MaxDepth` — the cage distances. Dial these **down** on meshes with
+  layered or overlapping shells; a generous cage samples interior surfaces and produces
+  black patches.
+* `CageMode` / `CageMesh` — explicit cage mesh, if the distance controls prove too blunt
+* `IgnoreBackface` and `SkewFaceBehavior` — also relevant to overlapping shells
+
+Per-baker settings come from `baker(MeshMapUsage.AO)` and friends, keyed separately.
+
+**Cage distances are relative by default.** `MaxHeight` ("Max frontal distance") and
+`MaxDepth` ("Max rear distance") both default to `0.01`, and `RelativeScale` defaults to
+`True` — meaning a *fraction of the bounding box*, not centimetres. On a ~370cm vehicle
+that default works out to ≈3.7cm of cage in each direction, which is easily enough to
+reach an interior shell on a mesh with layered geometry. If a bake comes back with black
+patches, this is the first thing to check; `0.003` (≈1.1cm at that scale) is a safer
+starting point. Set `RelativeScale` to `False` to work in absolute units instead.
+
+### 4. Headless operation ❌ Not via this bridge
+
+The bridge is a Qt server on Painter's UI event loop, so it needs Painter running. It
+does **not** need `--enable-remote-scripting`.
+
+For CI-style batch work, Painter supports a separate `--enable-remote-scripting` HTTP
+endpoint on port 60041 (the flag string is present in the 12.1.1 binary). That path was
+deliberately not taken here — see below.
+
+---
+
+## Why the plugin, not remote scripting
+
+Remote scripting is the more obvious starting point. Two findings pushed the other way:
+
+1. **Thread affinity.** The `substance_painter` API must be called from the main/UI
+   thread. A `QTcpServer` created inside a plugin lives on Painter's event loop, so
+   handlers run on the correct thread by construction. This is the root cause of the
+   result-marshalling awkwardness in other implementations, which tend to shuttle results
+   through a temp file.
+2. **Undocumented wire format.** Adobe does not document the remote-scripting request
+   shape; the endpoint had to be reverse-engineered from strings in the binary. Owning
+   both ends of a plugin protocol removes that unknown entirely.
+
+Cost: the plugin has to be installed, and Painter must be running with it enabled.
+
+---
+
+## Plugin loading: `plugins/` vs `startup/`
+
+From `resources/python/modules/substance_painter_plugins.py`, Painter searches each
+plugin path for three subdirectories:
+
+| Directory | Behaviour |
+| -- | -- |
+| `plugins/` | **Optional components.** Discovered and listed in the Python > Plugins menu, but `start_plugin()` is *not* called until the user enables them. The choice is remembered. |
+| `startup/` | Loaded and started automatically at application launch (`load_startup_modules()`). |
+| `modules/` | Utility modules added to `sys.path`, never started. |
+
+This is a real install trap: dropping the plugin into `plugins/` and restarting Painter
+looks like a silent failure — the module never appears in "Loaded plugins" in the log and
+the port never opens — when in fact it just needs ticking once.
+
+`_list_available_plugins` resolves each candidate with `importlib.util.find_spec` and
+checks that the module's origin sits under the plugins directory, so a **package**
+directory works as well as a single `.py` file (its origin is `<pkg>/__init__.py`).
+
+`scripts/install_plugin.py --startup` targets `startup/` for a no-UI-step install.
+
+Note also `plugins/` takes precedence over `startup/` on `sys.path`, and a module may
+define `discard_plugin()` to exclude itself from discovery conditionally.
+
+## Gotchas found by running it
+
+Each of these silently produced wrong behaviour rather than an obvious error.
+
+### ⚠️ `HipolyMesh` needs a `file:///` URL, not a path — silent no-op otherwise
+
+The worst one found. Setting `HipolyMesh` to `C:/path/high.fbx`:
+
+* is accepted without error
+* **reads back unchanged**, so a verify-after-write check passes
+* bakes in ~4s and reports `BakingStatus.Success`
+* produces **nothing** for every map that needs the high poly
+
+Only `WorldSpaceNormal` and `Position` appeared — precisely the two maps derived
+from the low poly alone. `Normal`, `AO`, `Curvature`, `Thickness` and `ID` were all
+silently absent.
+
+With `file:///C:/path/high.fbx` the same bake takes ~12s and produces all maps.
+Controlled A/B with the mesh maps cleared between runs:
+
+| `HipolyMesh` value | Result |
+| -- | -- |
+| `C:/.../high.fbx` | Success in 4s, Normal/AO/Curvature all `None` |
+| `file:///C:/.../high.fbx` | Success in 10s, all maps present |
+
+This is an easy failure to miss: a
+plausible-looking result from a step that quietly did nothing. The bridge now
+converts File/FileList parameters to URLs automatically (`ops._as_file_url`), keyed
+off the property's `widget_type`, so a plain path works. `CageMesh` is the same
+widget type and gets the same treatment. Multiple paths are `;`-separated.
+
+### `get_node_by_uid` returns a single node, not a list
+
+Annotated `-> List[Union[HierarchicalNode, EffectNode]]`, but it returns the node
+itself. Indexing `[0]` raises `TypeError: 'FillLayerNode' object is not subscriptable`.
+The bridge handles both shapes.
+
+### `Property` members are methods, not properties
+
+`value`, `label`, `widget_type`, `name`, `short_name` and `enum_values` are all plain
+methods. Reading `prop.value` without calling it yields a bound method, which serialises
+to a useless string instead of erroring — the parameter list looks populated but every
+value is garbage. `enum_values()` is meaningful only for `Combobox` widgets.
+
+### Shelf usage tokens strip underscores
+
+`resource.search("u:smart_material")` returns **zero** results while
+`u:smartmaterial` returns 121. The token is the enum name lowercased with separators
+removed, and an unknown usage matches nothing rather than raising:
+
+| Usage enum | Query token |
+| -- | -- |
+| `SMART_MATERIAL` | `u:smartmaterial` |
+| `SMART_MASK` | `u:smartmask` |
+| `BASE_MATERIAL` | `u:basematerial` |
+| `COLOR_LUT` | `u:colorlut` |
+| `GENERATOR`, `FILTER`, `PROCEDURAL`, `ALPHA` | unchanged |
+
+The bridge normalises either spelling. Shelf contents on a stock 12.1.1 install with
+starter assets: 2042 resources — 529 alpha, 276 procedural, 246 brush, 149 texture,
+**121 smart material**, 106 base material, 66 smart mask, 62 filter, 21 generator.
+
+Also note `Resource.usages()` raises `'postfx' is not a valid Usage` for 25 starter
+resources — a usage exists in the app that is missing from the Python enum, so iterating
+usages needs a guard.
+
+### `exportParameters` replaces the preset's defaults
+
+Supplying `exportParameters` does not merge with the preset — it overrides. Passing only
+`fileFormat` and `sizeLog2` drops the padding setting and the whole export fails with
+`padding algorithm could not be resolved`. The trap is that the missing key is not the
+one named in the error, and nothing in the config looks wrong.
+
+At least this one fails loudly. The bridge fills in `paddingAlgorithm: "infinite"` when
+`exportParameters` is given without it, so the obvious config just works; pass the key
+explicitly to choose a different algorithm.
+
+### The glTF preset also writes the .glb
+
+`export-preset-generator://gltf` emits `Untitled.glb`, `.gltf` and `.bin` alongside the
+PNGs — so a web-ready `.glb` comes straight out of the
+export step rather than needing a separate assembly pass. Maps are named
+`<TextureSet>_baseColor`, `_normal`, `_occlusionRoughnessMetallic`.
+
+### Fill sources take a ResourceID, and Color has no alpha
+
+`set_source(channel, source)` accepts a `ResourceID`, a `Color`, or an
+`AnchorPointEffectNode` — but not a file path. A bitmap must first go through
+`resource.import_project_resource(path, Usage.TEXTURE)`; the bridge's
+`layers.set_fill_source` does both in one step.
+
+`colormanagement.Color(r, g, b, color_space=None)` takes **three** components — a fourth
+positional argument is the colour space, not alpha, so passing RGBA silently sets a
+bogus colour space.
+
+### Export presets are not shelf resources
+
+`resource.search("u:export")` returns nothing. The built-in presets come from
+`export.list_predefined_export_presets()`, returning objects with `.name` and `.url`
+(e.g. `export-preset-generator://viewport2d`). The bridge merges those with shelf
+results.
+
+### `project.create` returns before the project is usable
+
+Creation and opening are asynchronous. Immediately afterwards `project.is_open()` is
+already `True`, but `textureset.all_texture_sets()` is empty and every subsequent call
+fails with "Project has no texture sets". Readiness means `is_open() and
+is_in_edition_state() and not is_busy()` **and** texture sets actually existing.
+
+The bridge cannot block waiting for this — the load runs on the same Qt event loop that
+serves bridge requests, so blocking would deadlock. Hence `project.status` for the client
+to poll; the MCP tools do this automatically.
+
+### Opacity and blending need an explicit channel outside mask stacks
+
+`set_opacity(v)` on a normal layer raises a bare `ValueError` that does not name the
+missing argument. Outside a mask stack a `ChannelType` is required
+(`BaseColor`, `Roughness`, ...). The bridge checks `is_in_mask_stack()` and returns an
+actionable message.
+
+### Reloading a plugin package needs a `reload_plugin` hook
+
+`importlib.reload` on a package only re-executes `__init__.py`; submodules stay cached,
+so edits to `ops.py` appear to do nothing. Painter calls a module-level `reload_plugin()`
+between reloading and restarting for exactly this. Reload `registry` before `ops`, since
+reloading the registry empties the op table that importing `ops` refills. See
+`scripts/reload_plugin.py` for hot-reloading without restarting Painter.
+
+## Other API notes
+
+### Baking is asynchronous
+
+There is no synchronous `bake()` in 0.3.5 — only `bake_async(texture_set)` and
+`bake_selected_textures_async()`, both returning a `StopSource` with `request_stop()`.
+
+Completion is signalled by events, not a return value:
+
+* `BakingProcessAboutToStart(stop_source)`
+* `BakingProcessProgress(progress: float)` — 0.0 to 1.0
+* `BakingProcessEnded(status: BakingStatus)`
+
+Subscribe via `event.DISPATCHER.connect_strong(EventClass, callback)`. Use
+`connect_strong`, not `connect` — plain `connect` holds a weak reference, so a
+module-level callback can be garbage collected and silently stop firing.
+
+The bridge subscribes at plugin start and exposes `baking.status` for polling.
+
+### Resource search
+
+`resource.search(query)` takes Painter's shelf query syntax. `u:` filters by usage:
+
+```
+u:smart_material rust
+u:generator edge
+u:export
+```
+
+Usage values are in `resource.Usage` — `SMART_MATERIAL`, `SMART_MASK`, `GENERATOR`,
+`FILTER`, `PROCEDURAL`, `EXPORT`, `TEXTURE`, `ALPHA`, `BASE_MATERIAL`, and more.
+
+`StandardQuery` provides `ALL_RESOURCES`, `PROJECT_RESOURCES` (`s:project!`),
+`SESSION_RESOURCES`, `SHELVES_RESOURCES`.
+
+### Enums are native, not `enum.Enum`
+
+Many enums are created through `_utility.expose_private_obj` wrapping a pybind type —
+`BlendingMode`, `MaskBackground`, `ChannelType`, `ProjectSaveMode`, `NormalMapFormat`,
+`TangentSpace`, `BakingStatus`. They do **not** support `EnumType["Name"]` subscripting,
+so resolve members with `getattr`. `resource.Usage` and `layerstack.NodeStack` *are* real
+`enum.Enum`s. The bridge normalises both through `ops._enum_member`.
+
+### Insert positions
+
+`InsertPosition` is built with `from_textureset_stack(stack)`, `above_node(node)`,
+`below_node(node)`, or `inside_node(node, NodeStack.{Substack,Content,Mask})`.
+Masks are reached through `inside_node(layer, NodeStack.Mask)`.
+
+### `ScopedModification`
+
+`layerstack.ScopedModification(name)` is a context manager that batches edits and defers
+texture recomputation. Not yet used by the bridge — worth adding around multi-step stack
+construction once the first milestone is running, since each op currently triggers its
+own recompute.
+
+---
+
+## A verified end-to-end run
+
+Weathering an existing textured asset: start from a baked albedo as the base layer rather
+than painting from scratch, bake mesh maps from a high-poly, then drive wear from those
+maps. Run end to end through the bridge against Painter 12.1.1, with real values:
+
+1. `painter_create_project(mesh_file_path=".../low.fbx", default_texture_resolution=4096)`
+   → waits for readiness automatically, since creation returns before the project is usable
+2. `painter_insert_layer(kind="fill", name="Base color")`
+3. `painter_set_fill_source(uid=..., channel="BaseColor", file_path=".../basecolor_4k.png")`
+   → imports and assigns as a `SourceBitmap`, preserving detail that cannot be
+   regenerated procedurally
+4. `painter_set_baking_parameters(common_json='{"HipolyMesh": ".../high.fbx",
+   "MaxHeight": 0.003, "MaxDepth": 0.003}')` — plain paths are fine, the bridge converts
+   them to the `file:///` URLs the API silently requires
+5. `painter_bake()` → `BakingStatus.Success` in ~12s for a 1.9M-triangle high-poly,
+   all 7 maps present
+6. Build the weathering stack — a group of masked fill layers driven by generators:
+   `mg_dripping_rust` for broad oxidation, `mg_metal_edge_wear` for edges and bolts,
+   `mg_position` multiplied into the mask to bias wear vertically. Then
+   `painter_layer_tree()` → `painter_get_parameters(uid=...)` →
+   `painter_set_parameters(...)`, checking each change with `painter_screenshot()`
+7. `painter_export_textures` with `export-preset-generator://gltf` and
+   `paddingAlgorithm: "infinite"` → baseColor / normal / occlusionRoughnessMetallic PNGs
+   plus a ready `.glb`
+
+Step 6 is the loop the tool exists for, and the only step that needs human judgement —
+the rest is deterministic and scriptable.
+
+### Notes from doing step 6
+
+* Generator names come from `.sbsar` files and are `"<file>/<graph>"`, e.g.
+  `mg_dripping_rust/mg_dripping_rust`. Free-text search does not reliably match these;
+  the bridge resolves against the usage-filtered list instead.
+* `3d_linear_gradient` takes its direction from two world-space points
+  (`point_1_world` / `point_2_world`) whose defaults are not aligned to any particular
+  axis, so it does very little out of the box. `mg_position` is the better tool for
+  height-biased wear: it has explicit `position_direction_topbottom_*` controls with
+  their own invert and blend mode.
+* Mask effects blend with each other, so a positional gradient set to `Multiply` on top of
+  a wear generator is how "more here, less there" gets expressed.
+* Effects inside a mask stack accept `set_opacity`/`set_blending_mode` without a channel;
+  layers outside one do not.

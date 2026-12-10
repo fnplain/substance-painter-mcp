@@ -1,0 +1,316 @@
+# substance-painter-mcp
+
+An MCP server for driving **Adobe Substance 3D Painter** conversationally — bake mesh maps,
+stack smart materials, and tune generator parameters by talking to the app instead of
+guessing weights and re-baking.
+
+Built for look-dev iteration, where weathering is authored by taste against a reference
+rather than by fixed numbers.
+
+## Requirements
+
+* **Substance 3D Painter 12.x** (developed against 12.1.1 / Python API 0.3.5), running
+* **Python 3.10+** for the MCP server
+
+Windows, macOS and Linux. No launch flags and no `--enable-remote-scripting` — Painter can
+be started normally. If you have no Python installed, Painter bundles a complete CPython
+3.13 at `<install>/resources/pythonsdk/python.exe` that works fine.
+
+## Native brush strokes and paths (private fork addition)
+
+Painter's Python API cannot paint, so this fork paints the way a pen tablet does:
+the bridge plugin sends `QTabletEvent`s (with pressure) straight to Painter's 3D
+viewport widget from inside Painter's own Qt event loop. Painter's brush engine
+does the painting, so the result is ordinary paint on a paint layer or mask, with
+the current brush, alpha, material, symmetry and undo. The OS mouse is never used.
+
+Precision comes from the camera, not from guessing pixels. For each part of a
+stroke the camera is switched to orthographic, pointed straight down the surface
+normal and centred on the stroke, so the world-to-pixel mapping is exact. UV and
+world points are mapped onto the surface through an exported copy of the mesh
+(`meshindex.py`, pure Python). The user's camera is restored afterwards.
+
+Measured on Painter 12.2 by exporting the base colour and checking pixels: strokes
+land within about half a texel at 1024px (median 0.3 to 0.6 px off), and Path-tool
+vertices within 1 px.
+
+| Tool | What it does |
+| -- | -- |
+| `painter_paint_stroke` | Native strokes through UV, world or screen points, with per-point pressure. A few control points are smoothed into a curve that follows the surface. Splits at UV seams and where the surface turns. |
+| `painter_paint_path` | An editable Path-tool path (paint along, filled, ribbon, erase, smudge) through UV or world vertices; optional `close`. |
+| `painter_set_brush` / `painter_get_brush` | Tool, size, flow, stroke opacity, spacing, colours and material sliders (Roughness, Metallic, Height, ...). |
+| `painter_surface_lookup` | UV or world points to surface position and normal, to check points before painting. |
+| `painter_get_camera` / `painter_set_camera` | Read or set the viewport camera. |
+
+Coordinates: UV (0,0) is the bottom-left of the texture and (1,1) the top-right.
+
+Notes and limits:
+
+* The 3D viewport must be visible (not minimised, not 2D-only view).
+* Geometry in front of the target along its normal can catch the stroke (deep
+  cavities, overlapping shells).
+* The mesh is re-exported when the project changes; pass `refresh_mesh` to
+  `painter_surface_lookup` after reloading a mesh in the same project.
+* Brush, alpha and material presets from the shelf are not set yet; choose them
+  in Painter, or use `painter_set_brush` for the values.
+
+`scripts/e2e_mcp.py` paints a test smiley and a closed path through a real MCP
+client session. `tests/test_meshindex.py` covers the maths.
+
+## Seeing the model and drawing on what you see (private fork addition)
+
+The loop an LLM uses to paint accurately:
+
+1. `painter_capture_views` returns an image: labelled orthographic views
+   (front, right, top, three-quarter, close-ups on any point or part) with a
+   0..1 grid, part names and an axis legend. Source "viewport" is Painter's
+   real render (the window is held on top for about a second per view, with
+   a check that nothing covered it); "mesh" is a built-in render coloured by
+   part or texture set that never touches the screen.
+2. `painter_pick` turns [x, y] on a view into the exact surface point,
+   normal, UV, texture set and part (ray cast against the mesh).
+3. `painter_draw` takes shapes in a view's coordinates and puts them on the
+   model exactly where they are in the image: lines and outlines, filled
+   regions (markings, painted panels), rivet rows, as a crisp mask or as
+   native brush strokes painted in that view's camera. It returns a check
+   image of the same view.
+4. `painter_add_reference` aligns a reference image (blueprint, panel
+   diagram, photo) to a view from 2+ matching points and shows the overlay;
+   `painter_draw` shapes with `ref_id` are then given in the reference's own
+   coordinates, so tracing a diagram lands on the model.
+
+Views persist (by id) across calls and plugin reloads.
+
+## Panel lines, rivets and other line-work masks (private fork addition)
+
+`painter_line_mask` builds line work on the 3D mesh and bakes it into a black
+and white mask on a fill layer (lines white, everything else exactly black).
+One call does a whole aircraft:
+
+```json
+[
+  {"type": "sections", "axis": "z", "spacing": 60, "group": "Fuselage",
+   "rivets": {"spacing": 4.5, "offset": [2.2, -2.2], "diameter_px": 1.8}},
+  {"type": "sections", "axis": "y", "spacing": 45, "group": "Fuselage"},
+  {"type": "edges", "kind": ["group_boundary", "open_boundary"], "min_length": 8}
+]
+```
+
+How it works:
+
+1. **Line sources** (`geometry.py`): plane sections (frames and stringers),
+   mesh edges (group/material/open boundaries, sharp edges, UV seams) and free
+   polylines in world or UV space, all as surface chains with exact UVs.
+2. **Outer skin only** (`visibility.py`): each line sample is ray-cast over the
+   hemisphere above it; parts that see little sky (cockpit tub, intake ducts,
+   inner faces) are dropped.
+3. **Rivets**: rows along any chain, offset sideways along the surface.
+4. **Rasterize in UV** (`uvmask.py`): antialiased QPainter lines with round
+   caps at texture resolution. Widths are in world units (converted per island
+   with the local texel density) or in texels. Every piece is clipped to its own
+   UV island, so nothing bleeds across the atlas.
+5. **Layer** (`panels.py`): a fill layer with a black mask and a fill effect
+   holding the bitmap, one per texture set. Pass `layer_uids_json` to update
+   the same layers on later runs.
+
+Measured on a 40k-triangle fighter, two 2K texture sets, 48 m of lines and
+7,700 rivets: about 16 s in total (geometry under 1 s, exterior test about 8 s
+on first use and cached afterwards, rasterizing about 4 s). The same line work
+painted with native brush strokes takes about 12 s per metre of line (about
+10 minutes for the jet) and is blocked by parts in front of the surface; the
+Path tool takes about 40 s per metre. Native strokes stay the right tool for
+hand-painted, pressure-driven work; masks of line work should use
+`painter_line_mask`.
+
+Note: Painter's `Camera.orthographic_height` is in units of the scene's
+bounding radius, not world units. `painter_get_camera` reports `world_height`
+and `painter_set_camera` accepts it.
+
+## Install
+
+### 1. Install the bridge plugin into Painter
+
+```bash
+python scripts/install_plugin.py
+```
+
+This copies `painter_plugin/substance_painter_mcp_bridge` into Painter's user plugin
+folder, `<Documents>/Adobe/Adobe Substance 3D Painter/python/plugins/`. On Windows the
+Documents location is read from the shell-folder registry, so OneDrive redirection and
+moved Documents folders are handled; pass `--plugins-dir` to override.
+
+Use `--link` to symlink instead of copy while developing (needs Developer Mode or an
+elevated shell on Windows), and `--uninstall` to remove it.
+
+### 2. Enable it in Painter
+
+**Python → Reload Plugins Folder**, then tick `substance_painter_mcp_bridge` under
+**Python → Plugins**.
+
+> **This step is required.** Painter treats everything in `python/plugins/` as an
+> *optional component*: modules are discovered but not started until enabled. Only
+> `python/startup/` loads automatically. Painter remembers the choice, so this is
+> one-time — but a fresh install that skips it will simply never open the port.
+
+Prefer no UI step? `python scripts/install_plugin.py --startup` installs into
+`startup/` instead, which always loads, at the cost of losing the on/off toggle.
+
+Either way the log window should show:
+
+```
+[substance-painter-mcp] listening on 127.0.0.1:60043
+```
+
+### 3. Install the MCP server
+
+```bash
+python -m venv .venv
+.venv/Scripts/python -m pip install -e .     # .venv/bin/python on macOS/Linux
+```
+
+### 4. Register it with your MCP client
+
+```json
+{
+  "mcpServers": {
+    "substance-painter": {
+      "command": "C:/Users/you/code/substance-painter-mcp/.venv/Scripts/python.exe",
+      "args": ["-m", "substance_painter_mcp"]
+    }
+  }
+}
+```
+
+Then call `painter_status` — it distinguishes "Painter isn't running" from "that
+operation was invalid", so it's the right first thing to try when something fails.
+
+### Configuration
+
+| Variable | Default | Meaning |
+| -- | -- | -- |
+| `SP_MCP_BRIDGE_HOST` | `127.0.0.1` | Bind/connect address |
+| `SP_MCP_BRIDGE_PORT` | `60043` | Bridge port |
+| `SP_MCP_BRIDGE_TIMEOUT` | `600` | Client socket timeout, seconds |
+
+The bridge binds to loopback only. It executes arbitrary Python inside Painter by design
+(`painter_exec`), so do not expose the port beyond localhost.
+
+## Tools
+
+| Tool | Purpose |
+| -- | -- |
+| `painter_status` | Reachability and version check |
+| `painter_project_info` / `painter_create_project` / `painter_open_project` / `painter_save_project` | Project lifecycle |
+| `painter_search_resources` | Find smart materials, generators, masks, export presets |
+| `painter_get_baking_parameters` / `painter_set_baking_parameters` | Inspect and set bake settings, including high-poly path and cage distance |
+| `painter_bake` / `painter_baking_status` | Bake mesh maps (async, with optional wait) |
+| `painter_layer_tree` | Read the layer stack; every node has a `uid` |
+| `painter_insert_smart_material` | Instantiate a shelf smart material |
+| `painter_insert_layer` / `painter_insert_generator` / `painter_add_mask` | Build stacks |
+| `painter_set_fill_source` / `painter_import_resource` | Assign a bitmap or flat colour to a fill layer's channel |
+| `painter_set_layer` / `painter_delete_layer` | Name, visibility, opacity, blending mode; delete |
+| `painter_screenshot` | **Capture the viewport** — see the result instead of inferring it |
+| `painter_get_parameters` / `painter_set_parameters` / `painter_apply_preset` | **Tune generators** — the look-dev loop |
+| `painter_list_export_presets` / `painter_export_textures` | Export maps |
+| `painter_list_ops` / `painter_call` / `painter_exec` | Escape hatches |
+
+### The tuning loop
+
+`painter_get_parameters` is the tool that makes conversational iteration work. It returns
+each parameter's key, human label, widget type, current value and enum options, so the
+model discovers that a rust generator exposes *Dirt Level* rather than guessing at names:
+
+```
+painter_layer_tree()                        → find the generator's uid
+painter_get_parameters(uid=42)              → see what knobs exist
+painter_set_parameters(uid=42, '{"Dirt Level": 0.7}')
+painter_screenshot()                        → look at what that did
+```
+
+`painter_screenshot` closes the loop. Without it the model is editing blind and has to
+trust that a parameter did what it claims; with it, each change can actually be checked.
+
+A smart material is a group of layers, so tuning one means walking into the group and
+adjusting the generator effects inside it. `painter_layer_tree` returns the full
+hierarchy with uids in a single call for that reason.
+
+Wear is driven by the baked mesh maps via generators — `mg_metal_edge_wear` for edges and
+bolts, `mg_dirt` for crevices, `mg_position` multiplied into a mask to bias wear
+vertically. Mask effects blend with each other, which is how "heavier down low, lighter
+up top" gets expressed.
+
+## How it works
+
+```
+Claude  ──stdio──>  MCP server (this repo, any Python)
+                          │
+                          │  newline-delimited JSON over TCP, loopback only
+                          ▼
+                    Bridge plugin (runs inside Painter, Qt server on the main thread)
+                          │
+                          ▼
+                    substance_painter Python API
+```
+
+The bridge is a **Painter plugin** rather than the `--enable-remote-scripting` HTTP
+endpoint, for two reasons:
+
+1. **No launch flag.** Painter can be started normally, including from Creative Cloud.
+2. **Thread affinity.** The `substance_painter` API is only safe to call from the main/UI
+   thread. A Qt `QTcpServer` created inside the plugin lives on Painter's own event loop,
+   so every request handler already runs on the right thread — no cross-thread
+   marshalling and no temp-file result passing.
+
+### Wire protocol
+
+Newline-delimited JSON, one object per line:
+
+```
+→ {"id": 1, "op": "layers.tree", "params": {"deep": true}}
+← {"id": 1, "ok": true, "result": {...}}
+← {"id": 1, "ok": false, "error": {"kind": "no_project", "message": "..."}}
+```
+
+`json.dumps` escapes newlines inside strings, so a serialised message never contains a
+raw newline of its own and the framing is safe.
+
+## Development
+
+```bash
+.venv/Scripts/python -m pytest      # protocol tests, no Painter needed
+.venv/Scripts/python -m ruff check .
+```
+
+`tests/` runs the bridge client against a fake NDJSON server, so framing, error mapping
+and reconnect-after-plugin-reload are covered without the application installed. Anything
+touching the `substance_painter` API needs Painter running.
+
+Against a running Painter:
+
+```bash
+python scripts/smoke_test.py                      # exercise the bridge end to end
+python scripts/reload_plugin.py                   # hot-reload after editing the plugin
+python scripts/smoke_test.py --mesh mesh.fbx --force   # also create a project
+```
+
+`reload_plugin.py` avoids a Painter restart on every edit. Install the plugin with
+`--link` so the files are already in place and only the reload is needed.
+
+## Notes and limitations
+
+* **Baking is asynchronous.** API 0.3.5 has no synchronous `bake()`, only `bake_async`.
+  The bridge tracks progress through Painter's `BakingProcessProgress` /
+  `BakingProcessEnded` events and `painter_bake` polls to completion by default.
+* **Cage distance matters on meshes with overlapping shells.** Cage distances are
+  *relative to the bounding box* by default, and a generous cage samples interior
+  surfaces and produces black patches. Read the real key names with
+  `painter_get_baking_parameters` before setting them — they come from Painter, not from
+  this server.
+* **One bake at a time.** The bridge rejects a second concurrent bake.
+
+See [docs/api-findings.md](docs/api-findings.md) for what was verified against the
+installed SDK, including several silent-failure modes worth knowing about.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

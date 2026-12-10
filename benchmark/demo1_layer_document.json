@@ -1,0 +1,462 @@
+{
+ "layers": [
+  {
+   "name": "Base Light Aircraft Grey",
+   "fill": {
+    "basecolor": "#b4b8b6",
+    "roughness": 0.55,
+    "metallic": 0
+   },
+   "mask": "all"
+  },
+  {
+   "name": "Upper Barley Grey",
+   "fill": {
+    "basecolor": "#8a9096",
+    "roughness": 0.55
+   },
+   "mask": {
+    "union": [
+     {
+      "facing": {
+       "dir": [
+        0,
+        1,
+        0
+       ],
+       "lo": -0.12,
+       "hi": 0.05
+      }
+     },
+     {
+      "parts": [
+       "Optimized Rudder"
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "name": "Sun fade",
+   "fill": {
+    "basecolor": "#a3a9ae"
+   },
+   "opacity": 0.5,
+   "mask": {
+    "mul": [
+     {
+      "facing": {
+       "dir": [
+        0,
+        1,
+        0
+       ],
+       "lo": 0.6,
+       "hi": 1.0
+      }
+     },
+     {
+      "levels": [
+       {
+        "noise": {
+         "scale": 60,
+         "seed": 2
+        }
+       },
+       0.4,
+       0.7
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "name": "Panel lines",
+   "fill": {
+    "basecolor": "#2a2c2e",
+    "roughness": 0.8
+   },
+   "opacity": 0.85,
+   "mask": {
+    "curves": {
+     "chains": "v4_chains.json",
+     "width": 1.5
+    }
+   }
+  },
+  {
+   "name": "Panel line grime",
+   "fill": {
+    "basecolor": "#4a4740"
+   },
+   "opacity": 0.35,
+   "mask": {
+    "mul": [
+     {
+      "band": {
+       "chains": "v4_chains.json",
+       "radius": 5,
+       "power": 2
+      }
+     },
+     {
+      "noise": {
+       "scale": 8,
+       "seed": 5
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "Edge wear",
+   "fill": {
+    "basecolor": "#d6d8da",
+    "metallic": 1,
+    "roughness": 0.3
+   },
+   "mask": {
+    "mul": [
+     {
+      "edges": {
+       "kind": "convex",
+       "min_angle": 40,
+       "radius": 2.5,
+       "power": 2
+      }
+     },
+     {
+      "levels": [
+       {
+        "noise": {
+         "scale": 6,
+         "seed": 3
+        }
+       },
+       0.45,
+       0.6
+      ]
+     },
+     {
+      "not_parts": [
+       "Landing Gear Open",
+       "Hardpoints"
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "name": "Belly grime streaks",
+   "fill": {
+    "basecolor": "#3d372e"
+   },
+   "opacity": 0.3,
+   "mask": {
+    "mul": [
+     {
+      "facing": {
+       "dir": [
+        0,
+        -1,
+        0
+       ],
+       "lo": 0.1,
+       "hi": 0.8
+      }
+     },
+     {
+      "levels": [
+       {
+        "noise": {
+         "scale": 25,
+         "seed": 7,
+         "stretch": [
+          1,
+          1,
+          6
+         ]
+        }
+       },
+       0.55,
+       0.8
+      ]
+     },
+     {
+      "gradient": {
+       "start": [
+        0,
+        0,
+        300
+       ],
+       "end": [
+        0,
+        0,
+        -300
+       ],
+       "ease": "smooth"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "Exhaust soot",
+   "fill": {
+    "basecolor": "#1e1c1a",
+    "roughness": 0.9
+   },
+   "opacity": 0.85,
+   "mask": {
+    "mul": [
+     {
+      "gradient": {
+       "start": [
+        0,
+        0,
+        -430
+       ],
+       "end": [
+        0,
+        0,
+        -640
+       ],
+       "ease": "smooth"
+      }
+     },
+     {
+      "levels": [
+       {
+        "noise": {
+         "scale": 10,
+         "seed": 9,
+         "stretch": [
+          1,
+          1,
+          3
+         ]
+        }
+       },
+       0.25,
+       0.7
+      ]
+     },
+     {
+      "not_parts": [
+       "Horizontal Stabilizer Left",
+       "Horizontal Stabilizer Right",
+       "Optimized Rudder"
+      ]
+     },
+     {
+      "box": {
+       "lo": [
+        -80,
+        -60,
+        null
+       ],
+       "hi": [
+        80,
+        45,
+        null
+       ],
+       "feather": 15
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "Roundel blue",
+   "fill": {
+    "basecolor": "#8fb2cf"
+   },
+   "mask": {
+    "union": [
+     {
+      "disc": {
+       "center": [
+        330.0,
+        18.4,
+        -150.2
+       ],
+       "radius": 34,
+       "normal": [
+        0,
+        1,
+        0
+       ]
+      }
+     },
+     {
+      "disc": {
+       "center": [
+        -330.0,
+        18.4,
+        -150.2
+       ],
+       "radius": 34,
+       "normal": [
+        0,
+        1,
+        0
+       ]
+      }
+     },
+     {
+      "disc": {
+       "center": [
+        152.7,
+        9.4,
+        149.5
+       ],
+       "radius": 22,
+       "normal": [
+        1,
+        0,
+        0
+       ]
+      }
+     },
+     {
+      "disc": {
+       "center": [
+        -152.5,
+        9.4,
+        149.5
+       ],
+       "radius": 22,
+       "normal": [
+        -1,
+        0,
+        0
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "Roundel pink",
+   "fill": {
+    "basecolor": "#d79aa2"
+   },
+   "mask": {
+    "union": [
+     {
+      "disc": {
+       "center": [
+        330.0,
+        18.4,
+        -150.2
+       ],
+       "radius": 14,
+       "normal": [
+        0,
+        1,
+        0
+       ]
+      }
+     },
+     {
+      "disc": {
+       "center": [
+        -330.0,
+        18.4,
+        -150.2
+       ],
+       "radius": 14,
+       "normal": [
+        0,
+        1,
+        0
+       ]
+      }
+     },
+     {
+      "disc": {
+       "center": [
+        152.7,
+        9.4,
+        149.5
+       ],
+       "radius": 9,
+       "normal": [
+        1,
+        0,
+        0
+       ]
+      }
+     },
+     {
+      "disc": {
+       "center": [
+        -152.5,
+        9.4,
+        149.5
+       ],
+       "radius": 9,
+       "normal": [
+        -1,
+        0,
+        0
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "Serial ZE961",
+   "fill": {
+    "basecolor": "#2b2d30"
+   },
+   "mask": {
+    "union": [
+     {
+      "text": {
+       "text": "ZE961",
+       "center": [
+        121.3,
+        25.4,
+        -330.2
+       ],
+       "right": [
+        0,
+        0,
+        -1
+       ],
+       "up": [
+        0,
+        1,
+        0
+       ],
+       "height": 14
+      }
+     },
+     {
+      "text": {
+       "text": "ZE961",
+       "center": [
+        -121.3,
+        25.4,
+        -330.2
+       ],
+       "right": [
+        0,
+        0,
+        1
+       ],
+       "up": [
+        0,
+        1,
+        0
+       ],
+       "height": 14
+      }
+     }
+    ]
+   }
+  }
+ ]
+}

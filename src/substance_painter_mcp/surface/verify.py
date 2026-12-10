@@ -1,0 +1,140 @@
+"""Numeric self-checks for compiled layers, so the model does not have to eyeball defects.
+
+seams(): every mesh edge that is a UV seam is sampled from both sides; a painted value
+         that differs across the seam is a visible break.
+symmetry(): compares each painted texel with the mirror point across a plane.
+parts_touched(): which parts a mask lands on (catch overspill such as soot on the fin).
+"""
+from __future__ import annotations
+
+import numpy as np
+from PIL import Image
+
+from .atlas import Atlas
+from .mesh import Mesh
+
+
+def _load(path):
+    return np.asarray(Image.open(path), np.float32) / 255.0
+
+
+def _bilinear(img, uv):
+    H, W = img.shape
+    x = np.clip(uv[:, 0] * W - 0.5, 0, W - 1.001)
+    y = np.clip((1 - uv[:, 1]) * H - 0.5, 0, H - 1.001)
+    x0, y0 = np.floor(x).astype(int), np.floor(y).astype(int)
+    fx, fy = x - x0, y - y0
+    return (img[y0, x0] * (1 - fx) * (1 - fy) + img[y0, x0 + 1] * fx * (1 - fy) +
+            img[y0 + 1, x0] * (1 - fx) * fy + img[y0 + 1, x0 + 1] * fx * fy)
+
+
+def seam_edges(mesh: Mesh, weld: float = 1e-3):
+    """Arrays for every pair of triangles sharing a 3D edge whose UVs (or texture set) differ:
+    f0, f1 (F,), uv0, uv1 (F,2,2) edge endpoints in each triangle's UVs (same 3D order), p (F,2,3)."""
+    if getattr(mesh, "_seams", None) is not None:
+        return mesh._seams
+    key = np.round(mesh.V / weld).astype(np.int64)
+    _, wid = np.unique(key, axis=0, return_inverse=True)
+    wid = wid.reshape(-1)
+    F = wid[mesh.F_v]
+    nf = len(F)
+    f = np.repeat(np.arange(nf), 3)
+    k = np.tile(np.arange(3), nf)
+    a = F[f, k]
+    b = F[f, (k + 1) % 3]
+    lo, hi = np.minimum(a, b), np.maximum(a, b)
+    o = np.lexsort((hi, lo))
+    lo, hi, f, k, flip = lo[o], hi[o], f[o], k[o], (a > b)[o]
+    i = np.nonzero((lo[1:] == lo[:-1]) & (hi[1:] == hi[:-1]))[0]
+    f0, k0, r0 = f[i], k[i], flip[i]
+    f1, k1, r1 = f[i + 1], k[i + 1], flip[i + 1]
+    uv = mesh.tri_uv
+    uv0 = np.stack([uv[f0, k0], uv[f0, (k0 + 1) % 3]], 1)
+    uv1 = np.stack([uv[f1, k1], uv[f1, (k1 + 1) % 3]], 1)
+    sw = r0 != r1
+    uv1[sw] = uv1[sw][:, ::-1]
+    seam = (mesh.F_mat[f0] != mesh.F_mat[f1]) | (np.abs(uv0 - uv1).max(axis=(1, 2)) > 1e-5)
+    tp = mesh.tri_pos
+    p = np.stack([tp[f0, k0], tp[f0, (k0 + 1) % 3]], 1)
+    mesh._seams = (f0[seam], f1[seam], uv0[seam], uv1[seam], p[seam])
+    return mesh._seams
+
+
+def seams(mesh: Mesh, masks: dict[str, str], samples: int = 5, inset: float = 0.25, res: int = 2048,
+          threshold: float = 0.5, max_crease: float = 50.0):
+    """Sample each UV-seam edge from both sides (``inset`` texels inside each triangle).
+    Seams on creases sharper than ``max_crease`` degrees are skipped: paint may legitimately
+    stop at a hard edge (e.g. a wing's top skin line does not wrap onto the bottom skin)."""
+    imgs = {k: _load(v) for k, v in masks.items()}
+    f0, f1, uv0, uv1, p = seam_edges(mesh)
+    flat = np.einsum("ij,ij->i", mesh.F_normal[f0], mesh.F_normal[f1]) > np.cos(np.radians(max_crease))
+    f0, f1, uv0, uv1, p = f0[flat], f1[flat], uv0[flat], uv1[flat], p[flat]
+    t = (np.arange(samples) + 0.5) / samples
+    vals = []
+    for f, uv in ((f0, uv0), (f1, uv1)):
+        pts = uv[:, None, 0] + (uv[:, None, 1] - uv[:, None, 0]) * t[None, :, None]     # (E,S,2)
+        c = mesh.tri_uv[f].mean(1)[:, None, :]
+        d = c - pts
+        d /= np.maximum(np.linalg.norm(d, axis=2, keepdims=True), 1e-12)
+        pts = pts + d * (inset / res)
+        v = np.zeros(pts.shape[:2], np.float32)
+        mats = mesh.F_mat[f]
+        for name, img in imgs.items():
+            sel = mats == mesh.mat_id(name)
+            if sel.any():
+                v[sel] = _bilinear(img, pts[sel].reshape(-1, 2)).reshape(-1, samples)
+        vals.append(v)
+    diff = np.abs(vals[0] - vals[1])
+    worst = diff.max(1)
+    badi = np.nonzero(worst > threshold)[0]
+    badi = badi[np.argsort(-worst[badi])]
+    rows = []
+    for e in badi[:15]:
+        j = int(diff[e].argmax())
+        pos = p[e, 0] + (p[e, 1] - p[e, 0]) * t[j]
+        rows.append({"pos": np.round(pos, 1).tolist(), "diff": round(float(worst[e]), 2),
+                     "parts": sorted({mesh.parts[mesh.F_part[f0[e]]], mesh.parts[mesh.F_part[f1[e]]]})})
+    painted = (np.maximum(vals[0], vals[1]).max(1) > threshold).sum()
+    return {"seam_edges": int(len(f0)), "painted_seam_edges": int(painted), "breaks": int(len(badi)),
+            "worst": rows}
+
+
+def symmetry(atlases: dict[str, Atlas], masks: dict[str, str], axis: int = 0, threshold: float = 0.5,
+             tol: float = 1.5):
+    """Fraction of painted texels with no painted texel within ``tol`` of their mirror point."""
+    from scipy.spatial import cKDTree
+
+    pts = []
+    for k, at in atlases.items():
+        if k not in masks:
+            continue
+        m = _load(masks[k])
+        sel = at.inside & (m > threshold)
+        pts.append(at.pos[sel])
+    if not pts or not sum(len(p) for p in pts):
+        return {"painted_texels": 0}
+    P = np.vstack(pts).astype(np.float64)
+    Q = P.copy()
+    Q[:, axis] *= -1
+    d, _ = cKDTree(P).query(Q, distance_upper_bound=tol)
+    miss = ~np.isfinite(d)
+    out = {"painted_texels": int(len(P)), "mirror_missing_fraction": round(float(miss.mean()), 4)}
+    if miss.any():
+        mp = P[miss]
+        out["example_unmirrored_points"] = np.round(mp[np.linspace(0, len(mp) - 1, min(6, len(mp))).astype(int)], 1).tolist()
+    return out
+
+
+def parts_touched(atlases: dict[str, Atlas], masks: dict[str, str], mesh: Mesh, top: int = 8):
+    acc = np.zeros(len(mesh.parts))
+    for k, at in atlases.items():
+        if k not in masks:
+            continue
+        m = _load(masks[k])
+        sel = at.inside
+        acc += np.bincount(at.part[sel], weights=m[sel] * at.texel[sel] ** 2, minlength=len(mesh.parts))
+    tot = acc.sum()
+    if tot <= 0:
+        return {}
+    order = np.argsort(-acc)[:top]
+    return {mesh.parts[i]: round(float(acc[i] / tot), 3) for i in order if acc[i] > 0}

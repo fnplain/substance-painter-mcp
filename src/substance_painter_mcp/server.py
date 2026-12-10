@@ -1,0 +1,1281 @@
+"""MCP server exposing Substance 3D Painter as conversational tools.
+
+Tools are thin wrappers over bridge ops. They exist to give the model good
+names, argument documentation and error messages; anything not wrapped is still
+reachable through :func:`painter_call`.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from typing import Any
+
+from mcp.server.fastmcp import FastMCP, Image
+
+from .bridge import BridgeError, PainterBridge
+
+mcp = FastMCP("substance-painter")
+_bridge = PainterBridge()
+
+
+def _call(op: str, params: dict[str, Any] | None = None, timeout: float | None = None) -> str:
+    """Run an op and render the result as JSON text for the model."""
+    try:
+        result = _bridge.call(op, params or {}, timeout=timeout)
+    except BridgeError as exc:
+        payload: dict[str, Any] = {"error": str(exc), "kind": exc.kind}
+        if exc.traceback_text:
+            payload["traceback"] = exc.traceback_text
+        return json.dumps(payload, indent=2)
+    return json.dumps(result, indent=2, default=str)
+
+
+# ---------------------------------------------------------------------------
+# status & discovery
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+def painter_status() -> str:
+    """Check whether Substance Painter is reachable and report versions.
+
+    Call this first if anything else fails — it distinguishes "Painter isn't
+    running" from "the operation was invalid".
+    """
+    return _call("app.info", timeout=10)
+
+
+@mcp.tool()
+def painter_list_ops() -> str:
+    """List every operation the bridge supports, for use with painter_call."""
+    return _call("bridge.ping", timeout=10)
+
+
+@mcp.tool()
+def painter_call(op: str, params_json: str = "{}") -> str:
+    """Invoke any bridge operation directly.
+
+    Escape hatch for operations without a dedicated tool. Use painter_list_ops
+    to discover names.
+
+    Args:
+        op: Operation name, e.g. "layers.tree".
+        params_json: JSON object of parameters.
+    """
+    try:
+        params = json.loads(params_json) if params_json.strip() else {}
+    except json.JSONDecodeError as exc:
+        return json.dumps({"error": f"params_json is not valid JSON: {exc}"})
+    if not isinstance(params, dict):
+        return json.dumps({"error": "params_json must be a JSON object"})
+    return _call(op, params)
+
+
+# ---------------------------------------------------------------------------
+# project
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+def painter_project_info() -> str:
+    """Report the open project: path, mesh, texture sets and resolutions."""
+    return _call("project.info")
+
+
+@mcp.tool()
+def painter_create_project(
+    mesh_file_path: str,
+    template_file_path: str | None = None,
+    default_texture_resolution: int | None = None,
+    normal_map_format: str | None = None,
+    import_cameras: bool | None = None,
+) -> str:
+    """Create a project from a mesh.
+
+    Args:
+        mesh_file_path: Absolute path to the low-poly mesh (fbx, obj, dae, ply, usd).
+        template_file_path: Optional .spt template.
+        default_texture_resolution: Texture set resolution in pixels, e.g. 4096.
+        normal_map_format: "OpenGL" or "DirectX".
+        import_cameras: Import cameras from the mesh file.
+    """
+    params: dict[str, Any] = {"mesh_file_path": mesh_file_path}
+    if template_file_path:
+        params["template_file_path"] = template_file_path
+    if default_texture_resolution:
+        params["default_texture_resolution"] = default_texture_resolution
+    if normal_map_format:
+        params["normal_map_format"] = normal_map_format
+    if import_cameras is not None:
+        params["import_cameras"] = import_cameras
+    created = _call("project.create", params)
+    if '"error"' in created:
+        return created
+    return _wait_until_project_ready()
+
+
+@mcp.tool()
+def painter_open_project(file_path: str) -> str:
+    """Open an existing .spp project."""
+    opened = _call("project.open", {"file_path": file_path})
+    if '"error"' in opened:
+        return opened
+    return _wait_until_project_ready()
+
+
+def _wait_until_project_ready(max_wait_seconds: int = 600) -> str:
+    """Poll until Painter has finished loading the project.
+
+    Creating or opening a project returns before it is usable — texture sets in
+    particular do not exist until Painter enters the edition state. Returning
+    early makes the very next call fail with "Project has no texture sets", so
+    the wait happens here rather than being every caller's problem.
+    """
+    deadline = time.time() + max_wait_seconds
+    status: dict[str, Any] = {}
+    while time.time() < deadline:
+        try:
+            status = _bridge.call("project.status", {})
+        except BridgeError as exc:
+            return json.dumps({"error": str(exc), "kind": exc.kind})
+        if status.get("ready"):
+            return _call("project.info")
+        time.sleep(1.0)
+
+    return json.dumps(
+        {
+            "warning": "Project did not finish loading in time.",
+            "waited_seconds": max_wait_seconds,
+            "last_status": status,
+        },
+        indent=2,
+        default=str,
+    )
+
+
+@mcp.tool()
+def painter_save_project(file_path: str | None = None) -> str:
+    """Save the project, optionally to a new path."""
+    return _call("project.save", {"file_path": file_path} if file_path else {})
+
+
+# ---------------------------------------------------------------------------
+# resources
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+def painter_search_resources(query: str = "", usage: str | None = None, limit: int = 50) -> str:
+    """Search Painter's shelves for materials, generators, masks and presets.
+
+    Args:
+        query: Free text, e.g. "rust".
+        usage: Filter by usage — one of smart_material, smart_mask, generator,
+            filter, procedural, alpha, texture, export, base_material, shader,
+            environment, brush, tool, particle, color_lut, font.
+        limit: Maximum number of results to return.
+    """
+    params: dict[str, Any] = {"query": query, "limit": limit}
+    if usage:
+        params["usage"] = usage
+    return _call("resource.search", params)
+
+
+# ---------------------------------------------------------------------------
+# baking
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+def painter_get_baking_parameters(
+    texture_set: str | None = None, baker: str | None = None
+) -> str:
+    """Inspect baking settings, including the high-poly mesh path and cage options.
+
+    The high-poly path and cage/max-distance settings live in the returned
+    "common" list as string keys — read them here before setting them, since
+    the exact key names come from Painter, not from this server.
+
+    Args:
+        texture_set: Texture set name; defaults to the first one.
+        baker: Optionally include one baker's own settings, e.g. "AO",
+            "Curvature", "Normal", "Thickness", "Position", "WorldSpaceNormal".
+    """
+    params: dict[str, Any] = {}
+    if texture_set:
+        params["texture_set"] = texture_set
+    if baker:
+        params["baker"] = baker
+    return _call("baking.get_parameters", params)
+
+
+@mcp.tool()
+def painter_set_baking_parameters(
+    common_json: str = "{}",
+    baker_json: str = "{}",
+    enabled_bakers: list[str] | None = None,
+    curvature_method: str | None = None,
+    texture_set: str | None = None,
+) -> str:
+    """Set baking settings by key.
+
+    Args:
+        common_json: JSON object of common parameters, e.g.
+            {"HipolyMesh": "C:/path/high.fbx", "MaxFrontalDistance": 0.01}.
+            Use painter_get_baking_parameters for the real key names.
+        baker_json: JSON object keyed by baker name, e.g.
+            {"AO": {"SecondaryRays": 128}}.
+        enabled_bakers: Which mesh maps to bake.
+        curvature_method: e.g. "FromMesh" or "PerPixel".
+        texture_set: Texture set name; defaults to the first one.
+    """
+    try:
+        common = json.loads(common_json or "{}")
+        baker = json.loads(baker_json or "{}")
+    except json.JSONDecodeError as exc:
+        return json.dumps({"error": f"Invalid JSON: {exc}"})
+
+    params: dict[str, Any] = {"common": common, "baker": baker}
+    if enabled_bakers:
+        params["enabled_bakers"] = enabled_bakers
+    if curvature_method:
+        params["curvature_method"] = curvature_method
+    if texture_set:
+        params["texture_set"] = texture_set
+    return _call("baking.set_parameters", params)
+
+
+@mcp.tool()
+def painter_bake(
+    texture_set: str | None = None, wait: bool = True, max_wait_seconds: int = 1800
+) -> str:
+    """Bake mesh maps.
+
+    Baking is asynchronous in Painter's API. With ``wait`` this polls until the
+    bake finishes and returns the final status; otherwise it returns as soon as
+    the bake has started and you can poll painter_baking_status yourself.
+
+    Args:
+        texture_set: Texture set name; defaults to the first one.
+        wait: Block until the bake completes.
+        max_wait_seconds: Give up waiting after this long (the bake keeps running).
+    """
+    params: dict[str, Any] = {}
+    if texture_set:
+        params["texture_set"] = texture_set
+
+    started = _call("baking.bake", params)
+    if not wait:
+        return started
+    if '"error"' in started:
+        return started
+
+    deadline = time.time() + max_wait_seconds
+    while time.time() < deadline:
+        time.sleep(2.0)
+        try:
+            state = _bridge.call("baking.status", {})
+        except BridgeError as exc:
+            return json.dumps({"error": str(exc), "kind": exc.kind})
+        if not state.get("running"):
+            return json.dumps({"finished": True, **state}, indent=2, default=str)
+
+    return json.dumps(
+        {
+            "finished": False,
+            "timed_out_after_seconds": max_wait_seconds,
+            "note": "The bake is still running in Painter; poll painter_baking_status.",
+        },
+        indent=2,
+    )
+
+
+@mcp.tool()
+def painter_baking_status() -> str:
+    """Report progress of the current or most recent bake."""
+    return _call("baking.status", timeout=15)
+
+
+# ---------------------------------------------------------------------------
+# layer stack
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+def painter_layer_tree(texture_set: str | None = None, deep: bool = True) -> str:
+    """Show the layer stack, including groups, effects and masks.
+
+    Every node has a "uid" — pass it to the layer and source tools to target
+    that specific layer.
+    """
+    params: dict[str, Any] = {"deep": deep}
+    if texture_set:
+        params["texture_set"] = texture_set
+    return _call("layers.tree", params)
+
+
+@mcp.tool()
+def painter_insert_smart_material(
+    material_name: str | None = None,
+    material_url: str | None = None,
+    at: str = "top",
+    uid: int | None = None,
+    stack: str = "Substack",
+    name: str | None = None,
+) -> str:
+    """Insert a smart material from the shelf into the layer stack.
+
+    Args:
+        material_name: Shelf name, e.g. "Rust Fine". Resolved by search.
+        material_url: Exact resource URL, if you already have one.
+        at: "top", "above", "below" or "inside".
+        uid: Target node uid, required unless at="top".
+        stack: For at="inside" — "Substack", "Content" or "Mask".
+        name: Rename the inserted group.
+    """
+    params: dict[str, Any] = {"at": at, "stack": stack}
+    if material_name:
+        params["material_name"] = material_name
+    if material_url:
+        params["material_url"] = material_url
+    if uid is not None:
+        params["uid"] = uid
+    if name:
+        params["name"] = name
+    return _call("layers.insert_smart_material", params)
+
+
+@mcp.tool()
+def painter_insert_layer(
+    kind: str = "fill",
+    at: str = "top",
+    uid: int | None = None,
+    stack: str = "Substack",
+    name: str | None = None,
+) -> str:
+    """Insert a fill, paint or group layer.
+
+    Args:
+        kind: "fill", "paint" or "group".
+        at: "top", "above", "below" or "inside".
+        uid: Target node uid, required unless at="top".
+        stack: For at="inside" — "Substack", "Content" or "Mask".
+        name: Name for the new layer.
+    """
+    if kind not in {"fill", "paint", "group"}:
+        return json.dumps({"error": "kind must be one of: fill, paint, group"})
+    params: dict[str, Any] = {"at": at, "stack": stack}
+    if uid is not None:
+        params["uid"] = uid
+    if name:
+        params["name"] = name
+    return _call(f"layers.insert_{kind}", params)
+
+
+@mcp.tool()
+def painter_insert_generator(
+    generator_name: str,
+    uid: int,
+    at: str = "inside",
+    stack: str = "Mask",
+    name: str | None = None,
+) -> str:
+    """Insert a generator effect, typically into a layer's mask.
+
+    Generators such as Curvature, Dirt, Metal Edge Wear and Position are how
+    wear is driven by baked mesh maps. Insert into stack="Mask" to use the
+    generator as a mask for the layer.
+
+    Args:
+        generator_name: Shelf name of the generator, e.g. "Metal Edge Wear".
+        uid: The layer to attach the generator to.
+        at: Usually "inside".
+        stack: "Mask" or "Content".
+        name: Name for the effect.
+    """
+    params: dict[str, Any] = {
+        "generator_name": generator_name,
+        "uid": uid,
+        "at": at,
+        "stack": stack,
+    }
+    if name:
+        params["name"] = name
+    return _call("layers.insert_generator_effect", params)
+
+
+@mcp.tool()
+def painter_set_fill_source(
+    uid: int,
+    channel: str | None = None,
+    file_path: str | None = None,
+    resource_url: str | None = None,
+    color: list[float] | None = None,
+    usage: str = "TEXTURE",
+) -> str:
+    """Set a fill layer's channel source to an image file or a flat colour.
+
+    Use this to bring an existing baked texture in as a base layer — e.g. an
+    albedo that already carries detail which cannot be regenerated
+    procedurally. The file is imported into the project automatically.
+
+    Args:
+        uid: A fill layer or fill effect node.
+        channel: Target channel, e.g. "BaseColor", "Roughness", "Metallic",
+            "Normal", "Height". Omit only in mono-channel contexts such as masks.
+        file_path: Image to import and assign.
+        resource_url: An already-imported resource, instead of file_path.
+        color: [r, g, b] in 0..1, for a flat colour source.
+        usage: Resource usage for an imported file; TEXTURE is right for bitmaps.
+    """
+    params: dict[str, Any] = {"uid": uid, "usage": usage}
+    if channel:
+        params["channel"] = channel
+    if file_path:
+        params["file_path"] = file_path
+    if resource_url:
+        params["resource_url"] = resource_url
+    if color is not None:
+        params["color"] = color
+    return _call("layers.set_fill_source", params, timeout=600)
+
+
+@mcp.tool()
+def painter_import_resource(
+    file_path: str, usage: str = "TEXTURE", name: str | None = None
+) -> str:
+    """Import a file into the project as a resource.
+
+    Args:
+        file_path: File to import.
+        usage: e.g. TEXTURE, ALPHA, ENVIRONMENT, SMART_MATERIAL.
+        name: Override the resource name (defaults to the file name).
+    """
+    params: dict[str, Any] = {"file_path": file_path, "usage": usage}
+    if name:
+        params["name"] = name
+    return _call("resource.import", params, timeout=600)
+
+
+@mcp.tool()
+def painter_add_mask(uid: int, background: str = "Black") -> str:
+    """Add a mask to a layer or group.
+
+    Args:
+        uid: Node to mask.
+        background: "Black" (hide all) or "White" (show all).
+    """
+    return _call("layers.add_mask", {"uid": uid, "background": background})
+
+
+@mcp.tool()
+def painter_delete_layer(uid: int) -> str:
+    """Delete a layer or effect node. Deleting a group also removes its contents."""
+    return _call("layers.delete", {"uid": uid})
+
+
+@mcp.tool()
+def painter_screenshot(file_path: str | None = None, max_width: int = 1600) -> list:
+    """Capture Substance Painter's whole window (UI + viewport) and return it
+    as an image. For looking at the model itself prefer painter_capture_views
+    (labelled, pointable views). Painter must be visible and not minimised.
+    """
+    params: dict[str, Any] = {"max_width": max_width}
+    if file_path:
+        params["file_path"] = file_path
+    result, text = _call_raw("ui.screenshot", params, timeout=120)
+    out: list = [text]
+    if result:
+        img = _image(result.get("file_path"))
+        if img is not None:
+            out.append(img)
+    return out
+
+
+@mcp.tool()
+def painter_set_layer(
+    uid: int,
+    name: str | None = None,
+    visible: bool | None = None,
+    opacity: float | None = None,
+    blending_mode: str | None = None,
+    channel: str | None = None,
+) -> str:
+    """Change a layer's name, visibility, opacity or blending mode.
+
+    Args:
+        uid: Target node.
+        name: New name.
+        visible: Show or hide.
+        opacity: 0.0-1.0.
+        blending_mode: e.g. "Normal", "Multiply", "Overlay".
+        channel: Restrict opacity/blending to one channel, e.g. "BaseColor",
+            "Roughness". Omit to apply to the whole layer.
+    """
+    params: dict[str, Any] = {"uid": uid}
+    if name is not None:
+        params["name"] = name
+    if visible is not None:
+        params["visible"] = visible
+    if opacity is not None:
+        params["opacity"] = opacity
+    if blending_mode is not None:
+        params["blending_mode"] = blending_mode
+    if channel is not None:
+        params["channel"] = channel
+    return _call("layers.set", params)
+
+
+# ---------------------------------------------------------------------------
+# tuning
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+def painter_get_parameters(uid: int) -> str:
+    """List the tunable parameters of a generator, filter or fill node.
+
+    This is the key tool for look-dev: it reports each parameter's key, label,
+    widget type, current value and any enum options, plus the available
+    presets. Read it before setting anything so you use real parameter names.
+    """
+    return _call("source.get_parameters", {"uid": uid})
+
+
+@mcp.tool()
+def painter_set_parameters(uid: int, parameters_json: str) -> str:
+    """Set parameters on a generator, filter or fill node.
+
+    Args:
+        uid: Target node.
+        parameters_json: JSON object of parameter keys to values, e.g.
+            {"Dirt Level": 0.7}. Use painter_get_parameters for valid keys.
+    """
+    try:
+        parameters = json.loads(parameters_json)
+    except json.JSONDecodeError as exc:
+        return json.dumps({"error": f"parameters_json is not valid JSON: {exc}"})
+    if not isinstance(parameters, dict):
+        return json.dumps({"error": "parameters_json must be a JSON object"})
+    return _call("source.set_parameters", {"uid": uid, "parameters": parameters})
+
+
+@mcp.tool()
+def painter_apply_preset(uid: int, preset: str) -> str:
+    """Apply a named preset to a generator or filter node."""
+    return _call("source.apply_preset", {"uid": uid, "preset": preset})
+
+
+# ---------------------------------------------------------------------------
+# export
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+def painter_list_export_presets() -> str:
+    """List available export presets, e.g. the glTF PBR preset."""
+    return _call("export.list_presets")
+
+
+@mcp.tool()
+def painter_export_textures(config_json: str) -> str:
+    """Export texture maps.
+
+    Args:
+        config_json: JSON export configuration passed to Painter's
+            export_project_textures. Typical shape:
+            {
+              "exportPath": "C:/out",
+              "exportShaderParams": false,
+              "defaultExportPreset": "<preset url from painter_list_export_presets>",
+              "exportList": [{"rootPath": "<texture set name>"}],
+              "exportParameters": [{"parameters": {"fileFormat": "png", "sizeLog2": 12}}]
+            }
+    """
+    try:
+        config = json.loads(config_json)
+    except json.JSONDecodeError as exc:
+        return json.dumps({"error": f"config_json is not valid JSON: {exc}"})
+    if not isinstance(config, dict):
+        return json.dumps({"error": "config_json must be a JSON object"})
+    return _call("export.textures", {"config": config})
+
+
+# ---------------------------------------------------------------------------
+# native painting: real brush strokes and paths
+# ---------------------------------------------------------------------------
+
+
+
+def _json_arg(text: Any, name: str) -> Any:
+    """Accept either a JSON string or an already-decoded value (clients send both)."""
+    if text is None or text == "":
+        return None
+    if not isinstance(text, str):
+        return text
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{name} is not valid JSON: {exc}") from exc
+
+
+@mcp.tool()
+def painter_paint_stroke(
+    strokes_json: str | list[Any],
+    space: str = "uv",
+    layer_uid: int | None = None,
+    target: str | None = None,
+    tool: str | None = "paint",
+    brush_json: str | dict[str, Any] | None = None,
+    smooth: bool = True,
+    texture_set: str | None = None,
+    restore_camera: bool = True,
+) -> str:
+    """Paint real brush strokes with Painter's own brush engine.
+
+    This drives the Paint tool natively (like a pen tablet with pressure), so the
+    result is ordinary paint on a paint layer or mask: current brush, alpha,
+    material, symmetry and undo all apply. Accuracy is about half a texel in UV
+    space. The camera is moved to look straight at each part of the stroke and
+    restored afterwards.
+
+    Args:
+        strokes_json: JSON list of strokes, each a list of points, e.g.
+            '[[[0.2,0.5],[0.3,0.55],[0.4,0.5]], [[0.6,0.4,0.3],[0.7,0.4,1.0]]]'.
+            A few control points are enough: with smooth=true a curve is fitted
+            through them and the stroke follows the surface between them.
+        space: "uv", "world" or "screen" (see coordinates below).
+        layer_uid: paint layer (or layer with a mask) to paint into. Default: the
+            currently selected layer. Create one with painter_insert_layer(kind="paint").
+        target: "content" or "mask" - paint into the layer's mask instead of its content.
+        tool: "paint", "eraser", "smudge", "clone", "projection" or null to keep the
+            current tool.
+        brush_json: optional brush settings applied first, same keys as
+            painter_set_brush, e.g. '{"size": 4, "flow": 80, "color": "#FF2020"}'.
+        smooth: fit a Catmull-Rom curve through the points (false = straight segments).
+        texture_set: texture set whose UVs are meant (default: the active one).
+        restore_camera: put the user's view back afterwards.
+
+    Coordinates:
+      space="uv" (default, most precise): [u, v] in the texture set's UV space,
+        (0, 0) = bottom-left of the texture, (1, 1) = top-right, like the 2D view.
+        Points off every UV island are skipped (the stroke breaks there).
+      space="world": [x, y, z] scene positions; each point snaps to the nearest surface.
+      space="screen": [x, y] in the 3D viewport, 0..1 from the top-left, for the
+        current camera (pair with painter_screenshot).
+    A point may carry pressure as a 3rd (uv/screen) or 4th (world) value, 0..1,
+    or be an object {"uv": [u, v], "pressure": 0.6}.
+    """
+    try:
+        strokes = _json_arg(strokes_json, "strokes_json")
+        brush = _json_arg(brush_json, "brush_json")
+    except ValueError as exc:
+        return json.dumps({"error": str(exc)})
+    params: dict[str, Any] = {
+        "strokes": strokes,
+        "space": space,
+        "smooth": smooth,
+        "restore_camera": restore_camera,
+    }
+    for key, value in (
+        ("layer_uid", layer_uid),
+        ("target", target),
+        ("tool", tool),
+        ("brush", brush),
+        ("texture_set", texture_set),
+    ):
+        if value is not None:
+            params[key] = value
+    return _call("paint.stroke", params, timeout=600)
+
+
+@mcp.tool()
+def painter_paint_path(
+    points_json: str | list[Any],
+    space: str = "uv",
+    mode: str = "path",
+    layer_uid: int | None = None,
+    target: str | None = None,
+    brush_json: str | dict[str, Any] | None = None,
+    close: bool = False,
+    texture_set: str | None = None,
+) -> str:
+    """Create a native, editable Path-tool path through surface points.
+
+    Paths stay editable in Painter afterwards (move vertices, change brush,
+    resolution independent). Each vertex is placed exactly on the given point.
+
+    Args:
+        points_json: JSON list of vertices, e.g. '[[0.1,0.4],[0.25,0.3],[0.4,0.4]]'
+            (uv) or '[[x,y,z], ...]' (world). At least two.
+        space: "uv" or "world".
+        mode: "path" (paint along path), "path_fill" (filled shape), "path_ribbon",
+            "path_erase" or "path_smudge".
+        layer_uid / target: where to paint, as in painter_paint_stroke.
+        brush_json: brush settings to apply first (see painter_set_brush).
+        close: close the path into a loop.
+
+    Coordinates:
+      space="uv" (default, most precise): [u, v] in the texture set's UV space,
+        (0, 0) = bottom-left of the texture, (1, 1) = top-right, like the 2D view.
+        Points off every UV island are skipped (the stroke breaks there).
+      space="world": [x, y, z] scene positions; each point snaps to the nearest surface.
+      space="screen": [x, y] in the 3D viewport, 0..1 from the top-left, for the
+        current camera (pair with painter_screenshot).
+    A point may carry pressure as a 3rd (uv/screen) or 4th (world) value, 0..1,
+    or be an object {"uv": [u, v], "pressure": 0.6}.
+    """
+    try:
+        points = _json_arg(points_json, "points_json")
+        brush = _json_arg(brush_json, "brush_json")
+    except ValueError as exc:
+        return json.dumps({"error": str(exc)})
+    params: dict[str, Any] = {"points": points, "space": space, "mode": mode, "close": close}
+    for key, value in (
+        ("layer_uid", layer_uid),
+        ("target", target),
+        ("brush", brush),
+        ("texture_set", texture_set),
+    ):
+        if value is not None:
+            params[key] = value
+    return _call("paint.path", params, timeout=600)
+
+
+@mcp.tool()
+def painter_set_brush(
+    tool: str | None = None,
+    size: float | None = None,
+    flow: float | None = None,
+    opacity: float | None = None,
+    spacing: float | None = None,
+    color: str | None = None,
+    colors_json: str | dict[str, Any] | None = None,
+    channels_json: str | dict[str, Any] | None = None,
+) -> str:
+    """Set the active painting tool's brush and material, like the toolbar/properties UI.
+
+    Args:
+        tool: optionally switch tool first ("paint", "eraser", "path", "path_fill", ...).
+        size, flow, opacity (stroke opacity), spacing: toolbar values (0-100).
+        color: base colour as hex, e.g. "#C03020".
+        colors_json: other colour channels, e.g. '{"Emissive": "#00FF00"}'.
+        channels_json: material sliders by their label in the Properties panel,
+            e.g. '{"Roughness": 0.3, "Metallic": 1, "Height": -0.2}'. Use
+            painter_get_brush to see which labels the current tool exposes.
+    """
+    try:
+        colors = _json_arg(colors_json, "colors_json")
+        channels = _json_arg(channels_json, "channels_json")
+    except ValueError as exc:
+        return json.dumps({"error": str(exc)})
+    params: dict[str, Any] = {}
+    for key, value in (
+        ("tool", tool),
+        ("size", size),
+        ("flow", flow),
+        ("opacity", opacity),
+        ("spacing", spacing),
+        ("color", color),
+        ("colors", colors),
+        ("channels", channels),
+    ):
+        if value is not None:
+            params[key] = value
+    return _call("paint.set_brush", params)
+
+
+@mcp.tool()
+def painter_get_brush() -> str:
+    """Read the current tool's brush values and the material controls it exposes."""
+    return _call("paint.get_brush")
+
+
+@mcp.tool()
+def painter_surface_lookup(points_json: str | list[Any], space: str = "uv", refresh_mesh: bool = False) -> str:
+    """Map UV or world points to surface positions and normals (no painting).
+
+    Useful to check that UV coordinates land on an island before painting, or to
+    get world positions for painter_set_camera. refresh_mesh re-reads the mesh
+    after it was reloaded.
+    """
+    try:
+        points = _json_arg(points_json, "points_json")
+    except ValueError as exc:
+        return json.dumps({"error": str(exc)})
+    return _call(
+        "paint.surface_lookup", {"points": points, "space": space, "refresh": refresh_mesh}
+    )
+
+
+@mcp.tool()
+def painter_get_camera() -> str:
+    """Viewport size, the 3D camera and the mesh.
+
+    camera: position, rotation [x, y, z] degrees, projection, orthographic_height
+    (Painter's normalised value) and world_height (visible height in mesh units).
+    mesh: bounding box, triangle count, texture sets (materials) and OBJ groups,
+    to pick positions, axes and group names for painter_line_mask.
+    """
+    return _call("paint.viewport")
+
+
+@mcp.tool()
+def painter_set_camera(
+    position_json: str | list[float] | None = None,
+    rotation_json: str | list[float] | None = None,
+    projection_type: str | None = None,
+    orthographic_height: float | None = None,
+    field_of_view: float | None = None,
+    world_height: float | None = None,
+) -> str:
+    """Move the 3D camera, e.g. before painting in screen space or taking a screenshot.
+
+    rotation is [x, y, z] in degrees, applied as Rx(x) * Ry(y); at [0, 0, 0] the
+    camera looks down -Z with +Y up. projection_type: "Perspective" or "Orthographic".
+    """
+    params: dict[str, Any] = {}
+    try:
+        if position_json:
+            params["position"] = _json_arg(position_json, "position_json")
+        if rotation_json:
+            params["rotation"] = _json_arg(rotation_json, "rotation_json")
+    except ValueError as exc:
+        return json.dumps({"error": str(exc)})
+    for key, value in (
+        ("projection_type", projection_type),
+        ("orthographic_height", orthographic_height),
+        ("field_of_view", field_of_view),
+        ("world_height", world_height),
+    ):
+        if value is not None:
+            params[key] = value
+    return _call("paint.set_camera", params)
+
+
+@mcp.tool()
+def painter_line_mask(
+    sources_json: str | list[Any],
+    layer_name: str = "Panel lines",
+    width: float | None = None,
+    width_px: float | None = None,
+    exterior_only: bool = True,
+    fill_json: str | dict[str, Any] | None = None,
+    texture_set: str | None = None,
+    layer_uids_json: str | dict[str, Any] | None = None,
+    output_dir: str | None = None,
+    image_only: bool = False,
+    dry_run: bool = False,
+) -> str:
+    """Panel lines, rivets and other line work as a crisp black/white mask.
+
+    Builds 3D line work on the mesh, keeps it to the outer skin, rasterizes it
+    in UV space at texture resolution (white lines, everything else exactly
+    black, antialiased, each line clipped to its own UV island so nothing
+    bleeds across the atlas) and puts it on a new fill layer: black mask +
+    fill effect holding the bitmap. One layer per texture set touched.
+    Fast (seconds for a whole aircraft) and fully re-runnable.
+
+    Args:
+        sources_json: list of line sources. Each is an object with "type":
+          - "sections": parallel plane cuts. axis "x"|"y"|"z"|[x,y,z],
+            spacing (world units) or count, optional start/end.
+            Best for fuselage frames (axis along the length) and stringers.
+          - "plane": one cut. origin [x,y,z], normal [x,y,z].
+          - "edges": mesh edges. kind "group_boundary" | "material_boundary" |
+            "open_boundary" | "sharp" (angle_deg) | "uv_seam", or a list.
+            Group/open boundaries outline control surfaces, doors, flaps.
+          - "polyline": your own line. points [[x,y,z],...] (space "world") or
+            [[u,v],...] (space "uv", needs material); closed true for a loop.
+          Common keys: group / material (name or glob, e.g. "Wing*"),
+          min_length, width / width_px (override), lines (false = rivets only),
+          side, value (0..1 grey level), exterior_only, min_sky.
+          "rivets": {"spacing": 5, "offset": 2.5 or [2.5,-2.5] (rows either
+          side), "diameter": 0.8 or "diameter_px": 2, "shape": "circle"|"square"}.
+        width: default line width in world units (mesh units, e.g. cm).
+        width_px: default line width in texels instead (default 2 if neither).
+        exterior_only: drop line parts inside the model (cockpit tub, intakes,
+            inner faces) using ray-cast sky visibility.
+        fill_json: channel values for the fill layer content, e.g.
+            {"basecolor": "#0a0a0a", "height": -0.4}. Default: dark base colour.
+            Only listed channels are active.
+        texture_set: limit to one texture set (or a list).
+        layer_uids_json: {"<texture set>": layer_uid} to update existing layers'
+            masks instead of creating new ones.
+        output_dir: where to keep the mask PNGs (default: temp folder).
+        image_only: only write the PNGs, no layers.
+        dry_run: only count chains / rivets and report timings.
+
+    Returns per texture set: layer_uid, png path, resolution; per source:
+    chain counts and length; timings in seconds.
+
+    Mesh coordinates: use painter_surface_lookup / painter_get_camera to find
+    positions; the mesh bounding box is in painter_get_camera's mesh info.
+    """
+    try:
+        sources = _json_arg(sources_json, "sources_json")
+        fill = _json_arg(fill_json, "fill_json")
+        uids = _json_arg(layer_uids_json, "layer_uids_json")
+    except ValueError as exc:
+        return json.dumps({"error": str(exc)})
+    params: dict[str, Any] = {"sources": sources, "layer_name": layer_name,
+                              "exterior_only": exterior_only, "image_only": image_only,
+                              "dry_run": dry_run}
+    for key, value in (("width", width), ("width_px", width_px), ("fill", fill),
+                       ("texture_set", texture_set), ("layer_uids", uids), ("output_dir", output_dir)):
+        if value is not None:
+            params[key] = value
+    return _call("mask.lines", params, timeout=900)
+
+
+# ---------------------------------------------------------------------------
+# seeing the model and drawing on what you see
+# ---------------------------------------------------------------------------
+
+
+def _call_raw(op: str, params: dict[str, Any], timeout: float | None = None) -> tuple[dict | None, str]:
+    try:
+        result = _bridge.call(op, params, timeout=timeout)
+    except BridgeError as exc:
+        payload: dict[str, Any] = {"error": str(exc), "kind": exc.kind}
+        if exc.traceback_text:
+            payload["traceback"] = exc.traceback_text
+        return None, json.dumps(payload, indent=2)
+    return result, json.dumps(result, indent=2, default=str)
+
+
+def _image(path: str | None):
+    if not path:
+        return None
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+    fmt = "jpeg" if path.lower().endswith((".jpg", ".jpeg")) else "png"
+    return Image(data=data, format=fmt)
+
+
+@mcp.tool()
+def painter_capture_views(
+    views_json: str | list[Any] | None = None,
+    source: str = "auto",
+    mode: str = "shaded",
+    labels: bool = True,
+    parts_json: str | list[Any] | None = None,
+    hide_json: str | list[Any] | None = None,
+    max_size: int = 900,
+) -> list:
+    """LOOK at the model: labelled orthographic views, returned as an image.
+
+    Start every painting task here. Each view gets an id; point at anything in
+    the image as [x, y] in 0..1 of that view (yellow ticks: x right, y down
+    from the top-left) and use painter_pick / painter_draw with that view id.
+
+    Args:
+        views_json: list of view names or objects. Names: front, back, left,
+            right, top, bottom, front_right, front_left, back_right, back_left,
+            below_front_right, below_back_left (Painter axes, Y up, front = +Z).
+            Object form: {"name": "right", "id": "nose_side", "dir": [x,y,z]
+            (towards the camera), "center": [x,y,z], "world_height": 400
+            (zoom: visible height in mesh units), "parts": ["Fuselage"],
+            "hide": ["Landing Gear*"], "source": "viewport"|"mesh", "size": 1000}.
+            Default: front_right, right, top, front.
+        source: "viewport" = Painter's real render (textures, current layers);
+            brings Painter's window to the top for about a second per view.
+            "mesh" = built-in render, works even when Painter is hidden,
+            never disturbs the screen. "auto" = viewport unless parts are
+            filtered or the viewport is covered.
+        mode: mesh render colouring: "shaded", "parts" (each part its own
+            colour) or "texture_sets".
+        labels: draw part names on the image.
+        parts_json / hide_json: only show / hide parts (glob patterns).
+        max_size: longest side of each view in the image.
+    """
+    try:
+        views = _json_arg(views_json, "views_json")
+        parts = _json_arg(parts_json, "parts_json")
+        hide = _json_arg(hide_json, "hide_json")
+    except ValueError as exc:
+        return [json.dumps({"error": str(exc)})]
+    params: dict[str, Any] = {"source": source, "mode": mode, "labels": labels, "max_size": max_size}
+    if views is not None:
+        params["views"] = views
+    if parts is not None:
+        params["parts"] = parts
+    if hide is not None:
+        params["hide"] = hide
+    result, text = _call_raw("view.capture", params, timeout=300)
+    out: list = [text]
+    if result:
+        img = _image(result.get("sheet_jpg") or result.get("sheet"))
+        if img is not None:
+            out.append(img)
+    return out
+
+
+@mcp.tool()
+def painter_pick(view_id: str, points_json: str | list[Any]) -> str:
+    """What is at these image points? Surface position, normal, UV, texture
+    set and part for each [x, y] (0..1) in a captured view. null = empty."""
+    try:
+        pts = _json_arg(points_json, "points_json")
+    except ValueError as exc:
+        return json.dumps({"error": str(exc)})
+    return _call("view.pick", {"view_id": view_id, "points": pts})
+
+
+@mcp.tool()
+def painter_draw(
+    view_id: str,
+    shapes_json: str | list[Any],
+    method: str = "mask",
+    layer_name: str = "Drawn lines",
+    width_px: float | None = None,
+    width: float | None = None,
+    fill_json: str | dict[str, Any] | None = None,
+    layer_uids_json: str | dict[str, Any] | None = None,
+    layer_uid: int | None = None,
+    target: str | None = None,
+    brush_json: str | dict[str, Any] | None = None,
+    verify: bool = True,
+) -> list:
+    """Draw on the model by drawing on a view image (from painter_capture_views).
+
+    Lines go exactly where they are in the image: every point is ray-cast
+    onto the surface the view shows. Returns a fresh check image of the same
+    view so you can see the result and correct it.
+
+    Args:
+        view_id: the view the coordinates belong to.
+        shapes_json: list of {"points": [[x, y], ...] (0..1 in the view),
+            "closed": bool, "fill": true (mask method: fill the closed shape on
+            the visible surface, e.g. a marking, a painted panel; "outline": true
+            to also draw its edge), "value": 0..1 grey level in the mask,
+            optional "width_px"/"width", "rivets": {"spacing",
+            "offset", "diameter_px"}, or "ref_id" to give points in a
+            reference image's coordinates (see painter_add_reference)}.
+            Native brush points may carry pressure as a 3rd value.
+        method: "mask" = crisp line work baked into a black/white mask on a
+            fill layer (one per texture set touched; fast, resolution exact).
+            "brush" = native Painter brush strokes, as if drawn by hand in
+            that view (pressure, current brush; paint lands on what is visible).
+        layer_name / width_px / width / fill_json / layer_uids_json: as in
+            painter_line_mask (mask method).
+        layer_uid / target / brush_json: where and how to paint (brush method),
+            as in painter_paint_stroke.
+        verify: return a check image of the view after drawing.
+    """
+    try:
+        shapes = _json_arg(shapes_json, "shapes_json")
+        fill = _json_arg(fill_json, "fill_json")
+        uids = _json_arg(layer_uids_json, "layer_uids_json")
+        brush = _json_arg(brush_json, "brush_json")
+    except ValueError as exc:
+        return [json.dumps({"error": str(exc)})]
+    params: dict[str, Any] = {"view_id": view_id, "shapes": shapes, "method": method,
+                              "layer_name": layer_name, "verify": verify}
+    for key, value in (("width_px", width_px), ("width", width), ("fill", fill), ("layer_uids", uids),
+                       ("layer_uid", layer_uid), ("target", target), ("brush", brush)):
+        if value is not None:
+            params[key] = value
+    result, text = _call_raw("view.draw", params, timeout=900)
+    out: list = [text]
+    if result and result.get("check_image"):
+        img = _image(result["check_image"])
+        if img is not None:
+            out.append(img)
+    return out
+
+
+@mcp.tool()
+def painter_add_reference(
+    image_path: str,
+    view_id: str,
+    pairs_json: str | list[Any],
+    opacity: float = 0.5,
+    ref_id: str | None = None,
+) -> list:
+    """Align a reference image (blueprint, panel diagram, photo) to a view.
+
+    Give matching points, each [[rx, ry], [vx, vy]]: the same feature in the
+    reference (0..1 of the reference image) and in the view (0..1), e.g. nose
+    tip, tail tip, wing tip. 2 pairs = scale/rotate/shift, 3+ = affine.
+    Returns the overlay image and fit error in pixels. Then trace the
+    reference with painter_draw shapes that carry "ref_id" and points in the
+    reference image's own coordinates.
+    """
+    try:
+        pairs = _json_arg(pairs_json, "pairs_json")
+    except ValueError as exc:
+        return [json.dumps({"error": str(exc)})]
+    params: dict[str, Any] = {"image": image_path, "view_id": view_id, "pairs": pairs, "opacity": opacity}
+    if ref_id:
+        params["id"] = ref_id
+    result, text = _call_raw("view.reference", params, timeout=120)
+    out: list = [text]
+    if result:
+        img = _image(result.get("image"))
+        if img is not None:
+            out.append(img)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# escape hatch
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+def painter_exec(code: str) -> str:
+    """Execute Python inside Substance Painter.
+
+    Last resort for things no tool covers. Assign to a variable named `result`
+    to return a value. The substance_painter modules are already in scope.
+    """
+    return _call("python.exec", {"code": code})
+
+
+def main() -> None:
+    mcp.run()
+
+
+if __name__ == "__main__":
+    main()
+
+
+# ---------------------------------------------------------------------------
+# surface engine: see the model with world coordinates, paint by description
+# ---------------------------------------------------------------------------
+
+
+def _surface():
+    try:
+        from .surface.service import SESSION
+    except ImportError as exc:  # numpy / scipy / pillow missing
+        raise RuntimeError(
+            "the surface engine needs numpy, scipy and pillow in the MCP server's Python "
+            f"(pip install 'substance-painter-mcp[surface]'): {exc}") from exc
+    return SESSION
+
+
+@mcp.tool()
+def painter_surface_load(refresh: bool = False) -> str:
+    """Prepare the surface engine for the open project (run once per project/mesh).
+
+    Exports the mesh from Painter and builds, for every texture set, a geometry atlas:
+    the 3D position, normal and part of every texel. After this, painting is described
+    in world coordinates and part names (painter_surface_paint) and is seamless across
+    UV seams and texture sets at any resolution.
+    """
+    info, err = _call_raw("surface.mesh", {"refresh": refresh}, timeout=300)
+    if info is None:
+        return err
+    try:
+        return json.dumps(_surface().load(info["obj"], info.get("texture_sets")), indent=2)
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"error": str(exc)})
+
+
+@mcp.tool()
+def painter_surface_view(view: str = "top", mode: str = "parts", fit_json: str | list[Any] | None = None,
+                         hide_parts_json: str | list[Any] | None = None, labels: bool = True,
+                         grid: bool = True, size: int = 1100) -> list:
+    """LOOK at the model with a world-coordinate grid and part names drawn on it.
+
+    Offline render (does not touch Painter's window). Read world coordinates straight off
+    the labelled grid to place paint; point at things by pixel [x, y] on this image for
+    painter_surface_pick or for "trace" curves in painter_surface_paint (use the returned
+    view_id).
+
+    Args:
+        view: top, bottom, left, right, front, back, three_quarter_front, three_quarter_rear.
+        mode: parts (colour per part), clay, or painted (preview of the last
+            painter_surface_paint document).
+        fit_json: zoom: a part name, list of part names, or [[x,y,z lo], [x,y,z hi]] box.
+        hide_parts_json: part names to hide (e.g. landing gear).
+    """
+    try:
+        fit = _json_arg(fit_json, "fit_json")
+        hide = _json_arg(hide_parts_json, "hide_parts_json") or []
+        r = _surface().view(view, mode, fit, hide, px=size, labels=labels, grid=grid)
+    except Exception as exc:  # noqa: BLE001
+        return [json.dumps({"error": str(exc)})]
+    out: list = [json.dumps({k: v for k, v in r.items() if k != "image"}, indent=2, default=str)]
+    img = _image(r["image"])
+    if img is not None:
+        out.append(img)
+    return out
+
+
+@mcp.tool()
+def painter_surface_pick(view_id: str, points_json: str | list[Any]) -> str:
+    """3D surface info (world position, normal, part, texture set, uv) under pixels
+    [[x, y], ...] of a painter_surface_view image."""
+    try:
+        pts = _json_arg(points_json, "points_json")
+        return json.dumps(_surface().pick(view_id, pts), indent=2, default=str)
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"error": str(exc)})
+
+
+@mcp.tool()
+def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = True,
+                          preview_view: str | None = "three_quarter_front") -> list:
+    """PAINT by description: a layer document compiled to masks and installed as fill layers.
+
+    document: {"layers": [{"name", "fill": {"basecolor": "#rrggbb", "roughness": 0.5,
+    "metallic": 0, "height": ..}, "opacity": 1, "texture_sets": [optional filter],
+    "mask": <expression>}, ...]}, bottom layer first. Re-sending a layer with the
+    same name updates it in place.
+
+    Every call also self-checks each layer: parts it lands on (catch overspill), breaks
+    across UV seams, and (with "expect_symmetry": true in the document) left/right symmetry.
+
+    Mask expressions (world units, Painter axes; read coordinates from painter_surface_view):
+      "all" | {"parts": [names]} | {"not_parts": [names]}
+      {"box": {"lo": [x,y,z], "hi": [x,y,z], "feather": 0}}   (null = unbounded)
+      {"halfspace": {"origin", "normal", "feather"}} | {"gradient": {"start", "end", "ease"}}
+      {"facing": {"dir": [0,1,0], "lo": 0, "hi": 1}}           (upper surfaces, belly...)
+      {"noise": {"scale": 20, "octaves": 4, "seed": 0, "stretch": [1,1,1]}}  (seamless 3D)
+      {"curves": {"chains": [{"points": [[x,y,z],..], "closed": false}], "width": 1.5}}
+      {"curves": {"trace": [{"view_id": "s1", "points": [[px,py],..], "closed": false}], "width": 1.5}}
+          (lines drawn on a painter_surface_view image, projected onto the surface)
+      {"band": {...same as curves..., "radius": 4, "power": 1}}  (soft falloff around lines)
+      {"edges": {"kind": "convex|concave", "min_angle": 40, "radius": 2, "power": 1.5}}  (wear, dirt)
+      {"disc": {"center", "radius", "normal"}}   {"text": {"text", "center", "right", "up", "height"}}
+      {"decal": {"image": path, "center", "right", "up", "size": [w, h]}}
+      {"union"|"intersect"|"mul"|"add": [..]}, {"sub": [a, b]}, {"invert": m},
+      {"levels": [m, lo, hi]}, {"scale": [m, k]}, {"threshold": [m, t]}
+    """
+    try:
+        doc = _json_arg(document_json, "document_json")
+        S = _surface()
+        res = S.compile(doc)
+        from .surface.service import check
+
+        checks = check(S, res, symmetric=bool(doc.get("expect_symmetry", False)))
+    except Exception as exc:  # noqa: BLE001
+        return [json.dumps({"error": str(exc)})]
+    summary: dict[str, Any] = {"compile_seconds": res["seconds"],
+                               "layers": [{"name": L["name"], "coverage": L["coverage"],
+                                           "cached": L.get("cached", False)} for L in res["layers"]],
+                               "self_check": checks}
+    if apply:
+        applied, err = _call_raw("surface.apply", {"layers": res["layers"]}, timeout=600)
+        if applied is None:
+            summary["apply_error"] = json.loads(err)
+        else:
+            S.remember(applied)
+            summary["painter"] = applied
+    out: list = [json.dumps(summary, indent=2, default=str)]
+    if preview_view:
+        try:
+            r = S.view(preview_view, "painted", labels=False, grid=False)
+            img = _image(r["image"])
+            if img is not None:
+                out.append(img)
+        except Exception as exc:  # noqa: BLE001
+            out.append(json.dumps({"preview_error": str(exc)}))
+    return out

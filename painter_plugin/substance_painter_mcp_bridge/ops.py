@@ -1,0 +1,1290 @@
+"""Bridge operations — the actual Substance Painter API surface exposed to MCP.
+
+Each op takes a plain dict and returns JSON-safe data. Nodes are addressed by
+their integer ``uid`` so the client can refer to a layer across calls without
+holding a Python object.
+"""
+
+from __future__ import annotations
+
+import tempfile
+from pathlib import Path
+from typing import Any
+
+import substance_painter.application as application
+import substance_painter.baking as baking
+import substance_painter.colormanagement as colormanagement
+import substance_painter.event as spevent
+import substance_painter.export as export
+import substance_painter.layerstack as layerstack
+import substance_painter.project as project
+import substance_painter.resource as resource
+import substance_painter.textureset as textureset
+import substance_painter.ui as spui
+
+from . import marshal
+from .registry import OpError, op, op_names, require
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+
+def _require_project() -> None:
+    if not project.is_open():
+        raise OpError("No project is open in Substance Painter.", kind="no_project")
+
+
+def _enum_member(enum_type: Any, name: str, label: str) -> Any:
+    """Resolve an enum member by name, listing the valid options on failure.
+
+    Several of Painter's enums are native pybind types rather than
+    ``enum.Enum``, so this goes through ``getattr`` instead of ``EnumType[name]``.
+    """
+    member = getattr(enum_type, name, None)
+    if member is None:
+        options = [
+            attr
+            for attr in dir(enum_type)
+            if not attr.startswith("_") and attr[0].isupper()
+        ]
+        raise OpError(
+            f"Unknown {label} {name!r}. Valid values: {', '.join(sorted(options))}",
+            kind="bad_params",
+        )
+    return member
+
+
+def _node(uid: int) -> Any:
+    """Look up a node by uid.
+
+    ``get_node_by_uid`` is annotated as returning ``List[...]`` but actually
+    returns a single node object (verified against Painter 12.1.1 / API 0.3.5).
+    Both shapes are handled so this keeps working if the annotation is ever
+    made true.
+    """
+    found = layerstack.get_node_by_uid(int(uid))
+    if isinstance(found, list):
+        if not found:
+            raise OpError(f"No layer or effect node with uid {uid}.", kind="unknown_node")
+        return found[0]
+    if found is None:
+        raise OpError(f"No layer or effect node with uid {uid}.", kind="unknown_node")
+    return found
+
+
+def _texture_set(name: str | None) -> Any:
+    _require_project()
+    if name:
+        try:
+            return textureset.TextureSet.from_name(name)
+        except Exception as exc:  # noqa: BLE001
+            raise OpError(
+                f"No texture set named {name!r}: {exc}", kind="unknown_texture_set"
+            ) from exc
+    sets = textureset.all_texture_sets()
+    if not sets:
+        raise OpError("Project has no texture sets.", kind="no_texture_set")
+    return sets[0]
+
+
+def _stack(texture_set_name: str | None, stack_name: str | None = None) -> Any:
+    ts = _texture_set(texture_set_name)
+    if stack_name:
+        return ts.get_stack(stack_name)
+    stacks = ts.all_stacks()
+    if not stacks:
+        raise OpError(f"Texture set {str(ts.name)!r} has no stacks.", kind="no_stack")
+    return stacks[0]
+
+
+def _insert_position(params: dict[str, Any]) -> Any:
+    """Build an InsertPosition from a caller-supplied description.
+
+    Accepted forms::
+
+        {"at": "top"}                              top of the texture set stack
+        {"at": "above",  "uid": 12}
+        {"at": "below",  "uid": 12}
+        {"at": "inside", "uid": 12, "stack": "Substack"|"Content"|"Mask"}
+    """
+    at = params.get("at", "top")
+    if at == "top":
+        return layerstack.InsertPosition.from_textureset_stack(
+            _stack(params.get("texture_set"), params.get("stack_name"))
+        )
+
+    uid = params.get("uid")
+    if uid is None:
+        raise OpError(f"Insert position {at!r} requires a 'uid'.", kind="bad_params")
+    target = _node(uid)
+
+    if at == "above":
+        return layerstack.InsertPosition.above_node(target)
+    if at == "below":
+        return layerstack.InsertPosition.below_node(target)
+    if at == "inside":
+        stack_name = params.get("stack", "Substack")
+        node_stack = _enum_member(layerstack.NodeStack, stack_name, "node stack")
+        return layerstack.InsertPosition.inside_node(target, node_stack)
+
+    raise OpError(
+        f"Unknown insert position {at!r}. Use one of: top, above, below, inside.",
+        kind="bad_params",
+    )
+
+
+def _normalize_usage(usage: str) -> str:
+    """Convert a usage name into the token Painter's shelf query expects.
+
+    The shelf syntax uses the enum name lowercased with separators stripped:
+    ``SMART_MATERIAL`` -> ``smartmaterial``, ``BASE_MATERIAL`` -> ``basematerial``,
+    ``COLOR_LUT`` -> ``colorlut``. Passing ``u:smart_material`` silently matches
+    nothing rather than erroring, so callers may use either spelling here.
+    """
+    return usage.strip().lower().replace("_", "").replace(" ", "")
+
+
+def _resource_from_params(params: dict[str, Any], key: str) -> Any:
+    """Resolve a resource from either a full URL or a shelf search by name."""
+    url = params.get(f"{key}_url")
+    if url:
+        return resource.ResourceID.from_url(url)
+
+    name = params.get(f"{key}_name")
+    if not name:
+        raise OpError(
+            f"Provide either {key}_url or {key}_name.", kind="bad_params"
+        )
+
+    usage = params.get(f"{key}_usage")
+    usage_query = f"u:{_normalize_usage(usage)}" if usage else ""
+
+    # Resources backed by .sbsar files are named "<file>/<graph>" (e.g.
+    # "mg_dripping_rust/mg_dripping_rust"), and the free-text query does not
+    # reliably match that. Resolve against the usage-filtered list instead, so
+    # a caller can say "mg_dripping_rust", "Metal Edge Wear" or the full name.
+    candidates = resource.search(usage_query) if usage_query else []
+    wanted = name.strip().lower()
+
+    def entry_names(res: Any) -> list[str]:
+        full = res.identifier().name
+        return [full.lower(), full.split("/")[-1].lower()]
+
+    for predicate in (
+        lambda res: wanted in entry_names(res),
+        lambda res: any(wanted == n.replace("_", " ") for n in entry_names(res)),
+        lambda res: any(wanted in n for n in entry_names(res)),
+    ):
+        hits = [res for res in candidates if predicate(res)]
+        if hits:
+            return hits[0].identifier()
+
+    # Fall back to the text query, which does match display names / tags.
+    query = f"{usage_query} {name}".strip()
+    matches = resource.search(query)
+    if matches:
+        return matches[0].identifier()
+
+    available = sorted({res.identifier().name.split("/")[-1] for res in candidates})[:40]
+    raise OpError(
+        f"No resource matching {name!r}"
+        + (f" with usage {usage!r}" if usage else "")
+        + (f". Available: {', '.join(available)}" if available else "."),
+        kind="unknown_resource",
+    )
+
+
+# ---------------------------------------------------------------------------
+# bridge / application
+# ---------------------------------------------------------------------------
+
+
+@op("bridge.ping")
+def bridge_ping(params: dict[str, Any]) -> dict[str, Any]:
+    return {"pong": True, "ops": op_names()}
+
+
+@op("app.info")
+def app_info(params: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "painter_version": marshal.value(application.version()),
+        "api_version": marshal.value(application.version_info()),
+        "project_open": project.is_open(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# project
+# ---------------------------------------------------------------------------
+
+
+@op("project.info")
+def project_info(params: dict[str, Any]) -> dict[str, Any]:
+    if not project.is_open():
+        return {"open": False}
+
+    info: dict[str, Any] = {
+        "open": True,
+        "file_path": marshal.value(_try(project.file_path)),
+        "name": marshal.value(_try(project.name)),
+        "mesh_path": marshal.value(_try(project.last_imported_mesh_path)),
+        "needs_saving": marshal.value(_try(project.needs_saving)),
+    }
+    info["texture_sets"] = [
+        {
+            "name": str(ts.name),
+            "resolution": marshal.value(_try(ts.get_resolution)),
+        }
+        for ts in textureset.all_texture_sets()
+    ]
+    return info
+
+
+@op("project.status")
+def project_status(params: dict[str, Any]) -> dict[str, Any]:
+    """Report whether the project is loaded far enough to be worked on.
+
+    ``project.create`` and ``project.open`` return before the project is
+    actually usable - texture sets in particular appear only once Painter
+    enters the edition state. The bridge cannot block waiting for this, because
+    the load runs on the same Qt event loop that serves these requests, so the
+    client polls this op instead.
+    """
+    is_open = project.is_open()
+    busy = bool(_try(project.is_busy))
+    in_edition = bool(_try(project.is_in_edition_state))
+
+    texture_sets: list[str] = []
+    if is_open and in_edition:
+        try:
+            texture_sets = [str(ts.name) for ts in textureset.all_texture_sets()]
+        except Exception:  # noqa: BLE001 - still loading
+            texture_sets = []
+
+    return {
+        "open": is_open,
+        "busy": busy,
+        "in_edition": in_edition,
+        "texture_sets": texture_sets,
+        "ready": is_open and in_edition and not busy and bool(texture_sets),
+    }
+
+
+@op("project.create")
+def project_create(params: dict[str, Any]) -> dict[str, Any]:
+    native.invalidate_mesh()
+    if project.is_open():
+        raise OpError(
+            "A project is already open. Close it first or pass a different op.",
+            kind="project_already_open",
+        )
+
+    mesh = require(params, "mesh_file_path")
+    settings = project.Settings()
+
+    if "normal_map_format" in params:
+        settings.normal_map_format = _enum_member(
+            project.NormalMapFormat, params["normal_map_format"], "normal map format"
+        )
+    if "tangent_space_mode" in params:
+        settings.tangent_space_mode = _enum_member(
+            project.TangentSpace, params["tangent_space_mode"], "tangent space mode"
+        )
+    if "default_texture_resolution" in params:
+        settings.default_texture_resolution = int(params["default_texture_resolution"])
+    if "import_cameras" in params:
+        settings.import_cameras = bool(params["import_cameras"])
+
+    project.create(
+        mesh_file_path=mesh,
+        mesh_map_file_paths=params.get("mesh_map_file_paths") or [],
+        template_file_path=params.get("template_file_path"),
+        settings=settings,
+    )
+    return project_info({})
+
+
+@op("project.open")
+def project_open(params: dict[str, Any]) -> dict[str, Any]:
+    native.invalidate_mesh()
+    if project.is_open():
+        raise OpError("A project is already open.", kind="project_already_open")
+    project.open(require(params, "file_path"))
+    return project_info({})
+
+
+@op("project.save")
+def project_save(params: dict[str, Any]) -> dict[str, Any]:
+    _require_project()
+    path = params.get("file_path")
+    if path:
+        # ProjectSaveMode is Full | Incremental - there is no "Overwrite".
+        mode = params.get("mode", "Full")
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        project.save_as(path, _enum_member(project.ProjectSaveMode, mode, "save mode"))
+    else:
+        project.save()
+    return {"saved": True, "file_path": marshal.value(_try(project.file_path))}
+
+
+@op("project.close")
+def project_close(params: dict[str, Any]) -> dict[str, Any]:
+    _require_project()
+    project.close()
+    return {"open": False}
+
+
+# ---------------------------------------------------------------------------
+# resources
+# ---------------------------------------------------------------------------
+
+
+@op("resource.search")
+def resource_search(params: dict[str, Any]) -> dict[str, Any]:
+    """Search the shelves.
+
+    ``usage`` maps onto Painter's shelf query syntax (``u:smart_material``),
+    which is how the client finds e.g. every rust smart material without
+    knowing shelf layout.
+    """
+    query = params.get("query", "")
+    usage = params.get("usage")
+    if usage:
+        query = f"u:{_normalize_usage(usage)} {query}".strip()
+
+    limit = int(params.get("limit", 100))
+    results = resource.search(query)
+    return {
+        "query": query,
+        "total": len(results),
+        "truncated": len(results) > limit,
+        "resources": [marshal.resource_obj(r) for r in results[:limit]],
+    }
+
+
+# ---------------------------------------------------------------------------
+# baking
+# ---------------------------------------------------------------------------
+
+#: Baking is asynchronous in API 0.3.5 (there is no synchronous ``bake``), so
+#: the bridge tracks progress via events and the client polls ``baking.status``.
+_bake_state: dict[str, Any] = {
+    "running": False,
+    "progress": 0.0,
+    "status": None,
+    "texture_set": None,
+}
+_bake_stop_source: Any = None
+_events_connected = False
+
+
+def _on_bake_progress(event: Any) -> None:
+    _bake_state["progress"] = float(getattr(event, "progress", 0.0))
+
+
+def _on_bake_ended(event: Any) -> None:
+    _bake_state["running"] = False
+    _bake_state["progress"] = 1.0
+    _bake_state["status"] = marshal.value(getattr(event, "status", None))
+
+
+def connect_events() -> None:
+    """Subscribe to Painter's baking events. Called once at plugin start."""
+    global _events_connected
+    if _events_connected:
+        return
+    spevent.DISPATCHER.connect_strong(spevent.BakingProcessProgress, _on_bake_progress)
+    spevent.DISPATCHER.connect_strong(spevent.BakingProcessEnded, _on_bake_ended)
+    _events_connected = True
+
+
+def disconnect_events() -> None:
+    global _events_connected
+    if not _events_connected:
+        return
+    spevent.DISPATCHER.disconnect(spevent.BakingProcessProgress, _on_bake_progress)
+    spevent.DISPATCHER.disconnect(spevent.BakingProcessEnded, _on_bake_ended)
+    _events_connected = False
+
+
+@op("baking.get_parameters")
+def baking_get_parameters(params: dict[str, Any]) -> dict[str, Any]:
+    """Introspect baking parameters.
+
+    The high-poly mesh path and cage//distance settings are not dedicated
+    methods in this API version — they are string-keyed entries in the common
+    parameter dict, so they are discovered here rather than hardcoded.
+    """
+    ts = _texture_set(params.get("texture_set"))
+    bake_params = baking.BakingParameters.from_texture_set(ts)
+
+    out: dict[str, Any] = {
+        "texture_set": str(ts.name),
+        "common": marshal.properties(bake_params.common()),
+        "enabled_bakers": marshal.value(bake_params.get_enabled_bakers()),
+        "curvature_method": marshal.value(_try(bake_params.get_curvature_method)),
+    }
+
+    usage_name = params.get("baker")
+    if usage_name:
+        usage = _enum_member(baking.MeshMapUsage, usage_name, "mesh map usage")
+        out["baker"] = {
+            "usage": usage_name,
+            "properties": marshal.properties(bake_params.baker(usage)),
+        }
+    return out
+
+
+def _as_file_url(value: Any) -> Any:
+    """Convert a filesystem path to a ``file:///`` URL.
+
+    Baking's File/FileList parameters (``HipolyMesh``, ``CageMesh``) require a
+    URL. A plain path is accepted without complaint and reads back unchanged,
+    but the bake then silently produces nothing for every map that needs the
+    high poly while still reporting ``BakingStatus.Success``. Normalising here
+    turns that silent failure into a non-issue.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return value
+
+    parts = [p.strip() for p in value.split(";") if p.strip()]
+    urls = [p if "://" in p else Path(p).absolute().as_uri() for p in parts]
+    return ";".join(urls)
+
+
+def _coerce_common_value(prop_obj: Any, value: Any) -> Any:
+    """Adapt a caller-supplied value to what the property expects."""
+    widget = _try(getattr(prop_obj, "widget_type", None))
+    if widget in ("File", "FileList"):
+        return _as_file_url(value)
+    return value
+
+
+@op("baking.set_parameters")
+def baking_set_parameters(params: dict[str, Any]) -> dict[str, Any]:
+    """Set baking parameters by string key.
+
+    ``common`` and ``baker`` values are matched against the Property objects
+    returned by ``BakingParameters``; unknown keys are reported rather than
+    silently ignored, since a silently dropped high-poly path is exactly the
+    kind of failure that wastes a bake.
+    """
+    ts = _texture_set(params.get("texture_set"))
+    bake_params = baking.BakingParameters.from_texture_set(ts)
+
+    updates: dict[Any, Any] = {}
+    unknown: list[str] = []
+
+    common_props = bake_params.common()
+    for key, value in (params.get("common") or {}).items():
+        if key in common_props:
+            updates[common_props[key]] = _coerce_common_value(common_props[key], value)
+        else:
+            unknown.append(f"common.{key}")
+
+    for usage_name, values in (params.get("baker") or {}).items():
+        usage = _enum_member(baking.MeshMapUsage, usage_name, "mesh map usage")
+        baker_props = bake_params.baker(usage)
+        for key, value in (values or {}).items():
+            if key in baker_props:
+                updates[baker_props[key]] = value
+            else:
+                unknown.append(f"{usage_name}.{key}")
+
+    if unknown:
+        raise OpError(
+            "Unknown baking parameter keys: "
+            + ", ".join(unknown)
+            + ". Call baking.get_parameters to list valid keys.",
+            kind="bad_params",
+        )
+
+    if updates:
+        baking.BakingParameters.set(updates)
+
+    if "enabled_bakers" in params:
+        usages = [
+            _enum_member(baking.MeshMapUsage, name, "mesh map usage")
+            for name in params["enabled_bakers"]
+        ]
+        bake_params.set_enabled_bakers(usages)
+
+    if "curvature_method" in params:
+        bake_params.set_curvature_method(
+            _enum_member(baking.CurvatureMethod, params["curvature_method"], "curvature method")
+        )
+
+    return baking_get_parameters({"texture_set": str(ts.name)})
+
+
+@op("baking.bake")
+def baking_bake(params: dict[str, Any]) -> dict[str, Any]:
+    """Start an asynchronous bake. Poll ``baking.status`` for completion."""
+    global _bake_stop_source
+
+    if _bake_state["running"]:
+        raise OpError("A bake is already running.", kind="bake_in_progress")
+
+    ts = _texture_set(params.get("texture_set"))
+    _bake_state.update(
+        {"running": True, "progress": 0.0, "status": None, "texture_set": str(ts.name)}
+    )
+    _bake_stop_source = baking.bake_async(ts)
+    return {"started": True, "texture_set": str(ts.name)}
+
+
+@op("baking.status")
+def baking_status(params: dict[str, Any]) -> dict[str, Any]:
+    return dict(_bake_state)
+
+
+@op("baking.cancel")
+def baking_cancel(params: dict[str, Any]) -> dict[str, Any]:
+    if not _bake_state["running"] or _bake_stop_source is None:
+        return {"cancelled": False, "reason": "no bake running"}
+    _bake_stop_source.request_stop()
+    return {"cancelled": True}
+
+
+# ---------------------------------------------------------------------------
+# layer stack
+# ---------------------------------------------------------------------------
+
+
+@op("layers.tree")
+def layers_tree(params: dict[str, Any]) -> dict[str, Any]:
+    stack = _stack(params.get("texture_set"), params.get("stack_name"))
+    deep = bool(params.get("deep", True))
+    roots = layerstack.get_root_layer_nodes(stack)
+    return {"layers": [marshal.node(n, deep=deep) for n in roots]}
+
+
+@op("layers.get")
+def layers_get(params: dict[str, Any]) -> dict[str, Any]:
+    node = _node(require(params, "uid"))
+    return marshal.node(node, deep=bool(params.get("deep", True)))
+
+
+def _insert(kind: str, params: dict[str, Any]) -> Any:
+    _require_project()
+    position = _insert_position(params)
+    if kind == "fill":
+        return layerstack.insert_fill(position)
+    if kind == "paint":
+        return layerstack.insert_paint(position)
+    if kind == "group":
+        return layerstack.insert_group(position)
+    raise OpError(f"Unknown layer kind {kind!r}", kind="bad_params")
+
+
+@op("layers.insert_fill")
+def layers_insert_fill(params: dict[str, Any]) -> dict[str, Any]:
+    node = _insert("fill", params)
+    if params.get("name"):
+        node.set_name(params["name"])
+    return marshal.node(node)
+
+
+@op("layers.insert_paint")
+def layers_insert_paint(params: dict[str, Any]) -> dict[str, Any]:
+    node = _insert("paint", params)
+    if params.get("name"):
+        node.set_name(params["name"])
+    return marshal.node(node)
+
+
+@op("layers.insert_group")
+def layers_insert_group(params: dict[str, Any]) -> dict[str, Any]:
+    node = _insert("group", params)
+    if params.get("name"):
+        node.set_name(params["name"])
+    return marshal.node(node)
+
+
+@op("layers.insert_smart_material")
+def layers_insert_smart_material(params: dict[str, Any]) -> dict[str, Any]:
+    """Instantiate a shelf smart material — the core reason this bridge exists."""
+    _require_project()
+    params.setdefault("material_usage", "smart_material")
+    rid = _resource_from_params(params, "material")
+    position = _insert_position(params)
+    node = layerstack.insert_smart_material(position, rid)
+    if params.get("name"):
+        node.set_name(params["name"])
+    return marshal.node(node, deep=True)
+
+
+@op("layers.insert_smart_mask")
+def layers_insert_smart_mask(params: dict[str, Any]) -> dict[str, Any]:
+    _require_project()
+    params.setdefault("mask_usage", "smart_mask")
+    rid = _resource_from_params(params, "mask")
+    position = _insert_position(params)
+    nodes = layerstack.insert_smart_mask(position, rid)
+    return {"nodes": [marshal.node(n) for n in nodes]}
+
+
+@op("layers.insert_generator_effect")
+def layers_insert_generator_effect(params: dict[str, Any]) -> dict[str, Any]:
+    _require_project()
+    params.setdefault("generator_usage", "generator")
+    rid = _resource_from_params(params, "generator")
+    position = _insert_position(params)
+    node = layerstack.insert_generator_effect(position, rid)
+    if params.get("name"):
+        node.set_name(params["name"])
+    return marshal.node(node)
+
+
+@op("layers.insert_filter_effect")
+def layers_insert_filter_effect(params: dict[str, Any]) -> dict[str, Any]:
+    _require_project()
+    params.setdefault("filter_usage", "filter")
+    rid = _resource_from_params(params, "filter")
+    position = _insert_position(params)
+    node = layerstack.insert_filter_effect(position, rid)
+    if params.get("name"):
+        node.set_name(params["name"])
+    return marshal.node(node)
+
+
+@op("layers.insert_levels_effect")
+def layers_insert_levels_effect(params: dict[str, Any]) -> dict[str, Any]:
+    """Insert a levels effect and optionally set its curve.
+
+    Useful for pushing contrast or crushing blacks on a channel — e.g. turning
+    a flat mid-grey albedo into a graphic two-tone.
+
+    ``levels`` accepts either scalars (mono) or 3-lists (RGB) for
+    ``input_min``, ``input_max``, ``gamma``, ``output_min``, ``output_max``,
+    plus a boolean ``clamp``.
+    """
+    _require_project()
+    position = _insert_position(params)
+    node = layerstack.insert_levels_effect(position)
+    if params.get("name"):
+        node.set_name(params["name"])
+
+    values = params.get("levels")
+    if values:
+        if not isinstance(values, dict):
+            raise OpError("'levels' must be an object.", kind="bad_params")
+        current = node.get_parameters()
+        rgb = isinstance(getattr(current, "input_min", None), tuple | list)
+        kwargs: dict[str, Any] = {}
+        for key in ("input_min", "input_max", "gamma", "output_min", "output_max"):
+            if key not in values:
+                continue
+            val = values[key]
+            if rgb:
+                kwargs[key] = tuple(float(v) for v in val) if isinstance(val, list) \
+                    else (float(val),) * 3
+            else:
+                kwargs[key] = float(val[0]) if isinstance(val, list) else float(val)
+        if "clamp" in values:
+            kwargs["clamp"] = bool(values["clamp"])
+        for key, val in kwargs.items():
+            setattr(current, key, val)
+        node.set_parameters(current)
+
+    return {**marshal.node(node), "levels": marshal.value(node.get_parameters())}
+
+
+@op("layers.add_mask")
+def layers_add_mask(params: dict[str, Any]) -> dict[str, Any]:
+    node = _node(require(params, "uid"))
+    background = _enum_member(
+        layerstack.MaskBackground, params.get("background", "Black"), "mask background"
+    )
+    node.add_mask(background)
+    return marshal.node(node, deep=True)
+
+
+@op("layers.delete")
+def layers_delete(params: dict[str, Any]) -> dict[str, Any]:
+    """Delete a layer or effect node. Deleting a group removes its contents."""
+    uids = params.get("uids")
+    if uids is None:
+        uids = [require(params, "uid")]
+    if not isinstance(uids, list):
+        raise OpError("'uids' must be a list of node ids.", kind="bad_params")
+
+    deleted = []
+    for uid in uids:
+        node = _node(uid)
+        name = str(_try(node.get_name))
+        layerstack.delete_node(node)
+        deleted.append({"uid": int(uid), "name": name})
+    return {"deleted": deleted}
+
+
+@op("layers.set")
+def layers_set(params: dict[str, Any]) -> dict[str, Any]:
+    """Set common node attributes: name, visibility, opacity, blending mode."""
+    node = _node(require(params, "uid"))
+
+    channel = None
+    if params.get("channel"):
+        channel = _enum_member(textureset.ChannelType, params["channel"], "channel type")
+
+    if "name" in params:
+        node.set_name(params["name"])
+    if "visible" in params:
+        node.set_visible(bool(params["visible"]))
+
+    # Outside a mask stack Painter requires an explicit channel for opacity and
+    # blending; it raises a bare ValueError that does not say which argument is
+    # missing, so the requirement is spelled out here instead.
+    needs_channel = ("opacity" in params or "blending_mode" in params) and channel is None
+    if needs_channel and not _try(node.is_in_mask_stack):
+        raise OpError(
+            "Setting opacity or blending mode on a layer requires a 'channel' "
+            "(e.g. BaseColor, Roughness, Metallic, Normal, Height). Only nodes "
+            "in a mask stack can be set without one.",
+            kind="channel_required",
+        )
+
+    if "opacity" in params:
+        node.set_opacity(float(params["opacity"]), channel)
+    if "blending_mode" in params:
+        node.set_blending_mode(
+            _enum_member(layerstack.BlendingMode, params["blending_mode"], "blending mode"),
+            channel,
+        )
+    return marshal.node(node)
+
+
+# ---------------------------------------------------------------------------
+# sources — the tunable parameters of generators and smart-material layers
+# ---------------------------------------------------------------------------
+
+
+def _coerce_to_current(prop_obj: Any, value: Any) -> Any:
+    """Match a supplied number to the numeric type the property already holds.
+
+    Substance sliders may be int- or float-typed and nothing in the exposed
+    metadata distinguishes them, so passing 7.0 to an int slider fails with a
+    bare "expected <int32> but got <float>". Coercing against the current value
+    means the obvious call works.
+    """
+    current = _try(getattr(prop_obj, "value", None))
+    # bool is a subclass of int; never coerce toggles.
+    if isinstance(current, bool) or isinstance(value, bool):
+        return value
+    if not isinstance(current, int | float) or not isinstance(value, int | float):
+        return value
+    return int(round(value)) if isinstance(current, int) else float(value)
+
+
+def _tunable_source(node: Any) -> Any:
+    """Return the parameterised substance behind a node.
+
+    Generator and filter effects expose their substance through ``get_source()``
+    while fill layers/effects use ``get_material_source()``. Generators are the
+    ones that matter most here (edge wear, dirt, curvature masks), so both
+    paths are supported rather than only the fill case.
+    """
+    if isinstance(node, (layerstack.GeneratorEffectNode, layerstack.FilterEffectNode)):
+        source = node.get_source()
+    elif isinstance(node, (layerstack.FillLayerNode, layerstack.FillEffectNode)):
+        source = node.get_material_source()
+    else:
+        raise OpError(
+            f"Node type {node.get_type()} has no tunable substance parameters. "
+            "Expected a generator, filter, or fill node.",
+            kind="no_source",
+        )
+
+    if source is None:
+        raise OpError("Node has no source assigned.", kind="no_source")
+    if not hasattr(source, "get_properties"):
+        raise OpError(
+            "Node's source is not a substance and has no tunable parameters "
+            f"(got {type(source).__name__}).",
+            kind="no_source",
+        )
+    return source
+
+
+@op("resource.import")
+def resource_import(params: dict[str, Any]) -> dict[str, Any]:
+    """Import a file into the project as a resource.
+
+    Needed before a bitmap can be used as a fill layer's source — ``set_source``
+    takes a ResourceID, not a file path.
+    """
+    _require_project()
+    file_path = require(params, "file_path")
+    usage_name = params.get("usage", "TEXTURE")
+    usage = _enum_member(resource.Usage, usage_name.upper(), "resource usage")
+
+    session = bool(params.get("session", False))
+    importer = resource.import_session_resource if session else resource.import_project_resource
+    imported = importer(file_path, usage, params.get("name"), params.get("group"))
+    return marshal.resource_obj(imported)
+
+
+@op("layers.set_fill_source")
+def layers_set_fill_source(params: dict[str, Any]) -> dict[str, Any]:
+    """Set a fill layer/effect channel's source to a bitmap or a uniform colour.
+
+    This is how a pre-baked albedo becomes the base layer instead of being
+    repainted from scratch.
+
+    Provide exactly one of:
+      * ``file_path``  - imported as a project resource, then assigned
+      * ``resource_url`` - an already-imported resource
+      * ``color``      - [r, g, b], components in 0..1
+    """
+    node = _node(require(params, "uid"))
+    if not isinstance(node, layerstack.FillLayerNode | layerstack.FillEffectNode):
+        raise OpError(
+            f"Node {node.uid()} is a {node.get_type()}, not a fill layer or fill effect.",
+            kind="bad_node_type",
+        )
+
+    channel_name = params.get("channel")
+    channel = (
+        _enum_member(textureset.ChannelType, channel_name, "channel type")
+        if channel_name
+        else None
+    )
+
+    if "color" in params:
+        components = params["color"]
+        # Color's 4th positional argument is color_space, not alpha - passing a
+        # 4-component list would silently set a bogus colour space.
+        if not isinstance(components, list) or len(components) != 3:
+            raise OpError("'color' must be [r, g, b] with components in 0..1.", kind="bad_params")
+        source: Any = colormanagement.Color(*[float(c) for c in components])
+    elif params.get("resource_url"):
+        source = resource.ResourceID.from_url(params["resource_url"])
+    elif params.get("file_path"):
+        usage = _enum_member(
+            resource.Usage, params.get("usage", "TEXTURE").upper(), "resource usage"
+        )
+        imported = resource.import_project_resource(
+            params["file_path"], usage, params.get("name"), params.get("group")
+        )
+        source = imported.identifier()
+    else:
+        raise OpError(
+            "Provide one of 'file_path', 'resource_url' or 'color'.", kind="bad_params"
+        )
+
+    node.set_source(channel, source)
+    return {
+        "uid": node.uid(),
+        "channel": channel_name,
+        "source": marshal.value(_try(lambda: node.get_source(channel))),
+    }
+
+
+@op("source.get_parameters")
+def source_get_parameters(params: dict[str, Any]) -> dict[str, Any]:
+    """List a source's tunable parameters, with labels and value ranges.
+
+    This is what makes conversational tuning possible: the client discovers
+    that a rust generator exposes e.g. 'Dirt Level' rather than guessing.
+    """
+    node = _node(require(params, "uid"))
+    source = _tunable_source(node)
+    return {
+        "uid": node.uid(),
+        "resource": marshal.value(_try(lambda: source.resource_id)),
+        "properties": marshal.properties(source.get_properties()),
+        "presets": marshal.value(_try(source.get_preset_list)),
+    }
+
+
+@op("source.set_parameters")
+def source_set_parameters(params: dict[str, Any]) -> dict[str, Any]:
+    node = _node(require(params, "uid"))
+    source = _tunable_source(node)
+    values = require(params, "parameters")
+    if not isinstance(values, dict):
+        raise OpError("'parameters' must be an object.", kind="bad_params")
+
+    known = source.get_properties()
+
+    # Sliders may be int- or float-typed and the distinction is not visible from
+    # the widget type, so 7.0 into an int slider fails with a bare type error.
+    # Coerce against the property's current value instead of making callers guess.
+    values = {
+        key: _coerce_to_current(known[key], val) if key in known else val
+        for key, val in values.items()
+    }
+
+    unknown = [key for key in values if key not in known]
+    if unknown:
+        raise OpError(
+            "Unknown parameters: "
+            + ", ".join(unknown)
+            + ". Call source.get_parameters to list valid keys.",
+            kind="bad_params",
+        )
+
+    source.set_parameters(values)
+    return source_get_parameters({"uid": node.uid()})
+
+
+@op("source.apply_preset")
+def source_apply_preset(params: dict[str, Any]) -> dict[str, Any]:
+    node = _node(require(params, "uid"))
+    source = _tunable_source(node)
+    source.apply_preset(require(params, "preset"))
+    return source_get_parameters({"uid": node.uid()})
+
+
+# ---------------------------------------------------------------------------
+# export
+# ---------------------------------------------------------------------------
+
+
+#: Painter needs a padding algorithm for every exported map, but supplying
+#: ``exportParameters`` *replaces* the preset's defaults rather than merging with
+#: them. Passing only fileFormat/sizeLog2 therefore drops padding and the whole
+#: export fails with "padding algorithm could not be resolved" - an easy trap,
+#: since the omitted key is not the one named in the error.
+DEFAULT_PADDING_ALGORITHM = "infinite"
+
+
+def _with_export_defaults(config: dict[str, Any]) -> dict[str, Any]:
+    """Fill in export parameters that Painter requires but does not default."""
+    entries = config.get("exportParameters")
+    if not isinstance(entries, list):
+        return config
+
+    patched = []
+    changed = False
+    for entry in entries:
+        if isinstance(entry, dict) and isinstance(entry.get("parameters"), dict):
+            parameters = entry["parameters"]
+            if parameters and "paddingAlgorithm" not in parameters:
+                entry = {**entry, "parameters": {
+                    **parameters, "paddingAlgorithm": DEFAULT_PADDING_ALGORITHM,
+                }}
+                changed = True
+        patched.append(entry)
+
+    if not changed:
+        return config
+    return {**config, "exportParameters": patched}
+
+
+@op("export.textures")
+def export_textures(params: dict[str, Any]) -> dict[str, Any]:
+    """Export texture maps.
+
+    ``config`` is passed through to ``export_project_textures`` unchanged so
+    the full export-preset schema stays available without this bridge having
+    to model it.
+    """
+    _require_project()
+    config = require(params, "config")
+    if not isinstance(config, dict):
+        raise OpError("'config' must be an object.", kind="bad_params")
+
+    config = _with_export_defaults(config)
+    result = export.export_project_textures(config)
+    return {
+        "status": marshal.value(_try(lambda: result.status)),
+        "message": marshal.value(_try(lambda: result.message)),
+        "textures": marshal.value(_try(lambda: result.textures)),
+    }
+
+
+@op("export.list_presets")
+def export_list_presets(params: dict[str, Any]) -> dict[str, Any]:
+    """List export presets.
+
+    The built-in presets (including the glTF PBR one) are *not* shelf resources
+    - ``resource.search("u:export")`` returns nothing. They come from
+    ``export.list_predefined_export_presets()``. User-authored presets do live
+    on the shelves, so both sources are merged here.
+    """
+    predefined = []
+    for preset in _try(export.list_predefined_export_presets) or []:
+        predefined.append(
+            {
+                "name": getattr(preset, "name", None),
+                "url": getattr(preset, "url", None),
+                "kind": "predefined",
+            }
+        )
+
+    shelf = [
+        {**marshal.resource_obj(r), "kind": "shelf"}
+        for r in (_try(lambda: resource.search("u:exporttemplate")) or [])
+    ]
+
+    return {"presets": predefined + shelf, "total": len(predefined) + len(shelf)}
+
+
+# ---------------------------------------------------------------------------
+# viewport capture
+# ---------------------------------------------------------------------------
+
+
+@op("ui.screenshot")
+def ui_screenshot(params: dict[str, Any]) -> dict[str, Any]:
+    """Capture Painter's window to a PNG so the caller can see the result.
+
+    There is no screenshot API, but ``ui.get_main_window()`` returns a real
+    QMainWindow. The 3D viewport is an OpenGL surface, which ``QWidget.grab()``
+    renders as black, so this grabs actual screen pixels via
+    ``QScreen.grabWindow`` instead and only falls back to ``grab()``.
+
+    Painter must be visible and not minimised for the capture to be meaningful.
+    """
+    from PySide6 import QtGui, QtWidgets
+
+    window = spui.get_main_window()
+    path = params.get("file_path") or str(
+        Path(tempfile.gettempdir()) / "substance_painter_mcp_screenshot.png"
+    )
+
+    screen = window.screen() or QtGui.QGuiApplication.primaryScreen()
+    pixmap = screen.grabWindow(window.winId()) if screen else None
+    method = "grabWindow"
+
+    if pixmap is None or pixmap.isNull():
+        pixmap = window.grab()
+        method = "widget.grab"
+
+    max_width = int(params.get("max_width", 1600))
+    if max_width and pixmap.width() > max_width:
+        pixmap = pixmap.scaledToWidth(
+            max_width, QtGui.Qt.TransformationMode.SmoothTransformation
+        )
+
+    if not pixmap.save(path, "PNG"):
+        raise OpError(f"Could not write screenshot to {path}", kind="screenshot_failed")
+
+    QtWidgets.QApplication.processEvents()
+    return {
+        "file_path": path,
+        "width": pixmap.width(),
+        "height": pixmap.height(),
+        "method": method,
+    }
+
+
+# ---------------------------------------------------------------------------
+# escape hatch
+# ---------------------------------------------------------------------------
+
+
+@op("python.exec")
+def python_exec(params: dict[str, Any]) -> dict[str, Any]:
+    """Execute arbitrary Python inside Painter.
+
+    Deliberately last-resort: anything used more than once should become a
+    first-class op so it is validated and discoverable.
+    """
+    code = require(params, "code")
+    scope: dict[str, Any] = {
+        "substance_painter": __import__("substance_painter"),
+        "project": project,
+        "layerstack": layerstack,
+        "baking": baking,
+        "resource": resource,
+        "textureset": textureset,
+        "export": export,
+    }
+    exec(compile(code, "<mcp>", "exec"), scope)  # noqa: S102 - intentional escape hatch
+    return {"result": marshal.value(scope.get("result"))}
+
+
+def _try(getter: Any) -> Any:
+    """Call a getter, returning None when the API raises for a missing value."""
+    try:
+        return getter()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+# ---------------------------------------------------------------------------
+# native painting (real brush strokes and paths) - see native.py
+# ---------------------------------------------------------------------------
+
+from . import native  # noqa: E402
+
+
+def _native(fn, *args):
+    try:
+        return fn(*args)
+    except native.NativeError as exc:
+        raise OpError(str(exc), kind=exc.kind) from exc
+
+
+@op("paint.stroke")
+def paint_stroke(params: dict[str, Any]) -> dict[str, Any]:
+    """Paint native brush strokes along UV, world or screen points."""
+    return _native(native.paint_stroke, params)
+
+
+@op("paint.path")
+def paint_path(params: dict[str, Any]) -> dict[str, Any]:
+    """Create an editable Path-tool path through UV or world points."""
+    return _native(native.paint_path, params)
+
+
+@op("paint.select_tool")
+def paint_select_tool(params: dict[str, Any]) -> dict[str, Any]:
+    return _native(native.select_tool, require(params, "tool"))
+
+
+@op("paint.set_brush")
+def paint_set_brush(params: dict[str, Any]) -> dict[str, Any]:
+    if params.get("tool"):
+        _native(native.select_tool, params["tool"])
+    return _native(native.set_brush, params)
+
+
+@op("paint.get_brush")
+def paint_get_brush(params: dict[str, Any]) -> dict[str, Any]:
+    return _native(native.get_brush)
+
+
+@op("paint.surface_lookup")
+def paint_surface_lookup(params: dict[str, Any]) -> dict[str, Any]:
+    return _native(native.surface_lookup, params)
+
+
+@op("paint.viewport")
+def paint_viewport(params: dict[str, Any]) -> dict[str, Any]:
+    return _native(native.viewport_info)
+
+
+@op("paint.set_camera")
+def paint_set_camera(params: dict[str, Any]) -> dict[str, Any]:
+    state = _native(native.camera_state)
+    state.update({k: v for k, v in params.items() if k in state})
+    if params.get("world_height") and "orthographic_height" not in params:
+        state["orthographic_height"] = float(params["world_height"]) / _native(native.ortho_unit)
+    _native(native.restore_camera, state)
+    native.pump(60)
+    return _native(native.camera_state)
+
+
+# ---------------------------------------------------------------------------
+# line-work masks (panel lines, rivets) - see panels.py
+# ---------------------------------------------------------------------------
+
+
+@op("mask.lines")
+def mask_lines(params: dict[str, Any]) -> dict[str, Any]:
+    """Panel lines / rivets / any line work -> black & white mask on a fill layer."""
+    from . import panels
+
+    try:
+        return panels.build_line_mask(params)
+    except (panels.PanelError, native.NativeError) as exc:
+        raise OpError(str(exc), kind="bad_params") from exc
+
+
+# ---------------------------------------------------------------------------
+# seeing the model: views, picking, drawing on views - see views.py
+# ---------------------------------------------------------------------------
+
+
+def _views():
+    from . import views
+
+    return views
+
+
+def _view_call(fn, *args):
+    v = _views()
+    try:
+        return fn(*args)
+    except (v.ViewError, native.NativeError) as exc:
+        raise OpError(str(exc), kind="bad_params") from exc
+
+
+@op("view.capture")
+def view_capture(params: dict[str, Any]) -> dict[str, Any]:
+    return _view_call(_views().capture, params)
+
+
+@op("view.pick")
+def view_pick(params: dict[str, Any]) -> dict[str, Any]:
+    pts = require(params, "points")
+    return {"hits": _view_call(_views().pick_json, require(params, "view_id"), pts)}
+
+
+@op("view.reference")
+def view_reference(params: dict[str, Any]) -> dict[str, Any]:
+    return _view_call(_views().add_reference, params)
+
+
+@op("view.draw")
+def view_draw(params: dict[str, Any]) -> dict[str, Any]:
+    """Draw shapes given in a view's (or a reference image's) coordinates."""
+    v = _views()
+    view_id = require(params, "view_id")
+    shapes = []
+    for sh in require(params, "shapes"):
+        sh = dict(sh)
+        if sh.get("ref_id"):
+            sh["points"] = _view_call(v.ref_to_view, sh["ref_id"], sh["points"])
+        shapes.append(sh)
+    method = params.get("method", "mask")
+    if method == "brush":
+        result = _view_call(v.draw_brush, view_id, shapes, params)
+    elif method == "mask":
+        from . import panels
+
+        groups: dict[str, list] = {}
+        src_list = []
+        for sh in shapes:
+            src = {"type": "view", "view_id": view_id, "shapes": [sh]}
+            if sh.get("fill"):
+                src["fills"] = [sh["points"]]
+                src["lines"] = bool(sh.get("outline", False))
+                sh["closed"] = True
+            for k in ("width", "width_px", "rivets", "value"):
+                if sh.get(k) is not None:
+                    src[k] = sh[k]
+            src_list.append(src)
+        mp = {k: params[k] for k in ("layer_name", "width", "width_px", "fill", "layer_uids", "output_dir",
+                                     "image_only", "texture_set") if params.get(k) is not None}
+        mp.setdefault("layer_name", "Drawn lines")
+        mp["sources"] = src_list
+        mp["exterior_only"] = False
+        try:
+            result = panels.build_line_mask(mp)
+        except (panels.PanelError, v.ViewError, native.NativeError) as exc:
+            raise OpError(str(exc), kind="bad_params") from exc
+    else:
+        raise OpError("method must be 'mask' or 'brush'", kind="bad_params")
+    if params.get("verify", True):
+        native.pump(900)
+        vv = v.get_view(view_id)
+        spec = {"name": vv["name"], "dir": list(vv["dir"]), "center": list(vv["center"]),
+                "world_height": vv["world_height"], "id": f"{view_id}_check"}
+        cap = _view_call(v.capture, {"views": [spec], "labels": False,
+                                    "source": "viewport" if params.get("verify_source", "auto") != "mesh" else "mesh"})
+        result["check_image"] = cap["views"][0]["image"]
+        result["check_view_id"] = cap["views"][0]["view_id"]
+        if cap["views"][0].get("warning"):
+            result["check_warning"] = cap["views"][0]["warning"]
+    return result
+
+
+@op("surface.mesh")
+def surface_mesh(params: dict[str, Any]) -> dict[str, Any]:
+    """Export the mesh for the server-side surface engine; report texture-set resolutions."""
+    from . import surfacelayers
+
+    return surfacelayers.mesh_info(params)
+
+
+@op("surface.apply")
+def surface_apply(params: dict[str, Any]) -> dict[str, Any]:
+    """Install compiled surface layers (one fill layer + bitmap mask per layer and texture set)."""
+    from . import surfacelayers
+
+    return surfacelayers.apply(params)
