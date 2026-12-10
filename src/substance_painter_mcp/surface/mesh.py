@@ -16,6 +16,17 @@ class Mesh:
         self.F_normal = fn / np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-12)
 
     @property
+    def diag(self) -> float:
+        """Bounding-box diagonal: the mesh's own length scale (models range from 7 cm toy cars
+        to 30 m aircraft, so tolerances are relative to this, never absolute)."""
+        if getattr(self, "_diag", None) is None:
+            self._diag = float(np.linalg.norm(self.V.max(0) - self.V.min(0))) if len(self.V) else 1.0
+        return max(self._diag, 1e-12)
+
+    def weld_tol(self, weld=None) -> float:
+        return float(weld) if weld else 1e-6 * self.diag
+
+    @property
     def tri_pos(self):
         return self.V[self.F_v]  # (F,3,3)
 
@@ -27,6 +38,55 @@ class Mesh:
         if self.N is None or self.F_n is None or (self.F_n < 0).any():
             return np.repeat(self.F_normal[:, None, :], 3, axis=1)
         return self.N[self.F_n]
+
+    def paint_normals(self, crease: float = 50.0) -> np.ndarray:
+        """Per-corner normals (F,3,3) for painting, continuous across UV seams.
+
+        Many assets split their shading normals wherever the UVs split (a side effect of
+        exporting for normal-map baking), so a "facing" mask built on them breaks at every
+        UV seam. Here each corner averages the shading normals of all corners at the same
+        welded position whose face is within ``crease`` degrees of its own face, or whose
+        shading normal already agrees with its own. Real hard edges (sharper than ``crease``
+        and split by the artist) stay hard. Cached."""
+        key = ("_pn", crease)
+        if getattr(self, "_pn_key", None) == key:
+            return self._pn
+        tn = self.tri_nrm().reshape(-1, 3)
+        nf = len(self.F_v)
+        if nf == 0:
+            return tn.reshape(-1, 3, 3)
+        wkey = np.round(self.V / self.weld_tol()).astype(np.int64)
+        _, wid = np.unique(wkey, axis=0, return_inverse=True)
+        w = wid.reshape(-1)[self.F_v.reshape(-1)]                 # welded vertex per corner
+        fc = np.repeat(np.arange(nf), 3)
+        order = np.argsort(w, kind="stable")
+        ws = w[order]
+        start = np.nonzero(np.r_[True, ws[1:] != ws[:-1]])[0]
+        size = np.diff(np.r_[start, len(ws)])
+        size = np.minimum(size, 64)                               # pathological poles: cap pairs
+        g = np.repeat(np.arange(len(start)), size * size)
+        k = np.arange(int((size * size).sum())) - np.repeat(np.cumsum(size * size) - size * size, size * size)
+        sz = np.repeat(size, size * size)
+        a = order[start[g] + k // sz]
+        b = order[start[g] + k % sz]
+        fa, fb = self.F_normal[fc[a]], self.F_normal[fc[b]]
+        link = (np.einsum("ij,ij->i", fa, fb) > np.cos(np.radians(crease))) | \
+               (np.einsum("ij,ij->i", tn[a], tn[b]) > 0.999)
+        # smoothing groups = connected components of linked corners around each vertex, so the
+        # two faces of any smooth edge always end up with the same normal there
+        from scipy.sparse import coo_matrix
+        from scipy.sparse.csgraph import connected_components
+
+        n = len(tn)
+        G = coo_matrix((np.ones(int(link.sum()), np.int8), (a[link], b[link])), shape=(n, n))
+        _, lab = connected_components(G, directed=False)
+        acc = np.zeros((lab.max() + 1, 3))
+        np.add.at(acc, lab, tn)
+        acc = acc[lab]
+        nrm = np.linalg.norm(acc, axis=1, keepdims=True)
+        out = np.where(nrm > 1e-9, acc / np.maximum(nrm, 1e-12), tn)
+        self._pn, self._pn_key = out.reshape(-1, 3, 3), key
+        return self._pn
 
     def part_id(self, name: str) -> int:
         return self.parts.index(name)

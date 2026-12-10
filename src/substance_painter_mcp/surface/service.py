@@ -15,7 +15,7 @@ import numpy as np
 
 from . import compose as C
 from . import render as R
-from .atlas import Atlas
+from .atlas import Atlas, build_all
 from .mesh import load_obj
 
 
@@ -30,6 +30,7 @@ class Session:
         self.layer_uids: dict[str, dict] = {}  # layer name -> {texture set: uid}
         self.n = 0
         self.mask_cache: dict = {}
+        self.shared_cache: dict = {}
 
     # -- geometry ---------------------------------------------------------------
     def load(self, obj: str, resolutions: dict[str, int] | None = None, pad: int = 6) -> dict:
@@ -41,15 +42,22 @@ class Session:
             self.atlases = {}
             self.views = {}
             self.mask_cache = {}
-        for m in self.mesh.materials:
-            res = int((resolutions or {}).get(m, 2048))
-            a = self.atlases.get(m)
-            if a is None or a.res != res:
-                self.atlases[m] = Atlas(self.mesh, m, res, pad)
+            self.shared_cache = {}
+        key = f"{os.path.abspath(obj)}|{mt}|{os.path.getsize(obj)}"
+        self.atlases = build_all(self.mesh, {m: int((resolutions or {}).get(m, 2048)) for m in self.mesh.materials},
+                                 pad, cache_dir=os.path.join(tempfile.gettempdir(), "substance_painter_mcp_surface",
+                                                             "atlas_cache"),
+                                 mesh_key=key, existing=self.atlases)
         lo, hi = self.mesh.V.min(0), self.mesh.V.max(0)
-        return {"obj": obj, "seconds": round(time.time() - t, 2), "parts": self.mesh.parts,
-                "texture_sets": {k: a.res for k, a in self.atlases.items()},
-                "bbox": [lo.round(2).tolist(), hi.round(2).tolist()]}
+        out = {"obj": obj, "seconds": round(time.time() - t, 2), "parts": self.mesh.parts,
+               "texture_sets": {k: a.res for k, a in self.atlases.items()},
+               "bbox": [lo.round(2).tolist(), hi.round(2).tolist()]}
+        over = {k: a.overlap_report() for k, a in self.atlases.items() if a.overlap_fraction > 0.002}
+        if over:
+            out["uv_overlaps"] = over
+            out["uv_overlap_note"] = ("these texture sets have stacked/overlapping UV islands: paint on one copy "
+                                      "appears on all of them (fine for symmetric paint, wrong for text/decals)")
+        return out
 
     def need(self):
         if self.mesh is None:
@@ -97,7 +105,7 @@ class Session:
         px_world = 1.0 / cam.scale
         runs, cur, last = [], [], None
         for h in hits:
-            if h is None or (last is not None and abs(h["depth"] - last["depth"]) > 6 * px_world + 2):
+            if h is None or (last is not None and abs(h["depth"] - last["depth"]) > 6 * px_world + 7e-4 * self.mesh.diag):
                 if len(cur) > 1:
                     runs.append(cur)
                 cur = [] if h is None else [h]
@@ -137,7 +145,8 @@ class Session:
             L["mask"] = self._resolve(L.get("mask", "all"))
         out_dir = out_dir or os.path.join(tempfile.gettempdir(), "substance_painter_mcp_surface",
                                           f"doc_{int(time.time() * 1000)}")
-        comp = C.Compiler(self.mesh, self.atlases, base_dir=base_dir, mask_cache=self.mask_cache)
+        comp = C.Compiler(self.mesh, self.atlases, base_dir=base_dir, mask_cache=self.mask_cache,
+                          shared_cache=self.shared_cache)
         t = time.time()
         res = comp.compile(doc, out_dir)
         res["seconds"] = round(time.time() - t, 2)
@@ -165,7 +174,7 @@ def check(session: Session, result: dict, layers=None, symmetric: bool = True) -
         if not L["masks"] or all(c >= 0.999 for c in L["coverage"].values()):
             continue
         r = {"parts_touched (area share)": V.parts_touched(session.atlases, L["masks"], session.mesh),
-             "seams": V.seams(session.mesh, L["masks"])}
+             "seams": V.seams(session.mesh, L["masks"], atlases=session.atlases)}
         if symmetric:
             r["symmetry_x"] = V.symmetry(session.atlases, L["masks"])
         out[L["name"]] = r
@@ -181,7 +190,8 @@ def compile_native(session: Session, doc: dict, scene: dict, out_dir: str | None
     meshes = scene["meshes"]
     out_dir = out_dir or os.path.join(tempfile.gettempdir(), "substance_painter_mcp_surface",
                                       f"native_{int(time.time() * 1000)}")
-    comp = C.Compiler(session.mesh, session.atlases, mask_cache=session.mask_cache)
+    comp = C.Compiler(session.mesh, session.atlases, mask_cache=session.mask_cache,
+                      shared_cache=session.shared_cache)
     t = time.time()
     plans = []
     for L in doc.get("layers", []):

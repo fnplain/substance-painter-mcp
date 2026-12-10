@@ -10,7 +10,7 @@ interpolated to texels with the atlas barycentrics (convex > 0.5 > concave).
 """
 from __future__ import annotations
 
-import time
+import threading
 
 import numpy as np
 
@@ -25,51 +25,51 @@ def fibonacci_dirs(n: int) -> np.ndarray:
     return np.stack([np.cos(th) * np.sin(phi), np.cos(phi), np.sin(th) * np.sin(phi)], 1)
 
 
-def ambient_occlusion(mesh: Mesh, atlases: dict[str, Atlas], directions: int = 48, px: int = 1024,
+_AO_LOCK = threading.Lock()
+
+
+def ambient_occlusion(mesh: Mesh, atlases: dict[str, Atlas], directions: int = 32, px: int = 1024,
                       bias_px: float = 1.5) -> dict[str, np.ndarray]:
-    """Cosine-weighted visibility per texel (1 = open sky, 0 = fully occluded).
-    Cached on each atlas, so the cost is paid once per mesh."""
+    """Cosine-weighted sky visibility per valid texel (1 = open, 0 = fully occluded), as a
+    vector over each atlas' texels (``at.P`` order). Cached on the atlas: paid once per mesh."""
+    key = ("ao", directions, px)
+    with _AO_LOCK:          # texture sets compile in parallel threads: bake once, share
+        if all(key in a.cache for a in atlases.values()):
+            return {k: a.cache[key] for k, a in atlases.items()}
+        return _bake(mesh, atlases, directions, px, bias_px, key)
+
+
+def _bake(mesh, atlases, directions, px, bias_px, key):
     from . import render as R
 
-    key = ("_ao", directions, px)
-    if all(key in a.__dict__.get("_cache", {}) for a in atlases.values()):
-        return {k: a._cache[key] for k, a in atlases.items()}
-    t0 = time.time()
     lo, hi = mesh.V.min(0), mesh.V.max(0)
     c, diag = (lo + hi) / 2, float(np.linalg.norm(hi - lo))
     pix_w = diag * 1.02 / px
-    pts = {}
+    acc = {}
     for k, at in atlases.items():
-        ys, xs = at.valid_index()
-        p = at.pos[ys, xs].astype(np.float64)
-        n = at.nrm[ys, xs].astype(np.float64)
-        pts[k] = (ys, xs, p + n * pix_w * 0.75, n, np.zeros(len(p)), np.zeros(len(p)))
+        n = at.NRM.astype(np.float64)
+        acc[k] = (at.P.astype(np.float64) + n * pix_w * 0.75, n, np.zeros(at.N), np.zeros(at.N))
     for d in fibonacci_dirs(directions):
         cam = R.Camera.ortho(-d, (0, 1, 0), c, diag * 1.02, px, px)
         gb = R.rasterize(mesh, cam)
         z = np.where(gb.tri >= 0, gb.depth, np.inf).astype(np.float64)
-        # conservative depth map: min over the 3x3 neighbourhood would over-occlude; use the
-        # pixel itself and a slope-scaled bias instead
-        for k, (ys, xs, p, n, vis, wsum) in pts.items():
+        for k, (p, n, vis, wsum) in acc.items():
             w = np.clip(n @ d, 0, None)
-            on = w > 0
+            on = np.nonzero(w > 0)[0]
+            if not len(on):
+                continue
             x, y, dep = cam.project(p[on])
             xi = np.clip(x.astype(np.int64), 0, px - 1)
             yi = np.clip(y.astype(np.int64), 0, px - 1)
-            slope = np.sqrt(np.clip(1 - w[on] ** 2, 0, 1)) / np.maximum(w[on], 0.2)
+            wo = w[on]
+            slope = np.sqrt(np.clip(1 - wo ** 2, 0, 1)) / np.maximum(wo, 0.2)
             lit = dep <= z[yi, xi] + pix_w * (bias_px + slope)
-            vis[on] += lit * w[on]
-            wsum[on] += w[on]
+            vis[on] += lit * wo
+            wsum[on] += wo
     out = {}
     for k, at in atlases.items():
-        ys, xs, _, _, vis, wsum = pts[k]
-        ao = np.ones((at.res, at.res), np.float32)
-        ao[ys, xs] = vis / np.maximum(wsum, 1e-9)
-        at.__dict__.setdefault("_cache", {})[key] = ao
-        out[k] = ao
-    out_t = time.time() - t0
-    for at in atlases.values():
-        at._cache[("_ao_seconds",)] = out_t
+        _, _, vis, wsum = acc[k]
+        out[k] = at.cache[key] = (vis / np.maximum(wsum, 1e-9)).astype(np.float32)
     return out
 
 
@@ -107,19 +107,14 @@ def vertex_curvature(mesh: Mesh, weld: float = 1e-3) -> np.ndarray:
 
 
 def curvature(mesh: Mesh, at: Atlas, scale: float | None = None) -> np.ndarray:
-    """Per-texel curvature in [0, 1], 0.5 = flat. ``scale`` is the curvature radius (world
-    units) that maps to fully convex/concave; default: the mesh's 95th percentile."""
-    key = ("_curv", scale)
-    cache = at.__dict__.setdefault("_cache", {})
-    if key in cache:
-        return cache[key]
+    """Per-texel curvature vector in [0, 1], 0.5 = flat. ``scale``: curvature (1/world units)
+    that maps to fully convex/concave; default: the mesh's 95th percentile."""
+    key = ("curv", scale)
+    if key in at.cache:
+        return at.cache[key]
     vk = vertex_curvature(mesh)
-    ys, xs = at.valid_index()
-    t = at.tri[ys, xs]
-    b = at.bary[ys, xs].astype(np.float64)
-    kv = (vk[mesh.F_v[t]] * b).sum(1)
+    b = at.bary_img.reshape(-1, 3)[at.vflat].astype(np.float64)
+    kv = (vk[mesh.F_v[at.TRI]] * b).sum(1)
     s = scale or 1.0 / max(float(np.percentile(np.abs(kv), 95)), 1e-9)
-    out = np.full((at.res, at.res), 0.5, np.float32)
-    out[ys, xs] = np.clip(0.5 + 0.5 * np.tanh(kv * s), 0, 1)
-    cache[key] = out
+    out = at.cache[key] = np.clip(0.5 + 0.5 * np.tanh(kv * s), 0, 1).astype(np.float32)
     return out
