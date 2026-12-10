@@ -273,3 +273,19 @@ def test_soft_masks_can_be_16_bit_and_read_back_either_way(tmp_path):
     assert 0.45 < g.mean() < 0.55
     assert s.preview["M"].shape[-1] == 4                       # preview still builds from 16-bit masks
     assert F.mask_bits(np.array([0.0, 1.0] * 50), 8) == 8 and F.mask_bits(np.array([0.5] * 10), 16) == 16
+
+
+def test_resend_skips_unchanged_masks(tmp_path):
+    s = _session(tmp_path)
+    doc = {"layers": [{"name": "a", "fill": {"basecolor": "#808080"}, "mask": {"parts": ["Left"]}},
+                      {"name": "b", "fill": {"basecolor": "#ff0000"}, "mask": {"parts": ["Right"]}}]}
+    res = s.plan_apply(s.compile(doc, str(tmp_path / "o1")))
+    assert not any("unchanged" in L for L in res["layers"])          # nothing installed yet
+    s.remember({"layers": [{"name": L["name"], "texture_sets": {"M": 10 + i}}
+                           for i, L in enumerate(res["layers"])]}, res)
+    doc["layers"][1]["fill"]["basecolor"] = "#00ff00"                   # colour only
+    doc["layers"][0]["mask"] = {"parts": ["Right"]}                    # mask changed
+    res = s.plan_apply(s.compile(doc, str(tmp_path / "o2")))
+    a, b = res["layers"]
+    assert "unchanged" not in a
+    assert b["unchanged"] == ["M"] and b["fill_changed"] is True
