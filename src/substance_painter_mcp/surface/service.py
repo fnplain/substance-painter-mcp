@@ -170,3 +170,32 @@ def check(session: Session, result: dict, layers=None, symmetric: bool = True) -
             r["symmetry_x"] = V.symmetry(session.atlases, L["masks"])
         out[L["name"]] = r
     return out
+
+
+def compile_native(session: Session, doc: dict, scene: dict, out_dir: str | None = None) -> dict:
+    """Plan a native, editable stack; bitmap only the residual terms Painter cannot express."""
+    from . import native as N
+
+    session.need()
+    frame = N.SceneFrame(scene["center"], scene["radius"])
+    meshes = scene["meshes"]
+    out_dir = out_dir or os.path.join(tempfile.gettempdir(), "substance_painter_mcp_surface",
+                                      f"native_{int(time.time() * 1000)}")
+    comp = C.Compiler(session.mesh, session.atlases, mask_cache=session.mask_cache)
+    t = time.time()
+    plans = []
+    for L in doc.get("layers", []):
+        L = dict(L)
+        L["mask"] = session._resolve(L.get("mask", "all"))
+        plan, residual = N.plan_layer(L, frame, meshes)
+        if residual is not None:
+            sub = {"name": L["name"], "mask": residual}
+            if plan.get("texture_sets"):
+                sub["texture_sets"] = plan["texture_sets"]
+            r = comp.compile({"layers": [sub]}, out_dir)["layers"][0]
+            for e in plan["effects"]:
+                if e["kind"] == "bitmap":
+                    e["png"] = r["masks"]
+                    e["coverage"] = r["coverage"]
+        plans.append(plan)
+    return {"group": doc.get("group", "Claude stack"), "layers": plans, "seconds": round(time.time() - t, 2)}

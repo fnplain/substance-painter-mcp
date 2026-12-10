@@ -1279,3 +1279,40 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
         except Exception as exc:  # noqa: BLE001
             out.append(json.dumps({"preview_error": str(exc)}))
     return out
+
+
+@mcp.tool()
+def painter_surface_build(document_json: str | dict[str, Any], group: str = "Claude stack") -> str:
+    """BUILD a native, editable Painter layer stack from a layer document.
+
+    Same document as painter_surface_paint, but every term Painter can express natively
+    becomes a real, adjustable Painter construct instead of a baked image:
+      {"parts": [...]} inside a "mul"  -> geometry mask (mesh names)
+      {"facing": {"dir", "lo", "hi"}}   -> World Space Normals generator
+      {"gradient": {"start", "end"}}    -> 3D Linear Gradient generator
+      {"sphere": {"center", "radius"}}  -> 3D Distance generator
+      {"edge_wear": {"level", "contrast", "grunge", "seed"}} -> Metal Edge Wear generator
+      {"dirt": {"level", "contrast", "grunge", "seed"}}      -> Dirt generator
+      {"curvature": {...}}, {"ao": {...}}                    -> Curvature / AO generators
+      {"anchor": "name"}  -> reuse another layer's mask (that layer sets "anchor": "name")
+    Other terms (curves, traced lines, text, decals, boxes, noise) become one bitmap effect
+    in the same mask. A layer may use "material": "<smart material name>" instead of "fill",
+    and "filters": [{"resource": "blur", "params": {...}}] for extra mask filters.
+    Layers go into the group ``group`` in every texture set; re-sending a layer name
+    rebuilds just that layer.
+    """
+    try:
+        doc = _json_arg(document_json, "document_json")
+        doc.setdefault("group", group)
+        scene, err = _call_raw("surface.scene", {}, timeout=60)
+        if scene is None:
+            return err
+        from .surface.service import compile_native
+
+        plan = compile_native(_surface(), doc, scene)
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"error": str(exc)})
+    built, err = _call_raw("surface.build_native", plan, timeout=600)
+    if built is None:
+        return err
+    return json.dumps({"plan_seconds": plan["seconds"], "painter": built}, indent=2, default=str)

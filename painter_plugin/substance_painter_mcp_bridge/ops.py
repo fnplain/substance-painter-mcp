@@ -1288,3 +1288,22 @@ def surface_apply(params: dict[str, Any]) -> dict[str, Any]:
     from . import surfacelayers
 
     return surfacelayers.apply(params)
+
+
+@op("surface.build_native")
+def surface_build_native(params: dict[str, Any]) -> dict[str, Any]:
+    """Build a native, editable layer stack (generators, geometry masks, anchors, smart materials)."""
+    from . import nativestack
+
+    return nativestack.build(params)
+
+
+@op("surface.scene")
+def surface_scene(params: dict[str, Any]) -> dict[str, Any]:
+    """Scene bounding sphere (for position-map generators) and mesh names per texture set."""
+    import substance_painter.project as project
+    import substance_painter.textureset as ts
+
+    bb = project.get_scene_bounding_box()
+    return {"center": list(bb.center), "radius": bb.radius,
+            "meshes": {s.name(): list(s.all_mesh_names()) for s in ts.all_texture_sets()}}
