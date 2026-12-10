@@ -1,0 +1,23 @@
+{"group": "Claude drum stack", "layers": [
+ {"name": "Bare steel", "fill": {"basecolor": "#77797b", "metallic": 1, "roughness": 0.42}, "mask": "all"},
+ {"name": "Blue paint", "fill": {"basecolor": "#1d4f91", "metallic": 0, "roughness": 0.48},
+  "mask": {"mul": [{"not_parts": ["Bung Large", "Bung Small"]}]}},
+ {"name": "Sun-faded top", "fill": {"basecolor": "#4f78ad", "roughness": 0.6}, "opacity": 0.6,
+  "mask": {"facing": {"dir": [0, 1, 0], "lo": 0.5, "hi": 0.95}}},
+ {"name": "Hazard label", "fill": {"basecolor": "#e8e4d8", "roughness": 0.7},
+  "mask": {"box": {"lo": [15, 38, -11], "hi": [32, 62, 11], "feather": 0.3}}},
+ {"name": "Label text", "fill": {"basecolor": "#151515", "roughness": 0.7},
+  "mask": {"union": [
+    {"text": {"text": "UN 1203", "center": [29.5, 54, 0], "right": [0, 0, -1], "up": [0, 1, 0], "height": 4.5}},
+    {"text": {"text": "FLAMMABLE", "center": [29.5, 47, 0], "right": [0, 0, -1], "up": [0, 1, 0], "height": 3.2}},
+    {"text": {"text": "LIQUID", "center": [29.5, 42.5, 0], "right": [0, 0, -1], "up": [0, 1, 0], "height": 3.2}}]}},
+ {"name": "Lid stencil", "fill": {"basecolor": "#e8e4d8", "roughness": 0.6},
+  "mask": {"text": {"text": "LOT 2026-12", "center": [0, 85.8, 6], "right": [1, 0, 0], "up": [0, 0, -1], "height": 3.0, "max_angle": 30}}},
+ {"name": "Chipped paint", "fill": {"basecolor": "#7d7f81", "metallic": 1, "roughness": 0.38},
+  "mask": {"edge_wear": {"level": 0.62, "contrast": 0.65, "grunge": 0.55, "seed": 11}}},
+ {"name": "Bottom rust", "material": "Steel Rust Surface",
+  "mask": {"mul": [{"dirt": {"level": 0.7, "contrast": 0.55, "grunge": 0.6, "seed": 5}},
+                   {"gradient": {"start": [0, 34, 0], "end": [0, 2, 0]}}]}},
+ {"name": "Lid grime", "fill": {"basecolor": "#3b3329", "roughness": 0.85}, "opacity": 0.7,
+  "mask": {"mul": [{"facing": {"dir": [0, 1, 0], "lo": 0.6, "hi": 0.95}}, {"dirt": {"level": 0.55, "contrast": 0.6, "grunge": 0.7, "seed": 2}}]}}
+]}
