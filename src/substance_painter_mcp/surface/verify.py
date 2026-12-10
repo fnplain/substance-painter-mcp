@@ -8,14 +8,15 @@ parts_touched(): which parts a mask lands on (catch overspill such as soot on th
 from __future__ import annotations
 
 import numpy as np
-from PIL import Image
 
 from .atlas import Atlas
 from .mesh import Mesh
 
 
 def _load(path):
-    return np.asarray(Image.open(path), np.float32) / 255.0
+    from .fields import read_mask
+
+    return read_mask(path)
 
 
 def _bilinear(img, uv):

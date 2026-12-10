@@ -511,7 +511,40 @@ def disc(at: Atlas, center, radius: float, normal=None, max_angle: float = 60.0)
     return at.image(disc_v(at, None, center, radius, normal, max_angle))
 
 
-def to_png(cov: np.ndarray, path: str):
+#: mask PNG bit depth: 8, 16, or "auto" (16 for soft masks, see mask_bits). Painter blends
+#: colour in linear light, so an 8-bit soft mask between a dark and a light colour steps by up
+#: to 13 sRGB levels near the dark end (one mask step of 1/255 is 0.004 linear = sRGB 13):
+#: visible bands in fades, soot and grime.
+MASK_BITS: int | str = 8
+
+
+def mask_bits(v: np.ndarray, setting=None) -> int:
+    """Bit depth for a mask vector: 16 when it has broad soft areas (more than 1 % of its
+    texels strictly between 3 % and 97 %), else 8 (hard masks and thin anti-aliased lines)."""
+    setting = MASK_BITS if setting is None else setting
+    if setting in (8, 16, "8", "16"):
+        return int(setting)
+    if not len(v):
+        return 8
+    soft = np.count_nonzero((v > 0.03) & (v < 0.97))
+    return 16 if soft > 0.01 * len(v) else 8
+
+
+def to_png(cov: np.ndarray, path: str, bits: int = 8):
     from PIL import Image
 
-    Image.fromarray(np.clip(cov * 255 + 0.5, 0, 255).astype(np.uint8), "L").save(path, compress_level=1)
+    if int(bits) == 16:
+        Image.fromarray(np.clip(cov * 65535 + 0.5, 0, 65535).astype(np.uint16)).save(path, compress_level=1)
+    else:
+        Image.fromarray(np.clip(cov * 255 + 0.5, 0, 255).astype(np.uint8), "L").save(path, compress_level=1)
+
+
+def read_mask(path: str) -> np.ndarray:
+    """A mask PNG (8 or 16 bit) as float32 in 0..1."""
+    from PIL import Image
+
+    a = np.asarray(Image.open(path))
+    if a.ndim == 3:
+        a = a[..., 0]
+    scale = 65535.0 if a.dtype == np.uint16 or a.max(initial=0) > 255 else 255.0
+    return a.astype(np.float32) / scale

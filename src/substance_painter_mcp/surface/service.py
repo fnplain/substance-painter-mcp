@@ -13,6 +13,7 @@ import time
 import numpy as np
 
 from . import compose as C
+from . import fields as F
 from . import render as R
 from .atlas import Atlas, build_all
 from .mesh import load_obj
@@ -218,8 +219,6 @@ class Session:
 
     def _layers_off(self, key, at, off, sel, flag: float = 0.25):
         """Layers of the last document whose visible texels mostly disagree with Painter."""
-        from PIL import Image
-
         layers = [L for L in (getattr(self, "_last", None) or {}).get("layers", [])
                   if (L.get("fill") or {}).get("basecolor") is not None and key in L.get("masks", {})]
         above = np.ones(at.N, np.float32)
@@ -230,7 +229,7 @@ class Session:
             if mv is None:
                 if not os.path.exists(p):
                     continue
-                mv = np.asarray(Image.open(p)).reshape(-1)[at.vflat]
+                mv = np.clip(F.read_mask(p).reshape(-1)[at.vflat] * 255 + 0.5, 0, 255).astype(np.uint8)
             m = mv.astype(np.float32) * (1 / 255)
             region = (m * above > 0.5) & sel
             above *= 1 - m

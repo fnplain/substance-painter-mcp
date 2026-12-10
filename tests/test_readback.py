@@ -235,3 +235,22 @@ def test_preview_blends_colour_in_linear_light_like_painter(tmp_path):
     assert np.allclose(v[:, :3], C.linear_to_srgb(0.5), atol=0.01)      # 0.735, not 0.5
     rough = C.flatten(res, s.atlases, channel="roughness")["M"].reshape(-1, 3)[at.vflat][at.INS]
     assert np.allclose(rough, 0.5, atol=0.01)                            # data channels as is
+
+
+def test_soft_masks_can_be_16_bit_and_read_back_either_way(tmp_path):
+    from substance_painter_mcp.surface import fields as F
+
+    s = _session(tmp_path)
+    doc = {"mask_bits": "auto", "layers": [
+        {"name": "fade", "fill": {"basecolor": "#000000"}, "mask": {"gradient": {"start": [-10, 0, 0], "end": [10, 0, 0]}}},
+        {"name": "hard", "fill": {"basecolor": "#ffffff"}, "mask": {"parts": ["Left"]}}]}
+    res = s.compile(doc, str(tmp_path / "o"))
+    fade, hard = (Image.open(L["masks"]["M"]) for L in res["layers"])
+    assert fade.mode == "I;16" and hard.mode == "L"
+    at = s.atlases["M"]
+    g = F.read_mask(res["layers"][0]["masks"]["M"]).reshape(-1)[at.vflat][at.INS]
+    q = np.round(g * 65535).astype(int)
+    assert (q % 257 != 0).mean() > 0.9                         # values 8 bit cannot hold
+    assert 0.45 < g.mean() < 0.55
+    assert s.preview["M"].shape[-1] == 4                       # preview still builds from 16-bit masks
+    assert F.mask_bits(np.array([0.0, 1.0] * 50), 8) == 8 and F.mask_bits(np.array([0.5] * 10), 16) == 16
