@@ -1176,6 +1176,10 @@ def bridge_batch(params: dict[str, Any]) -> dict[str, Any]:
     want_diff = dry or bool(params.get("diff"))
     hist = _undo_stack() if project.is_open() else None
     start = hist.index() if hist is not None else None
+    if dry and start is None:
+        # without the history there is no way back: a "dry run" would simply apply the calls
+        raise OpError("Dry run refused: Painter's history is not reachable right now, so the calls could not "
+                      "be undone. Nothing was run. Try again, or run without dry_run.", kind="unsupported")
     before = review.flatten(_all_trees()) if want_diff and project.is_open() else None
     results: list[Any] = []
     failure = None
@@ -1274,7 +1278,8 @@ def textureset_list(params: dict[str, Any]) -> dict[str, Any]:
 
 @op("textureset.set_channel")
 def textureset_set_channel(params: dict[str, Any]) -> dict[str, Any]:
-    """Add, change or remove a channel. ``channel``: BaseColor, Height, Roughness, Metallic,
+    """Add, change or remove a channel (Painter 12 names what it creates by its own scheme:
+    asking for Emissive creates EmissionColor). ``channel``: BaseColor, Height, Roughness, Metallic,
     Normal, Opacity, Emissive, AO, User0.. ; ``format``: sRGB8, L8, RGB8, L16, RGB16, L16F,
     RGB16F, L32F, RGB32F (required to add or change); ``remove``: true to delete the channel."""
     _require_project()
@@ -1305,6 +1310,10 @@ def textureset_set_resolution(params: dict[str, Any]) -> dict[str, Any]:
     for v in (w, h):
         if int(v) not in (128, 256, 512, 1024, 2048, 4096, 8192):
             raise OpError(f"Resolution {v} is not a power of two between 128 and 8192.", kind="bad_params")
+    cur = _try(ts.get_resolution)
+    if cur is not None and (cur.width, cur.height) == (int(w), int(h)):
+        # setting the same size still adds a history entry in Painter: skip it
+        return {"texture_set": str(_try(ts.name) or ts), "resolution": [cur.width, cur.height], "unchanged": True}
     ts.set_resolution(textureset.Resolution(int(w), int(h)))
     res = ts.get_resolution()
     return {"texture_set": str(_try(ts.name) or ts), "resolution": [res.width, res.height]}
@@ -1319,7 +1328,16 @@ def project_audit(params: dict[str, Any]) -> dict[str, Any]:
     def urls(getter: Any) -> list[str]:
         return [str(_try(r.url) or r) for r in (_try(getter) or [])]
 
-    report = review.audit(_all_trees(), urls(resource.list_project_resources),
+    # the shader, environment map and colour LUT are used by the display, not by layers:
+    # they are never "unused", so they are left out of the judgement
+    display_usages = {getattr(resource.Usage, n, None) for n in ("SHADER", "ENVIRONMENT", "COLOR_LUT")} - {None}
+    candidates = []
+    for rid in _try(resource.list_project_resources) or []:
+        found = _try(lambda r=rid: resource.Resource.retrieve(r)) or []
+        usages = set(_try(found[0].usages) or []) if found else set()
+        if not (usages & display_usages):
+            candidates.append(str(_try(rid.url) or rid))
+    report = review.audit(_all_trees(), candidates,
                           urls(getattr(resource, "list_layer_stack_resources", lambda: [])))
     if not hasattr(resource, "list_layer_stack_resources"):
         report.pop("unused_project_resources", None)
