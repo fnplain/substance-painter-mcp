@@ -89,7 +89,7 @@ whole livery is a single Ctrl+Z, or `painter_undo`.
 | step | before | now |
 |---|---|---|
 | load: geometry atlases | 8.4 s | 4.1 s, 1.6 s from the disk cache |
-| demo1 document, full compile (11 layers, with line repair) | 78.5 s | 12-13 s |
+| demo1 document, full compile (11 layers, with line repair) | 78.5 s | 7.3 s |
 | same document in a new session (MCP server restarted) | 78.5 s | 0.9 s |
 | re-send unchanged document | 2 s | 0.6 s |
 | edit edge-wear levels / panel-line width | ~20 s | 0.8 s / 2.3 s |
@@ -100,7 +100,7 @@ most selective factor first and every later factor only where the result can sti
 non-zero (noise only near edges, curve distance only on upward-facing skin...); local
 shapes query a spatial grid; KD-tree queries are parallel and k=8 only where the normal
 gate needs it; expensive terms are memoised by texel subset so edits recompute only what
-changed; texture sets compile in parallel; atlases rasterize vectorized, in parallel, and
+changed; texture sets and independent layers compile in parallel (identical masks); atlases rasterize vectorized, in parallel, and
 are cached on disk. Inside UV islands the masks are identical to the old engine.
 
 Kept on disk beside the atlases, so a restarted server does not redo them: compiled layer
