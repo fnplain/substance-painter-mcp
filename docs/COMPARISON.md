@@ -72,8 +72,9 @@ and `painter_batch` reach every bridge op, and `painter_exec` reaches the whole 
 
 ## Known weak spots of ours
 
-* Line work extracted automatically from a reference is a first draft: fragments, wobble and
-  ends that do not meet. Hand-traced or section-plane lines are still better.
+* Line work extracted automatically from a reference is topologically clean after repair
+  (no loose ends or doubles on the F.3), but its positions are only as good as the tracing.
+  Hand-traced or section-plane lines are still more accurate.
 * Offline generator previews (edge wear, dirt) approximate Painter's; exact only after
   `painter_surface_build` and a read-back.
 * The read-back, batch, undo and engine-profile ops are confirmed in a running Painter 12.x

@@ -90,3 +90,15 @@ def test_parallel_neighbours_from_different_views_are_not_merged(tube):
     # two distinct seams that run side by side over the same arc must stay two seams
     out, rep = LW.repair([arc(20, 160, 50, 0), arc(20, 160, 51.2, 1)], surf)
     assert rep["merged_view_groups"] == 0
+
+
+def test_near_miss_end_is_welded(tube):
+    _, _, surf = tube
+    tol = 1.0
+    ring = arc(0, 360, 50, 0, n=200)
+    ring["closed"] = True
+    lines = LW._lines([ring, straight(90, 10, 48, 1)], 0.5)
+    assert any(i == 1 for i, _ in LW.free_ends(lines, surf, tol))
+    log = []
+    assert LW._weld_ends(lines, surf, tol, 2.5 * tol, log) == 1
+    assert not [1 for i, e in LW.free_ends(lines, surf, tol) if i == 1 and e != 0]

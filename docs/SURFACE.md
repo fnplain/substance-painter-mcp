@@ -39,6 +39,23 @@ See the `painter_surface_paint` docstring for the full mask language. Example:
   seam crossings; the field painter broke 0.
 * `parts_touched`: area share per part, to catch overspill.
 * `symmetry_x` (with `"expect_symmetry": true`): painted texels with no mirror partner.
+* `linework` (any `curves` / `rivets` layer): loose ends, doubled runs and orphan fragments,
+  with world positions to look at. An end is fine when it meets another line, a hard edge,
+  a part passing through, or the end of the surface it lies on.
+
+## Line repair (on by default for `curves` and `rivets`; `"repair": false` turns it off)
+
+Lines traced from several views arrive as pieces of the same seam, each a little off. Before
+rasterizing, `linework.repair` works on the 3D surface, not in an image:
+
+1. pieces of one seam seen from different views are shifted onto one section plane;
+2. doubled runs are cut, keeping the closed or longer line;
+3. every loose end walks on over the surface, inside its own section plane, until it meets
+   a line or an edge; lines that go around a body close into rings;
+4. an end that stops just beside a line is welded to it; short stubs are cut back.
+
+F.3 benchmark (384 traced pieces): loose ends 138 to 0, doubled runs 13 to 0, in about 3 s.
+It cannot know where the real aircraft's seams are; it only makes the traced ones whole.
 
 ## Read-back: checking the real result (`painter_surface_readback`)
 

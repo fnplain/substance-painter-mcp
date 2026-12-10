@@ -223,8 +223,20 @@ def free_ends(lines, surf: Surface, tol):
                 continue
             if surf.near_edge(ln.P[e], tol, None if ln.N is None else ln.N[e]):
                 continue
+            if ln.N is not None and len(ln.P) > 3 and _surface_stops(surf, ln, e, tol):
+                continue
             out.append((i, e))
     return out
+
+
+def _surface_stops(surf: Surface, ln, e, tol):
+    """True when the surface this line lies on does not continue past end e: it dives under
+    another part or meets a border that is not a marked feature edge."""
+    k = min(3, len(ln.P) - 1)
+    t = ln.P[e] - ln.P[k if e == 0 else -1 - k]
+    t /= max(np.linalg.norm(t), 1e-12)
+    reach = max(0.75 * tol, 3.0 * surf.texel)       # never finer than the sampling
+    return all(surf.snap(ln.P[e] + t * d, ln.N[e], reach) is None for d in (tol, 2 * tol, 4 * tol))
 
 
 def _merge_views(lines, surf, reg_tol, log):
@@ -371,6 +383,42 @@ def _extend(lines, surf, step, tol, log):
     return n_ext
 
 
+def _weld_ends(lines, surf, tol, reach, log):
+    """A free end that stops just short of a line it runs beside or past is joined to the
+    nearest point of that line. Catches the near misses the in-plane walk slides by."""
+    n = 0
+    for i, e in free_ends(lines, surf, tol):
+        ln = lines[i]
+        ix = _Index(lines)
+        e_now = 0 if e == 0 else len(ln.P) - 1
+        if ix.tree is None:
+            break
+        d, j = ix.tree.query(ln.P[e_now], k=min(64, len(ix.pts)), distance_upper_bound=reach)
+        best = None
+        for dd, jj in zip(np.atleast_1d(d), np.atleast_1d(j)):
+            if not np.isfinite(dd):
+                break
+            if ix.own[jj] != i:
+                best = jj
+                break
+        if best is None:
+            continue
+        q = ix.pts[best].copy()
+        nq = ln.N[e_now].copy() if ln.N is not None else None
+        if e_now == 0:
+            ln.P = np.vstack([q[None], ln.P])
+            if ln.N is not None:
+                ln.N = np.vstack([nq[None], ln.N])
+        else:
+            ln.P = np.vstack([ln.P, q[None]])
+            if ln.N is not None:
+                ln.N = np.vstack([ln.N, nq[None]])
+        ln.L = _length(ln.P)
+        n += 1
+        log.append({"welded": int(ln.meta.get("id", i)), "end": int(e != 0), "to": int(lines[ix.own[best]].meta.get("id", ix.own[best]))})
+    return n
+
+
 def _doubles(lines, tol, min_run):
     """For each line: boolean per sample, True where another *longer-or-equal* line runs
     alongside within tol with the same direction."""
@@ -410,7 +458,7 @@ def _doubles(lines, tol, min_run):
 
 
 def _trim_doubles(lines, tol, step, log):
-    runs = _doubles(lines, tol, max(4, int(round(6 * tol / step))))
+    runs = _doubles(lines, tol, max(4, int(round(6 * tol / 1.6 / step))))   # same run length as audit()
     out, n = [], 0
     for ln, r in zip(lines, runs):
         if not r.any() or ln.closed:
@@ -539,10 +587,16 @@ def repair(chains, surf: Surface, tol: float | None = None, reg_tol: float | Non
     lines, _ = _trim_doubles(lines, 1.6 * tol, step, log)
     ext = _extend(lines, surf, step, tol, log)
     lines, _ = _trim_doubles(lines, 1.6 * tol, step, log)
-    lines, stubs = _trim_stubs(lines, surf, tol, 0.02 * surf.diag, log)
-    lines, _ = _drop_orphans(lines, surf, tol, 0.006 * surf.diag, log)
+    welded = _weld_ends(lines, surf, tol, 2.5 * tol, log)
+    stubs = 0
+    for _ in range(3):                             # removing a stub can free the end of another
+        lines, k = _trim_stubs(lines, surf, tol, 0.02 * surf.diag, log)
+        lines, d = _drop_orphans(lines, surf, tol, 0.006 * surf.diag, log)
+        stubs += k
+        if not k and not d:
+            break
     out = _to_chains(lines)
     after = audit(out, surf, tol)
     return out, {"before": {k: before[k] for k in ("lines", "free_ends", "double_runs", "orphans")},
                  "after": {k: after[k] for k in ("lines", "free_ends", "double_runs", "orphans")},
-                 "merged_view_groups": merged, "extended_ends": ext, "trimmed_stubs": stubs, "audit": after, "log": log}
+                 "merged_view_groups": merged, "extended_ends": ext, "welded_ends": welded, "trimmed_stubs": stubs, "audit": after, "log": log}
