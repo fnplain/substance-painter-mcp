@@ -46,6 +46,38 @@ def densify(points, normals=None, spacing=0.2, closed=False):
     return np.vstack(out), None
 
 
+def densify_many(polylines, spacing):
+    """Vectorised densify of many polylines at once -> (samples, normals or NaN)."""
+    A, B, NA, NB, single = [], [], [], [], []
+    for pl in polylines:
+        P = np.asarray(pl["points"], np.float64).reshape(-1, 3)
+        N = pl.get("normals")
+        N = np.full_like(P, np.nan) if N is None else np.asarray(N, np.float64).reshape(-1, 3)
+        if pl.get("closed") and len(P) > 2:
+            P, N = np.vstack([P, P[:1]]), np.vstack([N, N[:1]])
+        if len(P) == 1:
+            single.append((P, N))
+            continue
+        A.append(P[:-1]); B.append(P[1:]); NA.append(N[:-1]); NB.append(N[1:])
+        single.append((P[-1:], N[-1:]))
+    S, SN = [], []
+    if A:
+        A, B, NA, NB = (np.vstack(x) for x in (A, B, NA, NB))
+        n = np.maximum(1, np.ceil(np.linalg.norm(B - A, axis=1) / spacing).astype(np.int64))
+        seg = np.repeat(np.arange(len(A)), n)
+        start = np.cumsum(n) - n
+        t = ((np.arange(n.sum()) - start[seg]) / n[seg])[:, None]
+        S.append(A[seg] + (B - A)[seg] * t)
+        nn = NA[seg] * (1 - t) + NB[seg] * t
+        with np.errstate(invalid="ignore"):
+            nn = nn / np.maximum(np.linalg.norm(nn, axis=1, keepdims=True), 1e-9)
+        SN.append(nn)
+    for p, nrm in single:
+        S.append(p)
+        SN.append(nrm)
+    return np.vstack(S), np.vstack(SN)
+
+
 def curve_distance(at: Atlas, polylines, reach: float, gate_cos: float = 0.0, spacing: float = 0.2,
                    k: int = 8) -> np.ndarray:
     """World distance from each texel to the nearest polyline sample whose normal agrees
@@ -56,16 +88,10 @@ def curve_distance(at: Atlas, polylines, reach: float, gate_cos: float = 0.0, sp
     """
     from scipy.spatial import cKDTree
 
-    S, SN = [], []
-    for pl in polylines:
-        p, n = densify(pl["points"], pl.get("normals"), spacing, bool(pl.get("closed")))
-        S.append(p)
-        SN.append(n if n is not None else np.full_like(p, np.nan))
     dist = np.full((at.res, at.res), np.inf, np.float32)
-    if not S:
+    if not polylines:
         return dist
-    S = np.vstack(S)
-    SN = np.vstack(SN)
+    S, SN = densify_many(polylines, spacing)
     tree = cKDTree(S)
     ys, xs = at.valid_index()
     pos = at.pos[ys, xs]
@@ -73,8 +99,12 @@ def curve_distance(at: Atlas, polylines, reach: float, gate_cos: float = 0.0, sp
     lo, hi = S.min(0) - reach - spacing, S.max(0) + reach + spacing
     near = np.all((pos >= lo) & (pos <= hi), axis=1)
     ys, xs, pos = ys[near], xs[near], pos[near].astype(np.float64)
+    # cheap k=1 pass first: most texels are far from every curve, drop them before the k-query
+    d1, _ = tree.query(pos, k=1, distance_upper_bound=reach + spacing, workers=-1)
+    hit = np.isfinite(d1)
+    ys, xs, pos = ys[hit], xs[hit], pos[hit]
     nrm = at.nrm[ys, xs].astype(np.float64)
-    d, j = tree.query(pos, k=k, distance_upper_bound=reach + spacing)
+    d, j = tree.query(pos, k=k, distance_upper_bound=reach + spacing, workers=-1)
     ok = np.isfinite(d)
     jj = np.where(ok, j, 0)
     sn = SN[jj]
@@ -163,33 +193,43 @@ def facing(at: Atlas, direction, lo: float = 0.0, hi: float = 1.0) -> np.ndarray
 
 # --- seam-free 3D value noise ------------------------------------------------
 def _hash3(ix, iy, iz, seed):
-    h = (ix * 73856093) ^ (iy * 19349663) ^ (iz * 83492791) ^ (seed * 2654435761)
-    h = (h ^ (h >> 13)) * 1274126177
-    return ((h ^ (h >> 16)) & 0xFFFFFF).astype(np.float64) / float(0xFFFFFF)
+    """Integer lattice hash -> [0, 1). uint32 arithmetic (wraps), vectorised."""
+    with np.errstate(over="ignore"):
+        h = (ix.astype(np.uint32) * np.uint32(73856093)) ^ (iy.astype(np.uint32) * np.uint32(19349663)) \
+            ^ (iz.astype(np.uint32) * np.uint32(83492791)) ^ np.uint32((seed * 2654435761) & 0xFFFFFFFF)
+        h = (h ^ (h >> np.uint32(13))) * np.uint32(1274126177)
+        h = h ^ (h >> np.uint32(16))
+    return (h & np.uint32(0xFFFFFF)).astype(np.float32) * np.float32(1.0 / 0xFFFFFF)
 
 
 def noise(at: Atlas, scale: float = 20.0, octaves: int = 4, seed: int = 0, stretch=(1, 1, 1)) -> np.ndarray:
     """fBm value noise in world space (seam-free). scale = feature size in world units.
     stretch=(1,1,4) makes streaks along z (e.g. airflow along the fuselage)."""
-    ys, xs = np.nonzero(at.valid)
+    ys, xs = at.valid_index()
     p = at.pos[ys, xs].astype(np.float64) / np.asarray(stretch, np.float64)
-    tot = np.zeros(len(p))
+    tot = np.zeros(len(p), np.float32)
     amp, norm = 1.0, 0.0
     f = 1.0 / scale
     for o in range(int(octaves)):
         q = p * f
-        i = np.floor(q).astype(np.int64)
-        t = q - i
+        i = np.floor(q)
+        t = (q - i).astype(np.float32)
         t = t * t * (3 - 2 * t)
-        acc = 0.0
-        for dx in (0, 1):
-            wx = t[:, 0] if dx else 1 - t[:, 0]
-            for dy in (0, 1):
-                wy = wx * (t[:, 1] if dy else 1 - t[:, 1])
-                for dz in (0, 1):
-                    w = wy * (t[:, 2] if dz else 1 - t[:, 2])
-                    acc = acc + w * _hash3(i[:, 0] + dx, i[:, 1] + dy, i[:, 2] + dz, seed + o)
-        tot += amp * acc
+        i = i.astype(np.int64)
+        x0, y0, z0 = i[:, 0], i[:, 1], i[:, 2]
+        x1, y1, z1 = x0 + 1, y0 + 1, z0 + 1
+        tx, ty, tz = t[:, 0], t[:, 1], t[:, 2]
+        s = seed + o
+
+        def lerp(a, b, w):
+            return a + (b - a) * w
+
+        c00 = lerp(_hash3(x0, y0, z0, s), _hash3(x1, y0, z0, s), tx)
+        c10 = lerp(_hash3(x0, y1, z0, s), _hash3(x1, y1, z0, s), tx)
+        c01 = lerp(_hash3(x0, y0, z1, s), _hash3(x1, y0, z1, s), tx)
+        c11 = lerp(_hash3(x0, y1, z1, s), _hash3(x1, y1, z1, s), tx)
+        acc = lerp(lerp(c00, c10, ty), lerp(c01, c11, ty), tz)
+        tot += np.float32(amp) * acc
         norm += amp
         amp *= 0.5
         f *= 2.0

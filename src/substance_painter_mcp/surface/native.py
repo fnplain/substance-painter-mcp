@@ -9,7 +9,8 @@ person can keep adjusting it in Painter with normal sliders:
   sphere         -> 3D Distance generator (world point, radius)
   edge_wear      -> Metal Edge Wear generator (level, contrast, grunge)
   dirt           -> Dirt generator (level, contrast, grunge)
-  curvature/ao   -> Mask Editor / Ambient Occlusion generators
+  curvature/ao   -> Curvature / Ambient Occlusion generators
+  cavity         -> Ambient Occlusion generator, inverted (1 in occluded areas)
   anchor ref     -> a fill effect fed by another layer's anchor point (e.g. grime that
                     follows the panel lines, and updates when they change)
 
@@ -86,6 +87,10 @@ def native_term(expr, frame: SceneFrame):
                 "params": {"global_balance": float(a.get("balance", 0.5)), "global_contrast": float(a.get("contrast", 0.0))}}
     if op == "ao":
         return {"kind": "generator", "resource": "mg_ambient_occlusion", "params": dict(a.get("params", {}))}
+    if op == "cavity":
+        return {"kind": "generator", "resource": "mg_ambient_occlusion",
+                "params": {"global_invert": 1, "global_balance": float(a.get("balance", 0.5)),
+                           "global_contrast": float(a.get("contrast", 0.0))}}
     if op == "anchor":
         return {"kind": "anchor_ref", "anchor": a if isinstance(a, str) else a["name"]}
     return None

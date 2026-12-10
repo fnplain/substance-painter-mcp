@@ -13,7 +13,7 @@
   {
    "name": "Upper Barley Grey",
    "fill": {
-    "basecolor": "#7f868d",
+    "basecolor": "#8f9697",
     "roughness": 0.55
    },
    "mask": {
@@ -26,6 +26,104 @@
      "lo": -0.12,
      "hi": 0.05
     }
+   }
+  },
+  {
+   "name": "Radome dark grey",
+   "fill": {
+    "basecolor": "#5c6266",
+    "roughness": 0.45
+   },
+   "mask": {
+    "mul": [
+     {
+      "parts": [
+       "Fuselage"
+      ]
+     },
+     {
+      "halfspace": {
+       "origin": [
+        0,
+        -45,
+        733
+       ],
+       "normal": [
+        0,
+        16,
+        106
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "Weathering mottle",
+   "fill": {
+    "basecolor": "#7c8284",
+    "roughness": 0.62
+   },
+   "opacity": 0.35,
+   "mask": {
+    "mul": [
+     {
+      "levels": [
+       {
+        "noise": {
+         "scale": 45,
+         "octaves": 5,
+         "seed": 11
+        }
+       },
+       0.5,
+       0.78
+      ]
+     },
+     {
+      "not_parts": [
+       "Canopy Frame",
+       "Cockpit Tub",
+       "Landing Gear Open"
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "name": "Sun-faded patches",
+   "fill": {
+    "basecolor": "#a9b0b0",
+    "roughness": 0.6
+   },
+   "opacity": 0.3,
+   "mask": {
+    "mul": [
+     {
+      "levels": [
+       {
+        "noise": {
+         "scale": 80,
+         "octaves": 4,
+         "seed": 23
+        }
+       },
+       0.55,
+       0.8
+      ]
+     },
+     {
+      "facing": {
+       "dir": [
+        0,
+        1,
+        0
+       ],
+       "lo": 0.2,
+       "hi": 0.7
+      }
+     }
+    ]
    }
   },
   {
@@ -61,6 +159,34 @@
      }
     }
    ]
+  },
+  {
+   "name": "Rivets",
+   "fill": {
+    "basecolor": "#6b7174",
+    "height": -0.01,
+    "roughness": 0.7
+   },
+   "opacity": 0.55,
+   "mask": {
+    "mul": [
+     {
+      "rivets": {
+       "chains": "/tmp/surfdemo/v4_chains.json",
+       "pitch": 4.0,
+       "offset": 1.6,
+       "radius": 0.45
+      }
+     },
+     {
+      "not_parts": [
+       "Canopy Frame",
+       "Cockpit Tub",
+       "Landing Gear Open"
+      ]
+     }
+    ]
+   }
   },
   {
    "name": "Edge wear",
@@ -105,6 +231,20 @@
    }
   },
   {
+   "name": "Cavity darkening",
+   "fill": {
+    "basecolor": "#2e3133",
+    "roughness": 0.8
+   },
+   "opacity": 0.7,
+   "mask": {
+    "cavity": {
+     "balance": 0.5,
+     "contrast": 0.3
+    }
+   }
+  },
+  {
    "name": "Exhaust soot",
    "fill": {
     "basecolor": "#1e1c1a",
@@ -140,6 +280,56 @@
         null
        ],
        "feather": 15
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "Nozzle heat tint",
+   "fill": {
+    "basecolor": "#6e6a66",
+    "metallic": 1,
+    "roughness": 0.45
+   },
+   "mask": {
+    "parts": [
+     "Variable Nozzle Petals",
+     "Variable Nozzle Shroud",
+     "Thrust Reverser Bucket Upper",
+     "Thrust Reverser Bucket Lower",
+     "Thrust Reverser Hinge Arms"
+    ]
+   }
+  },
+  {
+   "name": "Nozzle burnt edge",
+   "fill": {
+    "basecolor": "#3a3330",
+    "metallic": 1,
+    "roughness": 0.6
+   },
+   "opacity": 0.8,
+   "mask": {
+    "mul": [
+     {
+      "parts": [
+       "Variable Nozzle Petals",
+       "Variable Nozzle Shroud"
+      ]
+     },
+     {
+      "gradient": {
+       "start": [
+        0,
+        0,
+        -620
+       ],
+       "end": [
+        0,
+        0,
+        -664
+       ]
       }
      }
     ]

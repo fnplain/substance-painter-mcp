@@ -92,6 +92,7 @@ class Compiler:
         self.atlases = atlases
         self.base_dir = base_dir
         self._edge_cache = {}
+        self.anchors = {}
         self.log = []
 
     def eval(self, expr, at: Atlas) -> np.ndarray:
@@ -126,8 +127,19 @@ class Compiler:
                            a.get("stretch", (1, 1, 1)))
             return self._edge_cache[key]
         if op == "curves":
-            return F.curves(at, _load_chains(a["chains"], self.base_dir), float(a.get("width", 1.5)),
-                            float(a.get("gate_cos", 0.0)))
+            from . import chains as CH
+
+            w = float(a.get("width", 1.5))
+            pl, _ = CH.prune(_load_chains(a["chains"], self.base_dir), float(a.get("min_isolated", 8 * w)),
+                             float(a.get("join_tol", 4.0)))
+            return F.curves(at, pl, w, float(a.get("gate_cos", 0.0)))
+        if op == "rivets":
+            from . import chains as CH
+
+            src = _load_chains(a["chains"], self.base_dir)
+            src, _ = CH.prune(src, float(a.get("min_isolated", 12.0)))
+            pts = CH.rivets(src, float(a.get("pitch", 4.0)), float(a.get("offset", 1.2)), a.get("sides", "both"))
+            return F.curves(at, pts, 2 * float(a.get("radius", 0.25)), float(a.get("gate_cos", 0.3)))
         if op == "band":
             return F.band(at, _load_chains(a["chains"], self.base_dir), float(a["radius"]),
                           float(a.get("power", 1.0)))
@@ -173,6 +185,10 @@ class Compiler:
             return np.clip(ev(a[0]) * float(a[1]), 0, 1)
         if op == "threshold":
             return (ev(a[0]) >= float(a[1])).astype(np.float32)
+        from . import generators as G
+
+        if op in G.OPS:
+            return G.OPS[op](self, a, at)
         raise DocError(f"unknown mask operator '{op}'")
 
     def compile(self, doc: dict, out_dir: str, pad: int = 8) -> dict:
@@ -189,12 +205,21 @@ class Compiler:
                     continue
                 key = json.dumps([ts_name, at.res, pad, layer.get("mask", "all"), layer.get("opacity", 1.0)],
                                  sort_keys=True, default=str)
-                hit = self.mask_cache.get(key)
+                hit = None if '"anchor"' in key else self.mask_cache.get(key)
                 if hit and os.path.exists(hit[0]):
                     path, cov = hit
                     entry["cached"] = True
+                    if layer.get("anchor"):
+                        from PIL import Image
+
+                        op_ = max(float(layer.get("opacity", 1.0)), 1e-6)
+                        self.anchors[(layer["anchor"], ts_name)] = np.clip(
+                            np.asarray(Image.open(path), np.float32) / 255.0 / op_, 0, 1) * at.valid
                 else:
-                    m = self.eval(layer.get("mask", "all"), at) * at.valid * float(layer.get("opacity", 1.0))
+                    m = self.eval(layer.get("mask", "all"), at) * at.valid
+                    if layer.get("anchor"):
+                        self.anchors[(layer["anchor"], ts_name)] = m
+                    m = m * float(layer.get("opacity", 1.0))
                     cov = float(m[at.inside].mean()) if at.inside.any() else 0.0
                     safe = "".join(ch if ch.isalnum() else "_" for ch in f"{li:02d}_{name}_{ts_name}")
                     path = os.path.join(out_dir, safe + ".png")
