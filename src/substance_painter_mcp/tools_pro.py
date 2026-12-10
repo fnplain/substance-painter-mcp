@@ -1,0 +1,492 @@
+"""Texturing tools beyond plain API wrappers: one call per intent, every option in one place.
+
+Registered on the same FastMCP server as server.py (imported at its end).
+"""
+from __future__ import annotations
+
+import json
+import time
+from typing import Any
+
+from .bridge import BridgeError
+from .server import _bridge, _call, _call_raw, _json_arg, _surface, mcp
+
+
+def _err(exc: Exception) -> str:
+    return json.dumps({"error": str(exc)})
+
+
+def _put(params: dict[str, Any], key: str, value: Any, json_arg: bool = False) -> None:
+    if value is None:
+        return
+    params[key] = _json_arg(value, key) if json_arg else value
+
+
+# ---------------------------------------------------------------------------
+# fills, effects, instances
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+def painter_set_fill(uid: int, channels_json: str | dict[str, Any] | None = None,
+                     material: str | None = None, parameters_json: str | dict[str, Any] | None = None,
+                     value_json: str | float | dict[str, Any] | None = None,
+                     projection_json: str | dict[str, Any] | None = None,
+                     symmetry_json: str | dict[str, Any] | bool | None = None,
+                     active_channels_json: str | list[str] | None = None,
+                     inputs_json: str | dict[str, Any] | None = None, preset: str | None = None) -> str:
+    """Set up a FILL LAYER or FILL EFFECT in one call (one undo step).
+
+    Args:
+        uid: the fill layer / fill effect.
+        channels_json: per-channel content, e.g.
+            {"BaseColor": "#7a5c3e", "Roughness": 0.65, "Metallic": 0,
+             "Height": {"resource": "Grunge Map 003", "parameters": {"Balance": 0.4}},
+             "Normal": {"file": "C:/tex/plate_n.png", "color_space": "NormalXYZLeft"},
+             "Opacity": {"anchor": "Paint mask"}}
+            Colours are sRGB as a colour picker shows them ('#rrggbb' or [r, g, b] 0..1); a
+            number is a grey value (roughness 0.65). Channel names accept Roughness /
+            SpecularRoughness, Metallic / BaseMetalness, Emissive / EmissionColor.
+            By default the layer's active channels become exactly these channels, so a
+            "roughness only" fill does not paint grey base colour over everything below.
+        material: a substance material for the whole fill (shelf name or resource URL);
+            tune it with parameters_json (keys, short names or UI labels) and preset.
+        value_json: for a fill EFFECT in a mask: its grey value (0..1) or
+            {"resource": "<procedural>", "parameters": {...}} or {"anchor": "<name>"}.
+        projection_json: "Triplanar", or {"mode": "Triplanar", "scale": 2, "rotation": 30,
+            "hardness": 0.5, "offset": [0.1, 0], "filtering": "BilinearSharp",
+            "wrap": "Repeat", "position_3d": [...], "rotation_3d": [...], "scale_3d": [...]}.
+            Modes: Fill (UV tile), UV, Triplanar, Planar, Spherical, Cylindrical, Warp,
+            UVSetToUVSet. Triplanar hides UV seams on procedural textures.
+        symmetry_json: false, or {"mode": "Mirror", "axis": "X", "axis_position": [0,0,0]}
+            / {"mode": "Radial", "axis": "Y", "count": 6} (3D projections only).
+        active_channels_json: override the active channels: list, "all" or "keep".
+        inputs_json: image inputs of the material: {"input name": {"resource": ...} or
+            {"anchor": "<anchor name>"}}.
+    """
+    try:
+        params: dict[str, Any] = {"uid": uid}
+        _put(params, "channels", channels_json, True)
+        _put(params, "material", material)
+        _put(params, "parameters", parameters_json, True)
+        if value_json is not None:
+            params["value"] = value_json if isinstance(value_json, (int, float, dict)) else _json_arg(value_json, "value")
+        _put(params, "projection", projection_json, True)
+        if symmetry_json is not None:
+            params["symmetry"] = symmetry_json if isinstance(symmetry_json, (bool, dict)) else \
+                _json_arg(symmetry_json, "symmetry")
+        _put(params, "active_channels", active_channels_json, True)
+        _put(params, "inputs", inputs_json, True)
+        _put(params, "preset", preset)
+    except ValueError as exc:
+        return _err(exc)
+    return _call("fill.set", params)
+
+
+@mcp.tool()
+def painter_add_effect(kind: str, uid: int | None = None, stack: str = "mask",
+                       above: int | None = None, below: int | None = None,
+                       resource: str | None = None, parameters_json: str | dict[str, Any] | None = None,
+                       name: str | None = None, blending_mode: str | None = None,
+                       opacity: float | None = None, channel: str | None = None,
+                       fill_json: str | dict[str, Any] | None = None,
+                       inputs_json: str | dict[str, Any] | None = None,
+                       active_channels_json: str | list[str] | None = None,
+                       mask_background: str = "black") -> str:
+    """Add ANY effect to a layer's MASK (default) or CONTENT stack, configured in the same call.
+
+    Where: uid (the layer) + stack "mask" | "content" (a mask is added if missing, with
+    mask_background), or above / below an existing effect uid.
+
+    kind and its options:
+      generator   resource (e.g. "Metal Edge Wear", "mg_dirt", "Position", "Curvature"),
+                  parameters_json (keys, short names or UI labels; combobox by label).
+      filter      resource (e.g. "Blur", "Sharpen", "Warp"), parameters_json.
+      levels      parameters_json {"input_min", "input_max", "gamma", "output_min",
+                  "output_max", "clamp"}; channel for content stacks.
+      compare_mask  parameters_json {"channel": "Height", "left_operand": "ThisLayer",
+                  "right_operand": "LayersBelow", "operation": "GreaterThan",
+                  "constant": 0.5, "tolerance": 0.1, "hardness": 0.8}.
+      color_selection  CLEAN ID-MAP MASK: parameters_json {"colors": ["#ff0000", ...],
+                  "tolerance": 0.05, "hardness": 1, "background": "Black"}. Uses the texture
+                  set's baked ID map (painter_id_map_colors lists its colours).
+      anchor      name: other layers can reference this point (fill channel {"anchor": name}).
+      fill        fill_json: as painter_set_fill ({"value": 0.5} or
+                  {"value": {"resource": "Grunge Map 003", "parameters": {...}},
+                  "projection": "Triplanar"}).
+      paint       an empty paint effect (for painter_paint_stroke / painter_paint_path).
+      smart_mask  resource (shelf smart mask name).
+    blending_mode / opacity: one value (mask stack) or per channel via painter_set_layer.
+    """
+    try:
+        params: dict[str, Any] = {"kind": kind}
+        if above is not None:
+            params["above"] = above
+        elif below is not None:
+            params["below"] = below
+        else:
+            if uid is None:
+                return _err(ValueError("give uid (a layer) or above / below (an effect)"))
+            params["uid"] = uid
+            params["stack"] = stack
+            params["mask_background"] = mask_background
+        _put(params, "resource", resource)
+        _put(params, "parameters", parameters_json, True)
+        _put(params, "name", name)
+        _put(params, "blending_mode", blending_mode)
+        _put(params, "opacity", opacity)
+        _put(params, "channel", channel)
+        _put(params, "fill", fill_json, True)
+        _put(params, "inputs", inputs_json, True)
+        _put(params, "active_channels", active_channels_json, True)
+    except ValueError as exc:
+        return _err(exc)
+    return _call("effects.insert", params)
+
+
+@mcp.tool()
+def painter_find_layers(name: str | None = None, type: str | None = None,  # noqa: A002
+                        blending_mode: str | None = None, visible: bool | None = None,
+                        has_mask: bool | None = None, resource: str | None = None,
+                        where: str | None = None, texture_set: str | None = None,
+                        limit: int = 200) -> str:
+    """Search layers and effects in EVERY texture set (or one). All filters optional:
+    name (substring, or /regex/), type (fill, paint, group, instance, generator, filter,
+    levels, compare_mask, color_selection, anchor), blending_mode, visible, has_mask,
+    resource (part of a used resource's name, e.g. "rust"), where (layer | content | mask).
+    Returns uid, path ("Group > Layer"), texture set."""
+    params: dict[str, Any] = {"limit": limit}
+    for k, v in (("name", name), ("type", type), ("blending_mode", blending_mode), ("visible", visible),
+                 ("has_mask", has_mask), ("resource", resource), ("where", where),
+                 ("texture_set", texture_set)):
+        if v is not None:
+            params[k] = v
+    return _call("layers.find", params, timeout=120)
+
+
+@mcp.tool()
+def painter_inspect_layer(uid: int, deep: bool = False) -> str:
+    """Everything about one layer or effect: opacity and blending per channel, mask and
+    geometry mask, fill sources (colours as #hex, resources, anchors) with projection and
+    symmetry, generator / filter parameters, levels / compare / colour-selection settings,
+    instances. deep: its effects and sub-layers too."""
+    return _call("layers.inspect", {"uid": uid, "deep": deep})
+
+
+# ---------------------------------------------------------------------------
+# recipes
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+def painter_stack_recipe(action: str = "capture", uids_json: str | list[int] | None = None,
+                         texture_set: str | None = None, recipe_json: str | list[Any] | dict | None = None,
+                         texture_sets_json: str | list[str] | None = None, above: int | None = None,
+                         below: int | None = None, inside: int | None = None) -> str:
+    """A layer stack as an editable JSON RECIPE, and back.
+
+    action "capture": layers (uids_json) or a whole texture set's stack as JSON: fills with
+      colours / resources / parameters / projection, generators and filters with every
+      parameter, levels, compare and colour-selection masks, anchors, masks, geometry
+      masks, groups. Read it to understand a look; edit values; apply it elsewhere.
+    action "apply": re-create recipe_json (one undo step) on texture_sets_json (names or
+      "*" = every texture set: the same look everywhere), or above / below / inside a node.
+      Recipes also work across projects. Paint strokes cannot be read by Painter's API, so
+      paint layers come back empty (reported in warnings).
+    """
+    try:
+        if action == "capture":
+            params: dict[str, Any] = {}
+            uids = _json_arg(uids_json, "uids_json")
+            if uids:
+                params["uids"] = uids if isinstance(uids, list) else [uids]
+            elif texture_set:
+                params["texture_set"] = texture_set
+            return _call("stack.capture", params, timeout=120)
+        if action == "apply":
+            params = {"recipe": _json_arg(recipe_json, "recipe_json")}
+            sets = _json_arg(texture_sets_json, "texture_sets_json")
+            if sets:
+                params["texture_sets"] = sets
+            for k, v in (("above", above), ("below", below), ("inside", inside)):
+                if v is not None:
+                    params[k] = v
+            return _call("stack.apply", params, timeout=600)
+    except ValueError as exc:
+        return _err(exc)
+    return _err(ValueError("action: capture or apply"))
+
+
+# ---------------------------------------------------------------------------
+# ID map
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+def painter_id_map_colors(texture_set: str | None = None, size: int = 1024,
+                          min_fraction: float = 0.0005) -> str:
+    """The distinct colours of the baked ID map of each texture set (largest area first), with
+    the mesh parts each colour covers when the surface engine is loaded. Use the colours in
+    painter_add_effect(kind="color_selection") for clean, editable per-ID masks."""
+    try:
+        import numpy as np
+        from PIL import Image
+
+        from .idmap import colors_by_part, id_colors
+    except ImportError as exc:
+        return _err(RuntimeError(f"needs numpy and pillow in the MCP server's Python: {exc}"))
+    params: dict[str, Any] = {"maps": ["mesh:id"], "size": size}
+    if texture_set:
+        params["texture_sets"] = [texture_set]
+    got, err = _call_raw("export.maps", params, timeout=600)
+    if got is None:
+        return err
+    out: dict[str, Any] = {}
+    S = None
+    try:
+        S = _surface()
+        if S.mesh is None:
+            S = None
+    except Exception:  # noqa: BLE001
+        S = None
+    for e in got.get("maps") or []:
+        for tile, path in (e.get("files") or {}).items():
+            img = np.asarray(Image.open(path).convert("RGBA"))
+            cols = id_colors(img, min_fraction=min_fraction)
+            key = e["texture_set"] if not tile or str(tile) == "1001" else f"{e['texture_set']}.{tile}"
+            if S is not None:
+                at = S.atlases.get(key) or S.atlases.get(e["texture_set"])
+                if at is not None:
+                    colors_by_part(img, cols, at.vflat, at.res, at.PART, list(S.mesh.parts))
+            out[key] = cols
+    if not out:
+        return json.dumps({"error": "no ID map exported: bake the ID map first (painter_bake with the ID baker)",
+                           "skipped": got.get("skipped"), "failed": got.get("failed")}, indent=2)
+    return json.dumps({"id_colors": out}, indent=2)
+
+
+# ---------------------------------------------------------------------------
+# display, project files, assets, texture sets
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+def painter_display(environment: str | None = None, color_lut: str | None = None,
+                    tone_mapping: str | None = None, shader_parameters_json: str | dict | None = None,
+                    shader: str | None = None, painting_symmetry: bool | None = None) -> str:
+    """Viewport look and paint symmetry. With no arguments: the current state, including every
+    shader instance and its parameters (names to use in shader_parameters_json).
+
+    Args:
+        environment: environment map (shelf name, e.g. "Studio White Soft", or URL).
+        color_lut: colour LUT resource.
+        tone_mapping: Linear or ACES (not in colour-managed projects).
+        shader_parameters_json: {parameter: value} for the shader (``shader`` = id or label
+            when several), e.g. emissive intensity, height force, AO intensity.
+        painting_symmetry: turn the paint tools' mirror symmetry on / off (for
+            painter_paint_stroke / painter_paint_path).
+    Exposure and environment rotation have no API in Painter 12.2 (set them in the Display
+    Settings panel).
+    """
+    params: dict[str, Any] = {}
+    try:
+        _put(params, "environment", environment)
+        _put(params, "color_lut", color_lut)
+        _put(params, "tone_mapping", tone_mapping)
+        _put(params, "shader_parameters", shader_parameters_json, True)
+        _put(params, "shader", shader)
+        _put(params, "painting_symmetry", painting_symmetry)
+    except ValueError as exc:
+        return _err(exc)
+    if not params:
+        return _call("display.get", {"shaders": True})
+    return _call("display.set", params)
+
+
+@mcp.tool()
+def painter_project_file(action: str, path: str | None = None, texture_set: str | None = None,
+                         mesh: str = "base", preserve_strokes: bool = True, import_cameras: bool = False,
+                         metadata_json: str | dict | None = None, wait: bool = True) -> str:
+    """Project file operations.
+
+    action:
+      save_copy      write a backup .spp to ``path`` (the open project stays where it is);
+                     do this before risky work.
+      save_template  ``path`` .spt from ``texture_set``'s stack (a reusable starting point).
+      export_mesh    ``path`` .obj / .fbx / .gltf / .usd / .dae / .ply; mesh: base,
+                     triangulated, tessellated, tessellated_recompute_normals.
+      reload_mesh    replace the mesh with ``path`` keeping layers (and strokes when
+                     preserve_strokes); waits for it unless wait=false.
+      metadata       notes stored inside the .spp: metadata_json {key: value} to set; returns
+                     all keys (survives save / reopen, e.g. the texturing brief).
+    """
+    if action == "metadata":
+        try:
+            md = _json_arg(metadata_json, "metadata_json")
+        except ValueError as exc:
+            return _err(exc)
+        return _call("project.metadata", {"set": md} if md else {})
+    params: dict[str, Any] = {"action": action}
+    if path:
+        params["path"] = path
+    if action == "save_template" and texture_set:
+        params["texture_set"] = texture_set
+    if action == "export_mesh":
+        params["mesh"] = mesh
+    if action == "reload_mesh":
+        params["preserve_strokes"] = preserve_strokes
+        params["import_cameras"] = import_cameras
+    first = _call("project.file", params, timeout=600)
+    if action != "reload_mesh" or not wait or '"error"' in first:
+        return first
+    deadline = time.time() + 900
+    while time.time() < deadline:
+        time.sleep(2.0)
+        try:
+            state = _bridge.call("project.file", {"action": "reload_status"})
+        except BridgeError as exc:
+            return _err(exc)
+        if not state.get("running"):
+            return json.dumps(state, indent=2, default=str)
+    return json.dumps({"error": "mesh reload still running after 15 min; poll project.file reload_status"})
+
+
+@mcp.tool()
+def painter_assets(action: str, uid: int | None = None, name: str | None = None, path: str | None = None,
+                   file_path: str | None = None, usage: str = "TEXTURE", shelf: str | None = None,
+                   allow_parameters_mismatch: bool = False) -> str:
+    """Shelves and reusable assets.
+
+    action:
+      shelves            list shelves (path, writable) and the project's outdated resources.
+      update_outdated    replace outdated project resources with their newer shelf versions.
+      save_smart_material  group ``uid`` -> shelf smart material, or a .spsm file at ``path``.
+      save_smart_mask    the mask of layer ``uid`` -> shelf smart mask, or .spmsk at ``path``.
+      import_to_shelf    ``file_path`` into a writable shelf (``shelf``, default the user
+                         shelf) with ``usage`` (TEXTURE, ALPHA, ENVIRONMENT, ...): kept for
+                         every project. (painter_import_resource imports into one project.)
+    """
+    if action == "shelves":
+        return _call("resource.shelves", {})
+    if action == "update_outdated":
+        return _call("resource.update_outdated", {"allow_parameters_mismatch": allow_parameters_mismatch})
+    if action in ("save_smart_material", "save_smart_mask"):
+        if uid is None:
+            return _err(ValueError("uid is required"))
+        params: dict[str, Any] = {"uid": uid, "kind": "material" if action.endswith("material") else "mask"}
+        _put(params, "name", name)
+        _put(params, "path", path)
+        return _call("resource.save_smart", params)
+    if action == "import_to_shelf":
+        params = {"file_path": file_path, "usage": usage}
+        _put(params, "name", name)
+        _put(params, "shelf", shelf)
+        return _call("resource.import_shelf", params)
+    return _err(ValueError("action: shelves, update_outdated, save_smart_material, save_smart_mask, "
+                           "import_to_shelf"))
+
+
+@mcp.tool()
+def painter_texture_set_tools(action: str, texture_set: str | None = None,
+                              tiles_json: str | dict | None = None, reset_tiles_json: str | list | None = None,
+                              map: str | None = None, file_path: str | None = None,  # noqa: A002
+                              resource: str | None = None, clear: bool = False) -> str:
+    """Texture-set operations not covered by painter_texture_sets / painter_set_resolution.
+
+    action:
+      active           get, or set (texture_set), the texture set shown and painted.
+      tile_resolution  UDIM: per-tile size, tiles_json {"1001": 4096, "1002": 1024}, or
+                       reset_tiles_json ["1002"].
+      mesh_map         use an external image as a baked map (map: AO, Curvature, Normal, ID,
+                       Position, Thickness, WorldSpaceNormal, Height, Opacity, BentNormals) from
+                       file_path or resource; clear=true unsets it. Generators then use it.
+    """
+    params: dict[str, Any] = {}
+    _put(params, "texture_set", texture_set)
+    try:
+        if action == "active":
+            return _call("textureset.active", params)
+        if action == "tile_resolution":
+            _put(params, "tiles", tiles_json, True)
+            _put(params, "reset", reset_tiles_json, True)
+            return _call("textureset.tile_resolution", params)
+        if action == "mesh_map":
+            params["map"] = map
+            _put(params, "file_path", file_path)
+            _put(params, "resource", resource)
+            if clear:
+                params["clear"] = True
+            return _call("textureset.mesh_map", params)
+    except ValueError as exc:
+        return _err(exc)
+    return _err(ValueError("action: active, tile_resolution, mesh_map"))
+
+
+@mcp.tool()
+def painter_bake_sets(texture_sets_json: str | list[str] = "*", link_from: str | None = None,
+                      link_maps_json: str | list[str] | None = None, wait: bool = True,
+                      max_wait_seconds: int = 3600) -> str:
+    """Bake SEVERAL texture sets one after the other (default every set), optionally first
+    linking their baking settings to ``link_from``'s (high poly, cage, distances, size; with
+    link_maps_json e.g. ["AO", "Curvature"] those bakers' settings too). Run
+    painter_bake_preflight first. Returns each set's status and time."""
+    try:
+        sets = _json_arg(texture_sets_json, "texture_sets_json") if texture_sets_json != "*" else "*"
+        maps = _json_arg(link_maps_json, "link_maps_json")
+    except ValueError as exc:
+        return _err(exc)
+    if link_from:
+        linked, err = _call_raw("baking.link", {"texture_sets": sets, "reference": link_from,
+                                                "maps": maps or []})
+        if linked is None:
+            return err
+    first = _call("baking.queue", {"texture_sets": sets})
+    if not wait or '"error"' in first:
+        return first
+    deadline = time.time() + max_wait_seconds
+    while time.time() < deadline:
+        time.sleep(3.0)
+        try:
+            state = _bridge.call("baking.queue", {})
+        except BridgeError as exc:
+            return _err(exc)
+        if state.get("current") is None and not state.get("pending"):
+            return json.dumps({"finished": True, **state}, indent=2, default=str)
+    return json.dumps({"finished": False, "note": "still baking; call painter_bake_sets with wait"})
+
+
+@mcp.tool()
+def painter_wait_idle(quiet_seconds: float = 1.0, max_wait_seconds: float = 120.0) -> str:
+    """Wait until Painter has FINISHED computing (not busy, no texture recompute for
+    quiet_seconds). Use before a read-back, export or screenshot after big edits so nothing
+    half-computed is captured."""
+    t0 = time.time()
+    state: dict[str, Any] = {}
+    while time.time() - t0 < max_wait_seconds:
+        try:
+            state = _bridge.call("project.idle", {})
+        except BridgeError as exc:
+            return _err(exc)
+        since = state.get("since_texture_update")
+        if not state.get("busy") and (since is None or since >= quiet_seconds):
+            return json.dumps({"idle": True, "waited": round(time.time() - t0, 1), **state}, indent=2)
+        time.sleep(0.25)
+    return json.dumps({"idle": False, "waited": round(time.time() - t0, 1), **state}, indent=2)
+
+
+@mcp.tool()
+def painter_validate(rules_json: str | dict | None = None) -> str:
+    """Check the project against hand-off rules (all optional): {"name_pattern": "^[A-Z]",
+    "forbidden_names": [regex...] (default Painter's "Fill layer 3"-style names),
+    "max_resolution": 4096, "min_resolution": 1024, "max_texture_mb": 512,
+    "required_channels": ["BaseColor", "Roughness", "Normal"], "max_layers": 60,
+    "max_depth": 3}. Returns ok, every problem with its layer path, and the memory each
+    texture set's working textures cost. painter_audit covers hygiene (hidden / empty /
+    unused); this covers your team's rules."""
+    try:
+        rules = _json_arg(rules_json, "rules_json") or {}
+    except ValueError as exc:
+        return _err(exc)
+    if not isinstance(rules, dict):
+        return _err(ValueError("rules_json must be an object"))
+    return _call("project.validate", rules, timeout=120)

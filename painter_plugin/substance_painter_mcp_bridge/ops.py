@@ -1803,10 +1803,15 @@ def surface_scene(params: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # refuse parameters an op does not read (worked out from this file's source)
 # ---------------------------------------------------------------------------
+from . import projectops, stackops  # noqa: E402,F401  (import registers their ops)
+
 try:
     from . import paramcheck, registry
 
-    with open(__file__, encoding="utf-8") as _fh:
-        registry.set_known_params(paramcheck.known_params(_fh.read()))
+    _known: dict = {}
+    for _mod in (__file__, stackops.__file__, projectops.__file__):
+        with open(_mod, encoding="utf-8") as _fh:
+            _known.update(paramcheck.known_params(_fh.read()))
+    registry.set_known_params(_known)
 except Exception:  # noqa: BLE001 - a convenience check must never stop the bridge loading
     pass
