@@ -235,3 +235,22 @@ def test_preview_blends_colour_in_linear_light_like_painter(tmp_path):
     assert np.allclose(v[:, :3], C.linear_to_srgb(0.5), atol=0.01)      # 0.735, not 0.5
     rough = C.flatten(res, s.atlases, channel="roughness")["M"].reshape(-1, 3)[at.vflat][at.INS]
     assert np.allclose(rough, 0.5, atol=0.01)                            # data channels as is
+
+
+def test_faceted_baked_normals_make_facing_a_bitmap(tmp_path):
+    from substance_painter_mcp.surface.service import compile_native
+
+    S = Session()
+    p = tmp_path / "q.obj"
+    p.write_text(quads_obj())
+    S.load(str(p))
+    key, at = next(iter(S.atlases.items()))
+    scene = {"center": [0, 0, 0], "radius": 100.0, "meshes": {key: list(S.mesh.parts)}}
+    doc = {"layers": [{"name": "Top", "fill": {"basecolor": "#808080"},
+                       "mask": {"facing": {"dir": [0, 1, 0], "lo": 0, "hi": 1}}}]}
+    kinds = lambda p: [e["kind"] for e in p["layers"][0]["effects"]]  # noqa: E731
+    assert kinds(compile_native(S, doc, scene, str(tmp_path / "a"))) == ["generator"]
+    S.baked_health["world_space_normals"] = {key: {"agrees": False, "p90_deg": 20.0}}
+    plan = compile_native(S, doc, scene, str(tmp_path / "b"))
+    assert kinds(plan) == ["bitmap"] and plan["notes"][0]["facing"] == "painted as a bitmap"
+    assert kinds(compile_native(S, dict(doc, native_terms=["facing"]), scene, str(tmp_path / "c"))) == ["generator"]

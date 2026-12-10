@@ -26,6 +26,7 @@ class Session:
         self.atlases: dict[str, Atlas] = {}
         self.views: dict[str, tuple] = {}     # id -> (cam, gbuffer)
         self.preview: dict | None = None      # flattened basecolor (+ coverage) for "painted" views
+        self.baked_health: dict[str, dict] = {}
         self.painter: dict[str, dict] = {}    # map spec -> {texture set: image read back from Painter}
         self.layer_uids: dict[str, dict] = {}  # layer name -> {texture set: uid}
         self.n = 0
@@ -114,6 +115,8 @@ class Session:
                     name = spec[5:]
                     if name in ("ambient_occlusion", "curvature", "thickness", "height", "opacity") and v.ndim == 2:
                         v = v[:, 0]
+                    if name == "world_space_normals" and v.ndim == 2:
+                        self.baked_health.setdefault("world_space_normals", {})[key] = self._normal_check(at, v)
                     if name == "position" and v.ndim == 2:
                         got.setdefault("_position_check", {})[key] = self._position_check(at, v)
                     at.cache[("baked", name)] = np.ascontiguousarray(v, np.float32)
@@ -121,6 +124,8 @@ class Session:
                     baked = True
         check = got.pop("_position_check", None)
         out = {"maps": got}
+        if self.baked_health.get("world_space_normals"):
+            out["baked_normals_vs_smooth"] = self.baked_health["world_space_normals"]
         if check:
             out["atlas_vs_painter_position"] = check
         if baked:
@@ -128,6 +133,29 @@ class Session:
                              "curvature from Painter now drive the offline dirt / cavity / ao / curvature previews")
         if self.preview and "basecolor" in self.painter:
             out["compare"] = self.compare()
+        return out
+
+    def _normal_check(self, at, rgb) -> dict:
+        """Are Painter's baked world-space normals the smooth normals the engine paints with?
+        If the mesh was baked with split or per-face normals they are not, and every Painter
+        generator that reads direction (world space normals, light, position gradients by
+        normal) shows facets and breaks at UV seams. The colour encoding is fitted, then the
+        angle between the two normals is measured per texel."""
+        sel = np.nonzero(at.INS)[0]
+        if len(sel) > 200_000:
+            sel = sel[:: len(sel) // 200_000]
+        A = np.concatenate([rgb[sel, :3].astype(np.float64), np.ones((len(sel), 1))], 1)
+        N = at.NRM[sel].astype(np.float64)
+        M, *_ = np.linalg.lstsq(A, N, rcond=None)
+        B = A @ M
+        B /= np.maximum(np.linalg.norm(B, axis=1, keepdims=True), 1e-12)
+        ang = np.degrees(np.arccos(np.clip((B * N).sum(1), -1, 1)))
+        out = {"median_deg": round(float(np.median(ang)), 1), "p90_deg": round(float(np.percentile(ang, 90)), 1),
+               "share_off_by_10deg": round(float((ang > 10).mean()), 3)}
+        out["agrees"] = bool(out["p90_deg"] < 8.0 and out["share_off_by_10deg"] < 0.05)
+        if not out["agrees"]:
+            out["meaning"] = ("Painter's baked normals are faceted or split compared with the smooth surface: "
+                              "direction masks are painted by the engine instead of Painter's generator")
         return out
 
     def _position_check(self, at, rgb) -> dict:
@@ -489,10 +517,19 @@ def compile_native(session: Session, doc: dict, scene: dict, out_dir: str | None
                       shared_cache=session.shared_cache)
     t = time.time()
     plans = []
+    # terms Painter could do natively but should not here: asked for in the document
+    # ({"bitmap_terms": ["facing"]}) or found unhealthy by a read-back of the baked maps
+    avoid = set(doc.get("bitmap_terms") or [])
+    notes = []
+    bad = {k: v for k, v in session.baked_health.get("world_space_normals", {}).items() if not v["agrees"]}
+    if bad and "facing" not in (doc.get("native_terms") or []):
+        avoid.add("facing")
+        notes.append({"facing": "painted as a bitmap", "why": "Painter's baked world-space normals differ from the "
+                      "smooth surface", "measured": bad})
     for L in doc.get("layers", []):
         L = dict(L)
         L["mask"] = session._resolve(L.get("mask", "all"))
-        plan, residual = N.plan_layer(L, frame, meshes)
+        plan, residual = N.plan_layer(L, frame, meshes, avoid)
         if residual is not None:
             sub = {"name": L["name"], "mask": residual}
             if plan.get("texture_sets"):
@@ -504,6 +541,8 @@ def compile_native(session: Session, doc: dict, scene: dict, out_dir: str | None
                     e["coverage"] = r["coverage"]
         plans.append(plan)
     out = {"group": doc.get("group", "Claude stack"), "layers": plans, "seconds": round(time.time() - t, 2)}
+    if notes:
+        out["notes"] = notes
     if comp.linework:
         out["self_check"] = check(session, {"layers": [], "linework": comp.linework})
     return out

@@ -1593,6 +1593,9 @@ def painter_surface_build(document_json: str | dict[str, Any], group: str = "Cla
     and "filters": [{"resource": "blur", "params": {...}}] for extra mask filters.
     Layers go into the group ``group`` in every texture set; re-sending a layer name
     rebuilds just that layer.
+    "facing" is painted as a bitmap instead when Painter's baked world-space normals turn out
+    faceted (checked once by a small read-back; reported under "notes"). Force either way
+    with "bitmap_terms": ["facing"] or "native_terms": ["facing"] in the document.
     """
     try:
         doc = _json_arg(document_json, "document_json")
@@ -1602,10 +1605,21 @@ def painter_surface_build(document_json: str | dict[str, Any], group: str = "Cla
             return err
         from .surface.service import compile_native
 
-        plan = compile_native(_surface(), doc, scene)
+        S = _surface()
+        if "world_space_normals" not in S.baked_health and '"facing"' in json.dumps(doc):
+            # one small read-back decides whether Painter's direction generator can be trusted
+            got, _ = _call_raw("export.maps", {"maps": ["mesh:world_space_normals"], "size": 512}, timeout=120)
+            if got and got.get("maps"):
+                S.readback(got["maps"])
+            S.baked_health.setdefault("world_space_normals", {})
+        plan = compile_native(S, doc, scene)
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"error": str(exc)})
     built, err = _call_raw("surface.build_native", plan, timeout=600)
     if built is None:
         return err
-    return json.dumps({"plan_seconds": plan["seconds"], "painter": built}, indent=2, default=str)
+    out = {"plan_seconds": plan["seconds"], "painter": built}
+    for k in ("notes", "self_check"):
+        if plan.get(k):
+            out[k] = plan[k]
+    return json.dumps(out, indent=2, default=str)

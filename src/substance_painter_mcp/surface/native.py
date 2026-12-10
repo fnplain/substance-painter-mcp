@@ -57,11 +57,14 @@ def _facing_params(a):
     return {"kind": "generator", "resource": "mg_world_space_normals", "params": p}
 
 
-def native_term(expr, frame: SceneFrame):
-    """Native effect for a single mask term, or None if it needs a bitmap."""
+def native_term(expr, frame: SceneFrame, avoid=()):
+    """Native effect for a single mask term, or None if it needs a bitmap. Ops listed in
+    ``avoid`` are never made native (e.g. "facing" when Painter's baked normals are faceted)."""
     if not isinstance(expr, dict) or len(expr) != 1:
         return None
     (op, a), = expr.items()
+    if op in avoid:
+        return None
     if op == "facing":
         return _facing_params(a)
     if op == "gradient":
@@ -96,7 +99,7 @@ def native_term(expr, frame: SceneFrame):
     return None
 
 
-def plan_layer(layer: dict, frame: SceneFrame, mesh_by_ts: dict[str, list[str]]):
+def plan_layer(layer: dict, frame: SceneFrame, mesh_by_ts: dict[str, list[str]], avoid=()):
     """Split a layer's mask into: geometry mask meshes, native effects, and the residual
     expression that must be compiled to a bitmap. Returns (plan, residual_expr or None)."""
     plan = {k: copy.deepcopy(layer.get(k)) for k in ("name", "fill", "material", "opacity", "blend", "anchor",
@@ -117,7 +120,7 @@ def plan_layer(layer: dict, frame: SceneFrame, mesh_by_ts: dict[str, list[str]])
             v = v if isinstance(v, list) else [v]
             parts = v if k == "parts" else [m for names in mesh_by_ts.values() for m in names if m not in v]
             continue
-        e = native_term(t, frame)
+        e = native_term(t, frame, avoid)
         if e is None:
             residual.append(t)
         else:
