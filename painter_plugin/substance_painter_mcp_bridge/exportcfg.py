@@ -97,7 +97,9 @@ def readback_config(ts_info: dict[str, dict], maps: list[str], size: int, out_di
     cfg = {"exportPath": out_dir, "exportShaderParams": False,
            "defaultExportPreset": presets[0]["name"] if presets else _PRESET,
            "exportPresets": presets, "exportList": export_list,
-           "exportParameters": [{"parameters": _params(size)}]}
+           # no bitDepth here: the global entry overrides each map's own (confirmed live: height
+           # asked for at 16 bit came out 8 bit while this carried "8")
+           "exportParameters": [{"parameters": {k: v for k, v in _params(size).items() if k != "bitDepth"}}]}
     return cfg, expected, skipped
 
 
@@ -185,7 +187,8 @@ def profile_config(profile: str, ts_info: dict[str, dict], out_dir: str, size: i
         base.pop("sizeLog2")
     cfg = {"exportPath": out_dir, "exportShaderParams": False,
            "defaultExportPreset": presets[0]["name"] if presets else _PRESET,
-           "exportPresets": presets, "exportList": export_list, "exportParameters": [{"parameters": base}]}
+           "exportPresets": presets, "exportList": export_list,
+           "exportParameters": [{"parameters": {k: v for k, v in base.items() if k != "bitDepth"}}]}
     return cfg, expected, omitted
 
 

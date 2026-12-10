@@ -457,6 +457,16 @@ the rest is deterministic and scriptable.
   grab right after a build shows computed textures. Read-back plus the offline render
   (`painter_surface_view(mode="painter")`) needs no visible window at all.
 
+* Export bit depth: the global `exportParameters` entry overrides every map's own
+  parameters. With `bitDepth: "8"` there, a height map asked for at 16 bit was written at 8.
+  The read-back and profile configs no longer put `bitDepth` in the global entry.
+* 16-bit mask PNGs keep their precision: a 16-bit gradient mask on a height fill, exported
+  at 16 bit, follows the ideal ramp with an error of 8/65535, against 36/65535 (the 8-bit
+  step) for the same mask at 8 bit. No colour-space curve is applied to either.
+* Baked world-space normals of the F.3 differ from smooth normals by more than 10 degrees on
+  7 % (fuselage) and 14 % (wings) of texels. Painter's `mg_world_space_normals` reads that
+  map, so `facing` masks are painted by the engine when a read-back finds this.
+
 ## Researched from the 12.x documentation, not yet confirmed in a running Painter
 
 * The virtual map name `Glossiness`, and `meshMap` names `thickness`,
