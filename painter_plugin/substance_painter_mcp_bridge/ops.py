@@ -1348,6 +1348,27 @@ def project_audit(params: dict[str, Any]) -> dict[str, Any]:
     return report
 
 
+_KEEP: dict[str, Any] = {}
+
+
+def _main_window() -> Any:
+    """The main window, with its Python wrapper kept alive.
+
+    Confirmed live: ``get_main_window()`` hands out a temporary wrapper; when it is collected,
+    wrappers of children found through it (the QUndoView, menu actions) start raising
+    "Internal C++ object already deleted" although the Qt objects are alive. Holding one
+    reference for the plugin's lifetime avoids that."""
+    mw = _KEEP.get("mw")
+    try:
+        if mw is not None:
+            mw.objectName()
+            return mw
+    except RuntimeError:
+        pass
+    _KEEP["mw"] = mw = spui.get_main_window()
+    return mw
+
+
 def _history_action(which: str) -> Any:
     """Painter's Python API has no undo call; the Edit menu's QAction is the supported route."""
     from PySide6 import QtGui
@@ -1363,7 +1384,7 @@ def _history_action(which: str) -> Any:
             return True
     from PySide6 import QtWidgets
 
-    mw = spui.get_main_window()
+    mw = _main_window()
     # confirmed live (12.x): Undo/Redo are owned by the Edit menu, not children of the main
     # window, and the text carries the step name ("Undo Claude: build ...").
     # Painter deletes and recreates menu actions, so every access to a wrapper may raise.
@@ -1414,7 +1435,7 @@ def _undo_stack() -> Any:
     except ImportError:  # pragma: no cover
         def isValid(_obj):
             return True
-    for view in spui.get_main_window().findChildren(QtWidgets.QUndoView):
+    for view in _main_window().findChildren(QtWidgets.QUndoView):
         try:
             if not isValid(view):
                 continue

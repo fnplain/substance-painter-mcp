@@ -425,8 +425,11 @@ the rest is deterministic and scriptable.
 * Undo: the main window owns one `QUndoView` (the History panel) whose `stack()` is the
   project's `QUndoStack`. `undo()`, `redo()`, `count()`, `index()` and `text(i)` work from the
   plugin, so `history.undo` / `history.redo` / `history.list` use it. The Edit menu's
-  Undo/Redo `QAction`s are owned by that view and are rebuilt after each step; wrappers go
-  stale ("Internal C++ object already deleted"), so the action is only a fallback.
+  Undo/Redo `QAction`s are owned by that view; the action is only a fallback.
+* `ui.get_main_window()` returns a temporary Python wrapper. Once it is garbage collected,
+  wrappers of children found through it raise "Internal C++ object already deleted" while
+  the Qt objects live on. This made undo fail intermittently; the bridge keeps one
+  reference to the main window for its lifetime (`_main_window()`).
 * `export.export_project_textures` with inline `exportPresets`, one preset per `exportList`
   entry: `documentMap`, `meshMap` (`ambient_occlusion`, `curvature`, `position`) and
   `virtualMap` (`Normal_OpenGL`, `Normal_DirectX`, `AO_Mixed`) all export; `srcChannel: "L"`
