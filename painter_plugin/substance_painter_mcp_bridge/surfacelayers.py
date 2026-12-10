@@ -21,7 +21,22 @@ def apply(params: dict[str, Any]) -> dict[str, Any]:
         for layer in params.get("layers", []):
             uids = layer.get("layer_uids") or {}
             entry = {"name": layer["name"], "texture_sets": {}}
+            keep = set(layer.get("unchanged") or ())
             for ts_name, png in (layer.get("masks") or {}).items():
+                if uids.get(ts_name) is None or _existing(uids.get(ts_name)) is None:
+                    # the server forgot (restarted) or the uid is stale: reuse the layer of the
+                    # same name instead of stacking a second copy of it
+                    found = _by_name(ts_name, layer["name"])
+                    if found is not None:
+                        uids = {**uids, ts_name: found}
+                node = _existing(uids.get(ts_name)) if ts_name in keep else None
+                if node is not None:
+                    # the mask image did not change: no re-import (each import stays in the .spp)
+                    if layer.get("fill_changed") and layer.get("fill"):
+                        panels._apply_fill(node, layer.get("fill"))
+                    entry["texture_sets"][ts_name] = node.uid()
+                    entry.setdefault("kept", []).append(ts_name)
+                    continue
                 tile = _udim_key(ts_name)
                 if tile is None:
                     target = _legacy_tile_set(ts_name) or ts_name
@@ -31,6 +46,48 @@ def apply(params: dict[str, Any]) -> dict[str, Any]:
                 entry["texture_sets"][ts_name] = r.get("layer_uid")
             out.append(entry)
     return {"layers": out, "seconds": round(time.time() - t0, 2), "single_undo_step": bool(one)}
+
+
+def _existing(uid):
+    """The layer node with this uid, or None if it no longer exists (deleted by hand)."""
+    import substance_painter.layerstack as ls
+
+    if uid is None:
+        return None
+    try:
+        node = ls.get_node_by_uid(int(uid))
+    except Exception:  # noqa: BLE001
+        return None
+    if isinstance(node, list):
+        node = node[0] if node else None
+    return node
+
+
+def _by_name(ts_key: str, name: str):
+    """uid of the fill layer this tool made for ``name`` in that texture set (or UDIM tile)."""
+    import substance_painter.layerstack as ls
+    import substance_painter.textureset as ts
+
+    tile = _udim_key(ts_key)
+    ts_name = tile[0] if tile else (_legacy_tile_set(ts_key) or ts_key)
+    want = f"{name} {tile[3]}" if tile else name
+    try:
+        roots = ls.get_root_layer_nodes(ts.TextureSet.from_name(ts_name).get_stack())
+    except Exception:  # noqa: BLE001
+        return None
+    pool = list(roots)
+    if tile:
+        groups = [n for n in roots if n.get_name() == name and n.get_type() == ls.NodeType.GroupLayer]
+        pool = [c for g in groups for c in g.sub_layers()]
+    def ours(n):        # only a layer this tool made: its mask holds our bitmap effect
+        try:
+            return any(e.get_name() == "lines (bitmap)" for e in n.mask_effects())
+        except Exception:  # noqa: BLE001
+            return False
+
+    hits = [n for n in pool if n.get_name() == want and n.get_type() == ls.NodeType.FillLayer
+            and n.has_mask() and ours(n)]
+    return hits[0].uid() if len(hits) == 1 else None
 
 
 def _udim_key(key: str):

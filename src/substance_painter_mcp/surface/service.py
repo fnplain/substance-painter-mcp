@@ -6,6 +6,7 @@ to export its mesh once and to install finished masks.
 from __future__ import annotations
 
 import copy
+import json
 import os
 import tempfile
 import time
@@ -471,9 +472,44 @@ class Session:
             L["layer_uids"] = self.layer_uids.get(L["name"], {})
         return res
 
-    def remember(self, applied: dict):
+    @staticmethod
+    def _digest(path: str) -> str | None:
+        import hashlib
+
+        try:
+            with open(path, "rb") as fh:
+                return hashlib.blake2b(fh.read(), digest_size=16).hexdigest()
+        except OSError:
+            return None
+
+    def plan_apply(self, res: dict) -> dict:
+        """Mark what Painter already has, so re-sending a document does not re-import mask
+        images that did not change. Every import adds a resource to the .spp that stays there
+        after the layer moves on to a newer one; unchanged masks now cost nothing."""
+        installed = getattr(self, "installed", {})
+        for L in res["layers"]:
+            uids = L.get("layer_uids") or {}
+            fill = json.dumps(L.get("fill"), sort_keys=True)
+            same, fill_changed = [], False
+            for ts_name, png in (L.get("masks") or {}).items():
+                prev = installed.get((L["name"], ts_name))
+                if prev and ts_name in uids and prev[0] == self._digest(png):
+                    same.append(ts_name)
+                    fill_changed |= prev[1] != fill
+            if same:
+                L["unchanged"] = same
+                L["fill_changed"] = fill_changed
+        return res
+
+    def remember(self, applied: dict, res: dict | None = None):
         for L in applied.get("layers", []):
             self.layer_uids.setdefault(L["name"], {}).update(L.get("texture_sets", {}))
+        if res is not None:
+            installed = self.__dict__.setdefault("installed", {})
+            for L in res["layers"]:
+                fill = json.dumps(L.get("fill"), sort_keys=True)
+                for ts_name, png in (L.get("masks") or {}).items():
+                    installed[(L["name"], ts_name)] = (self._digest(png), fill)
 
 
 SESSION = Session()

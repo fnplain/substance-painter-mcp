@@ -1556,11 +1556,12 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
                                            "cached": L.get("cached", False)} for L in res["layers"]],
                                "self_check": checks}
     if apply:
+        S.plan_apply(res)
         applied, err = _call_raw("surface.apply", {"layers": res["layers"]}, timeout=600)
         if applied is None:
             summary["apply_error"] = json.loads(err)
         else:
-            S.remember(applied)
+            S.remember(applied, res)
             summary["painter"] = applied
     out: list = [json.dumps(summary, indent=2, default=str)]
     if preview_view:
