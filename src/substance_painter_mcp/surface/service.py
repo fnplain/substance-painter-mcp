@@ -460,6 +460,9 @@ class Session:
         t = time.time()
         res = comp.compile(doc, out_dir)
         res["seconds"] = round(time.time() - t, 2)
+        masks_by_name = {L.get("name"): L.get("mask", "all") for L in doc.get("layers", [])}
+        for L in res["layers"]:
+            L["_mask_expr"] = masks_by_name.get(L["name"], "all")
         if doc.get("preview", True):
             self.preview = C.flatten(res, self.atlases, alpha=True)
             self._diff = None
@@ -476,10 +479,64 @@ class Session:
 SESSION = Session()
 
 
+def _leaves(expr, ops):
+    """(op, args) of every term in a mask expression whose operator is in ops."""
+    if isinstance(expr, dict):
+        for k, v in expr.items():
+            if k in ops and isinstance(v, dict):
+                yield k, v
+            yield from _leaves(v, ops)
+    elif isinstance(expr, list):
+        for v in expr:
+            yield from _leaves(v, ops)
+
+
+def warnings(session: Session, result: dict) -> list[str]:
+    """Problems that come from resolution or UV layout rather than from the document, said
+    in plain words: lines thinner than a texel, text too small to read, text or decals on
+    stacked UVs (they would show mirrored on every copy)."""
+    out = []
+    for L in result["layers"]:
+        expr = L.get("_mask_expr", "all")
+        for ts_name, path in (L.get("masks") or {}).items():
+            at = session.atlases.get(ts_name)
+            if at is None:
+                continue
+            mv = C.MASKS.get(path)
+            if mv is None and os.path.exists(path):
+                mv = np.clip(F.read_mask(path).reshape(-1)[at.vflat] * 255 + 0.5, 0, 255).astype(np.uint8)
+            if mv is None:
+                continue
+            on = (mv > 0) & at.INS                  # any coverage: thin lines never reach 50 %
+            if not on.any():
+                continue
+            tex = float(np.median(at.TEX[on]))
+            for op, a in _leaves(expr, {"curves"}):
+                w = float(a.get("width", 1.5))
+                if w < 1.2 * tex:
+                    out.append(f"'{L['name']}' ({ts_name}): lines {w:g} wide are {w / tex:.1f} texels; under about "
+                               f"1.2 texels they look broken or faint. Make them wider or raise the resolution.")
+            for op, a in _leaves(expr, {"text"}):
+                h = float(a.get("height", 0))
+                if h and h < 16 * tex:
+                    out.append(f"'{L['name']}' ({ts_name}): text {h:g} high is {int(h / tex)} texels; under about "
+                               f"16 it is hard to read. Make it bigger or raise the resolution to "
+                               f"{min(8192, 1 << int(np.ceil(np.log2(at.res * 16 * tex / h))))}.")
+            if any(True for _ in _leaves(expr, {"text", "decal"})) and len(getattr(at, "_overlap_flat", ())):
+                stacked = np.isin(at.vflat[on], at._overlap_flat).mean()
+                if stacked > 0.02:
+                    out.append(f"'{L['name']}' ({ts_name}): {stacked:.0%} of it lies on stacked UVs, so it will "
+                               f"also appear (mirrored or repeated) on every other copy of those UV islands.")
+    return list(dict.fromkeys(out))
+
+
 def check(session: Session, result: dict, layers=None, symmetric: bool = True) -> dict:
     from . import verify as V
 
     out = {}
+    w = warnings(session, result)
+    if w:
+        out["warnings"] = w
     for L in result["layers"]:
         if layers and L["name"] not in layers:
             continue
