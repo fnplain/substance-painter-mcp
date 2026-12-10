@@ -114,15 +114,44 @@ class Session:
                     name = spec[5:]
                     if name in ("ambient_occlusion", "curvature", "thickness", "height", "opacity") and v.ndim == 2:
                         v = v[:, 0]
+                    if name == "position" and v.ndim == 2:
+                        got.setdefault("_position_check", {})[key] = self._position_check(at, v)
                     at.cache[("baked", name)] = np.ascontiguousarray(v, np.float32)
                     at.cache["baked_stamp"] = at.cache.get("baked_stamp", 0) + 1
                     baked = True
+        check = got.pop("_position_check", None)
         out = {"maps": got}
+        if check:
+            out["atlas_vs_painter_position"] = check
         if baked:
             out["engine"] = ("baked maps loaded: usable as {\"baked\": \"<name>\"} masks; ambient occlusion and "
                              "curvature from Painter now drive the offline dirt / cavity / ao / curvature previews")
         if self.preview and "basecolor" in self.painter:
             out["compare"] = self.compare()
+        return out
+
+    def _position_check(self, at, rgb) -> dict:
+        """Does the engine's idea of where each texel is in 3D agree with Painter's baked
+        position map? The map is an unknown affine encoding of world position, so fit that
+        (least squares) and look at what is left. A large residual means the mesh the engine
+        loaded is not the one Painter textures (stale export, different UVs, flipped V)."""
+        sel = np.nonzero(at.INS)[0]
+        if len(sel) > 200_000:
+            sel = sel[:: len(sel) // 200_000]
+        A = np.concatenate([rgb[sel, :3].astype(np.float64), np.ones((len(sel), 1))], 1)
+        P = at.P[sel].astype(np.float64)
+        keep = np.ones(len(sel), bool)
+        for _ in range(3):                     # robust refit: drop the worst texels (stacked UVs)
+            M, *_ = np.linalg.lstsq(A[keep], P[keep], rcond=None)
+            r = np.linalg.norm(A @ M - P, axis=1) / max(self.mesh.diag, 1e-30)
+            keep = r <= max(np.percentile(r, 90), 1e-9)
+        off = float((r > 0.02).mean())
+        out = {"median_error": round(float(np.median(r)), 4), "p95_error": round(float(np.percentile(r, 95)), 4),
+               "share_of_texels_off_by_2pct": round(off, 4), "unit": "fraction of the model's diagonal"}
+        out["agrees"] = bool(np.median(r) < 0.01 and off < max(0.05, 1.5 * at.overlap_fraction + 0.02))
+        if not out["agrees"]:
+            out["meaning"] = ("the engine's mesh does not match what Painter textures: reload it with "
+                              "painter_surface_load(refresh=true); if it persists the UVs differ")
         return out
 
     @staticmethod

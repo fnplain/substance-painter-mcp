@@ -445,3 +445,14 @@ the rest is deterministic and scriptable.
   `event.BusyStatusChanged`, `event.TextureStateEvent` (fires when a stack's textures are
   recomputed: the right signal for "Painter has finished updating"), JavaScript
   `alg.mapexport.save([texture set, channel], file path, settings)` for single-map exports (argument order to be checked).
+
+* Second batch, also offline-tested only: `bridge.batch` rollback and `dry_run` (undo back to
+  the history index recorded before the batch, through the QUndoStack); `layers.snapshot`;
+  `baking.preflight` (reads the common parameters `HipolyMesh`, `LowAsHigh`, `CageMesh`,
+  `MaxHeight`, `MaxDepth`); `textureset.list` / `set_channel` / `set_resolution`
+  (`Stack.add_channel` / `edit_channel` / `remove_channel` / `has_channel`,
+  `Channel.format` / `bit_depth` / `label` / `is_color`, `textureset.Resolution(w, h)`);
+  `project.audit` (`resource.list_project_resources`, and `list_layer_stack_resources`
+  if this version has it; without it the unused-resource part is left out).
+* `resource` has no call to delete a project or session resource
+  (`replace_project_resources` swaps, it does not remove).

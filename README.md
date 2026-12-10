@@ -213,7 +213,10 @@ The bridge binds to loopback only. It executes arbitrary Python inside Painter b
 | `painter_get_parameters` / `painter_set_parameters` / `painter_apply_preset` | **Tune generators** — the look-dev loop |
 | `painter_list_export_presets` / `painter_export_textures` | Export maps |
 | `painter_export_engine` | Packed export for Unreal, Unity URP / HDRP, Godot or glTF, with the written files verified |
-| `painter_batch` | Several ops in one round trip, one undo step, one texture recompute |
+| `painter_batch` | Several ops in one round trip, one undo step, one texture recompute; all or nothing, with a dry run that reports what would change |
+| `painter_bake_preflight` | Catch bake settings and UV problems that waste a bake |
+| `painter_texture_sets` / `painter_set_channel` / `painter_set_resolution` | Inspect and change texture sets and channels |
+| `painter_audit` | Tidy-up report: default names, hidden or empty layers, unused resources |
 | `painter_undo` | Undo / redo history steps |
 | `painter_history` | List recent history entries and the undo cursor |
 | `painter_list_ops` / `painter_call` / `painter_exec` | Escape hatches |

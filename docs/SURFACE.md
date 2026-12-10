@@ -76,6 +76,11 @@ actual maps, exported at a small size (1024 by default) through an in-memory exp
   the offline `dirt`, `cavity`, `ao` and `curvature` terms use it instead of the engine's
   own approximation, and cached masks that depend on it are rebuilt.
 
+* Reading back `"mesh:position"` also checks the engine itself: Painter's baked position map
+  is fitted to the atlas' per-texel 3D positions and the result says whether they agree
+  (`atlas_vs_painter_position`). Disagreement means the engine is working on a stale or
+  different mesh than the one Painter textures, which would misplace everything it paints.
+
 Installing a document, building a native stack and `painter_batch` each make one entry in
 Painter's history and trigger one texture recompute (`layerstack.ScopedModification`), so a
 whole livery is a single Ctrl+Z, or `painter_undo`.

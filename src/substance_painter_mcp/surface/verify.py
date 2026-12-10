@@ -174,3 +174,54 @@ def parts_touched(atlases: dict[str, Atlas], masks: dict[str, str], mesh: Mesh, 
         return {}
     order = np.argsort(-acc)[:top]
     return {mesh.parts[i]: round(float(acc[i] / tot), 3) for i in order if acc[i] > 0}
+
+
+def uv_report(mesh, atlases: dict | None = None) -> dict:
+    """UV problems per texture set that hurt a bake or a paint job, with plain-language notes.
+
+    degenerate_faces: zero UV area (bake nothing, smear). overlap: stacked islands (bakes
+    and asymmetric paint land on every copy). outside_0_1: faces straddling a tile border.
+    density_spread: 95th / 5th percentile of texels per world unit (uneven sharpness)."""
+    uv = mesh.UV[mesh.F_t].astype(np.float64)
+    p = mesh.V[mesh.F_v].astype(np.float64)
+    a_uv = 0.5 * ((uv[:, 1, 0] - uv[:, 0, 0]) * (uv[:, 2, 1] - uv[:, 0, 1])
+                  - (uv[:, 1, 1] - uv[:, 0, 1]) * (uv[:, 2, 0] - uv[:, 0, 0]))
+    a_3d = 0.5 * np.linalg.norm(np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]), axis=1)
+    tile = np.floor(uv + 1e-9)
+    straddle = (tile.max(1) != tile.min(1)).any(1) & ((uv.max(1) - np.floor(uv.min(1))) > 1 + 1e-6).any(1)
+    out = {}
+    for i, name in enumerate(mesh.materials):
+        sel = mesh.F_mat == i
+        n = int(sel.sum())
+        if not n:
+            continue
+        real = sel & (a_3d > 1e-12 * max(mesh.diag, 1e-30) ** 2)
+        degen = real & (np.abs(a_uv) < 1e-12)
+        ok = real & ~degen
+        r = {"faces": n, "degenerate_uv_faces": int(degen.sum()), "faces_across_tile_border": int((straddle & sel).sum()),
+             "mirrored_uv_share": round(float((a_uv[ok] < 0).sum()) / max(int(ok.sum()), 1), 3)}
+        if ok.any():
+            dens = np.sqrt(np.abs(a_uv[ok]) / a_3d[ok])
+            w = a_3d[ok]
+            order = np.argsort(dens)
+            cw = np.cumsum(w[order]) / w.sum()
+            lo, hi = dens[order][np.searchsorted(cw, 0.05)], dens[order][min(np.searchsorted(cw, 0.95), len(cw) - 1)]
+            r["density_spread"] = round(float(hi / max(lo, 1e-30)), 1)
+        ats = [a for k, a in (atlases or {}).items() if k == name or k.rsplit(".", 1)[0] == name]
+        if ats:
+            r["overlap_share"] = round(float(np.mean([a.overlap_fraction for a in ats])), 4)
+            r["uv_space_used"] = round(float(np.mean([a.INS.sum() / (a.res * a.res) for a in ats])), 3)
+        notes = []
+        if r["degenerate_uv_faces"]:
+            notes.append(f"{r['degenerate_uv_faces']} faces have no UV area: they bake and paint as smears")
+        if r.get("overlap_share", 0) > 0.002:
+            notes.append(f"{r['overlap_share']:.1%} of the UV area is stacked: bakes and decals land on every copy")
+        if r["faces_across_tile_border"]:
+            notes.append(f"{r['faces_across_tile_border']} faces cross a UV tile border")
+        if r.get("density_spread", 1) > 4:
+            notes.append(f"texel density varies {r['density_spread']}x across the surface: detail will be uneven")
+        if r.get("uv_space_used", 1) < 0.35:
+            notes.append(f"only {r['uv_space_used']:.0%} of the UV square is used: resolution is wasted")
+        r["notes"] = notes
+        out[name] = r
+    return out
