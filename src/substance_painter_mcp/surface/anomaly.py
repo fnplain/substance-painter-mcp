@@ -1,0 +1,382 @@
+"""Anomaly checks for finished masks and textures: defects the MCP itself could cause.
+
+``inspect(mesh, atlases, images)`` looks at one layer's mask (or one read-back channel) on
+every texture set and returns only what is wrong, each finding with world positions to
+look at. A mask is judged by what it is: *crisp* (lines, decals, text, rivets: values jump
+from 0 to 1 over about a texel) or *soft* (noise, gradients, generators).
+
+| kind | what it means on screen | how it is found |
+|---|---|---|
+| seam_break | paint changes at a UV seam | both sides of every seam edge, beyond the local slope |
+| thin_lines | lines shimmer and bead at this resolution | line width (area / half perimeter) < 2 texels |
+| beading | a line's brightness pulses along its length | ridge texels well below their neighbours on the ridge |
+| uneven_width | one layer's lines differ in width | per piece width spread, in world units |
+| hard_edges | stair-stepped edges, no anti-aliasing | edge texels with no partial value |
+| halo | a faint fringe around crisp shapes | low values more than 2.5 texels from the shape |
+| pinhole | single texels that disagree with all 8 neighbours | 3x3 neighbourhood |
+| speck | tiny isolated blobs nobody asked for | small components with no paint near them in 3D |
+| subtexel_dots | features one texel across: flicker, vanish at distance | lone bright texels in a crisp mask |
+| edge_fringe | outline at UV island borders in mips | copied gutter texel vs. its island texel |
+| banding | posterised steps in a smooth gradient | levels used in smooth regions |
+| out_of_range | NaN, negative or > 1 values | float input only |
+
+Everything is relative to the texture's own texel size, so it holds at any resolution
+and model scale. About 1-3 s per layer for two 2048 sets.
+"""
+from __future__ import annotations
+
+import numpy as np
+
+from .atlas import Atlas
+
+THRESH = {"crisp": 0.5, "soft": 0.2, "texture": 0.12}
+
+
+def _as_float(img) -> tuple[np.ndarray, dict]:
+    """(H, W) float32 in 0..1 plus facts about the source (bit depth, colour)."""
+    info = {}
+    if isinstance(img, str):
+        from PIL import Image
+
+        im = Image.open(img)
+        info["mode"] = im.mode
+        a = np.asarray(im)
+        scale = 65535.0 if a.dtype == np.uint16 or im.mode.startswith("I;16") else 255.0
+        if im.mode == "I":
+            scale = 65535.0
+        info["bits"] = 16 if scale > 255 else 8
+        a = a.astype(np.float32) / scale
+    else:
+        a = np.asarray(img)
+        info["bits"] = 8 if a.dtype == np.uint8 else 16 if a.dtype == np.uint16 else 32
+        a = a.astype(np.float32) / (255.0 if a.dtype == np.uint8 else 65535.0 if a.dtype == np.uint16 else 1.0)
+    if a.ndim == 3:
+        rgb = a[..., :3]
+        if rgb.shape[-1] == 3 and np.abs(rgb - rgb[..., :1]).max() > 1.5 / 255:
+            info["colour"] = True
+        a = rgb @ np.array([0.2126, 0.7152, 0.0722], np.float32) if rgb.shape[-1] == 3 else rgb[..., 0]
+    return np.ascontiguousarray(a, np.float32), info
+
+
+def _classify_all(atlases, arrays) -> str:
+    """crisp when partial values sit on steep edges (texel-scale ramps), else soft;
+    one verdict for the layer, from every texture set together."""
+    from scipy import ndimage
+
+    gs = []
+    for ts, v in arrays.items():
+        ins = atlases[ts].inside_img
+        soft = ins & (v > 0.06) & (v < 0.94)
+        if soft.any():
+            g = np.hypot(ndimage.sobel(v, 0), ndimage.sobel(v, 1)) / 8.0
+            gs.append(g[soft])
+    if not gs:
+        return "crisp"
+    return "crisp" if float(np.median(np.concatenate(gs))) > 0.22 else "soft"
+
+
+class _Out:
+    def __init__(self, mesh):
+        self.issues: dict[str, dict] = {}
+        nd = max(0, 3 - int(np.floor(np.log10(max(mesh.diag, 1e-12)))))
+        self.nd = nd
+
+    def add(self, kind, count, note, pts=None, **extra):
+        if count <= 0:
+            return
+        e = self.issues.setdefault(kind, {"count": 0, "note": note, "where": []})
+        e["count"] += int(count)
+        e.update(extra)
+        if pts is not None and len(pts):
+            pts = np.asarray(pts, np.float64)
+            pick = pts[np.linspace(0, len(pts) - 1, min(6, len(pts))).astype(int)]
+            e["where"] = (e["where"] + np.round(pick, self.nd).tolist())[:8]
+
+
+class _Win:
+    """An atlas cropped to the painted box (plus gutter), so sparse layers cost little."""
+
+    def __init__(self, at: Atlas, y0, y1, x0, x1):
+        self.res, self.pad, self.tex_med = at.res, at.pad, at.tex_med
+        self.inside_img = at.inside_img[y0:y1, x0:x1]
+        self.pos = at.pos[y0:y1, x0:x1]
+        self.texel = at.texel[y0:y1, x0:x1]
+        self.W = x1 - x0
+        dil = getattr(at, "_dil", None)
+        self._dil = None
+        if dil is not None and len(dil[0]):
+            dst, src, d = dil
+            dy, dx = np.divmod(dst, at.res)
+            sy, sx = np.divmod(src, at.res)
+            k = (dy >= y0) & (dy < y1) & (dx >= x0) & (dx < x1) & (sy >= y0) & (sy < y1) & (sx >= x0) & (sx < x1)
+            W = self.W
+            self._dil = ((dy[k] - y0) * W + dx[k] - x0, (sy[k] - y0) * W + sx[k] - x0, d[k])
+
+
+def _window(at: Atlas, v: np.ndarray):
+    """(window, cropped v): the box around everything painted, grown by the gutter."""
+    ys = np.nonzero(v.max(1) > 1 / 512)[0]
+    xs = np.nonzero(v.max(0) > 1 / 512)[0]
+    if not len(ys):
+        return at, v
+    g = at.pad + 12
+    y0, y1 = max(0, ys[0] - g), min(at.res, ys[-1] + g + 1)
+    x0, x1 = max(0, xs[0] - g), min(at.res, xs[-1] + g + 1)
+    if (y1 - y0) * (x1 - x0) > 0.6 * at.res * at.res:
+        at.W = at.res
+        return at, v
+    return _Win(at, y0, y1, x0, x1), v[y0:y1, x0:x1]
+
+
+def _pos(at: Atlas, ys, xs):
+    p = at.pos[ys, xs]
+    return p[np.isfinite(p).all(1)]
+
+
+def _checks_image(at: Atlas, v: np.ndarray, kind: str, out: _Out, ts: str, stats: dict, painted_pts: list):
+    from scipy import ndimage
+
+    ins = at.inside_img
+    R = getattr(at, "W", at.res)
+    st = stats.setdefault(ts, {})
+    st["kind"] = kind
+    if not (ins & (v > 0)).any():
+        return
+
+    # -- pinholes: one texel against 8 agreeing neighbours --------------------------------
+    fp = np.ones((3, 3), bool)
+    fp[1, 1] = False
+    nmax = ndimage.maximum_filter(v, footprint=fp, mode="nearest")
+    nmin = ndimage.minimum_filter(v, footprint=fp, mode="nearest")
+    full = ndimage.minimum_filter(ins.astype(np.uint8), size=3, mode="constant") > 0
+    lim = 0.5 if kind == "crisp" else 0.25 if kind == "soft" else THRESH["texture"] * 2
+    flat = full & (nmax - nmin < lim / 2)
+    hole = flat & (v < nmin - lim)
+    dot = flat & (v > nmax + lim)
+    ys, xs = np.nonzero(hole)
+    out.add("pinhole", len(ys), "single texels that disagree with all 8 neighbours (dots in the result)",
+            _pos(at, ys, xs))
+    ys, xs = np.nonzero(dot)
+    out.add("subtexel_dots", len(ys), "shapes one texel across (e.g. rivets): at this resolution they "
+            "flicker, vanish at distance and alias; make them at least 2.5 texels across or raise resolution",
+            _pos(at, ys, xs))
+
+    # -- island borders: beyond the evaluated ring the gutter must copy the island --------
+    # (inside the ring, texels are evaluated at their extrapolated 3D point by design, and a
+    # read-back texture's gutter belongs to Painter, where neighbouring islands meet)
+    dil = getattr(at, "_dil", None)
+    if kind != "texture" and dil is not None and len(dil[0]):
+        dst, src, d = dil
+        vf = v.reshape(-1)
+        a, b = vf[src], vf[dst]
+        fr = (d > at.pad + 0.5) & (d <= at.pad + 4) & (np.abs(a - b) > 0.25)
+        sy, sx = np.divmod(src[fr], R)
+        out.add("edge_fringe", int(fr.sum()), "the gutter around UV islands does not continue the island: "
+                "an outline appears at island borders once the texture is mip-mapped", _pos(at, sy, sx))
+
+    if kind == "texture":
+        return
+
+    if kind == "soft":
+        # -- banding: a smooth gradient stored in fewer levels than its bit depth allows -----
+        soft = ins & (v > 0.02) & (v < 0.98)
+        if soft.sum() > 1000:
+            g = ndimage.gaussian_filter(v, 2.0)
+            gm = np.hypot(ndimage.sobel(g, 0), ndimage.sobel(g, 1)) / 8.0
+            smooth = soft & (gm < 0.02)
+            st["band_texels_p50"] = round(float(np.median((1 / 255) / np.maximum(gm[soft], 1e-7))), 1)
+            if smooth.sum() > 1000:
+                lv = np.unique(np.round(v[smooth] * 255))
+                gaps = np.diff(lv)
+                st["levels_used"] = int(len(lv))
+                if len(gaps) > 8 and np.median(gaps) >= 2:
+                    ys, xs = np.nonzero(smooth)
+                    out.add("banding", int(smooth.sum()), f"a smooth gradient uses only every "
+                            f"{int(np.median(gaps))}th level: visible steps (posterised)", _pos(at, ys, xs))
+        return
+
+    # ---- crisp masks -------------------------------------------------------------------
+    gy, gx = ndimage.sobel(v, 0) / 8.0, ndimage.sobel(v, 1) / 8.0
+    grad = np.hypot(gx, gy) * ins
+    mass = float(v[ins].sum())
+    perim = float(grad.sum())
+    B = ins & (v > 0.5)
+    st["painted_texels"] = int(B.sum())
+
+    # anti-aliasing: edge texels should carry partial values
+    rng = ndimage.maximum_filter(v, 3) - ndimage.minimum_filter(v, 3)
+    edge = ins & (rng > 0.6)
+    if edge.sum() > 50:
+        partial = float(((v[edge] > 0.1) & (v[edge] < 0.9)).mean())
+        st["edge_partial_share"] = round(partial, 3)
+        if partial < 0.12:
+            ys, xs = np.nonzero(edge)
+            out.add("hard_edges", int(edge.sum()), "edges have no partial values (not anti-aliased): they "
+                    "stair-step in the viewport and in renders", _pos(at, ys[:3000], xs[:3000]))
+
+    # halo: low values far from the shape
+    if B.any():
+        dist = ndimage.distance_transform_edt(~B)
+        tail = ins & (v > 0.04) & (v < 0.4) & (dist > 2.5) & (dist < 10)
+        if tail.sum() > max(20, 0.05 * edge.sum()):
+            ys, xs = np.nonzero(tail)
+            out.add("halo", int(tail.sum()), "a faint fringe more than 2.5 texels around crisp shapes",
+                    _pos(at, ys, xs))
+
+    # components: width, beading, specks
+    lab, n = ndimage.label(ins & (v > 0.25), structure=np.ones((3, 3)))
+    if not n:
+        return
+    idx = np.arange(1, n + 1)
+    area = ndimage.sum(v * ins, lab, idx)
+    per = ndimage.sum(grad, lab, idx)
+    tex = at.texel
+    tex = np.where(np.isfinite(tex), tex, 0)
+    tex_c = ndimage.mean(tex, lab, idx)
+    count = ndimage.sum(np.ones_like(v), lab, idx)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        w_tex = 2 * area / np.maximum(per, 1e-6)              # coarea: area / (perimeter / 2)
+        length = per / 2
+    line = (length > 4 * np.maximum(w_tex, 1)) & (length > 12)
+    st["components"] = int(n)
+    if line.any():
+        wt = np.average(w_tex[line], weights=length[line])
+        ww = w_tex[line] * tex_c[line]
+        st["line_width_texels"] = round(float(wt), 2)
+        st["line_width_world"] = round(float(np.average(ww, weights=length[line])), 4)
+        if wt < 2.0:
+            cy = ndimage.center_of_mass(np.ones_like(v), lab, idx[line][:50])
+            pts = [at.pos[int(y), int(x)] for y, x in cy]
+            out.add("thin_lines", int(line.sum()), f"lines are {wt:.1f} texels wide; under 2 texels they bead "
+                    "and shimmer. Make them at least " + f"{2.0 / wt * st['line_width_world']:.3g} world units "
+                    "wide or raise the texture set resolution", [p for p in pts if np.isfinite(p).all()],
+                    width_texels=round(float(wt), 2))
+        if line.sum() >= 4:
+            lo, hi = np.percentile(ww, [10, 90])
+            st["line_width_spread"] = round(float(hi / max(lo, 1e-12)), 2)
+            if hi > 1.6 * lo:
+                big = idx[line][ww > hi * 0.98][:4]
+                sml = idx[line][ww < lo * 1.02][:4]
+                pts = [at.pos[int(y), int(x)] for y, x in ndimage.center_of_mass(np.ones_like(v), lab,
+                                                                                 np.r_[big, sml])]
+                out.add("uneven_width", int(line.sum()), f"line pieces in this layer range from {lo:.3g} to "
+                        f"{hi:.3g} world units wide (10th-90th percentile)",
+                        [p for p in pts if np.isfinite(p).all()])
+
+    # beading: a ridge texel far darker than the brightest ridge texels around it
+    ridge = ins & (v >= ndimage.maximum_filter(v, 3) - 1e-6) & (v > 0.2) & (lab > 0)
+    ridge &= np.isin(lab, idx[line]) if line.any() else False
+    if ridge.sum() > 30:
+        peak = np.where(ridge, v, 0)
+        bead = ridge & (v < 0.6) & (ndimage.maximum_filter(peak, 5) > 0.9)
+        st["ridge_dropout_share"] = round(float(bead.sum() / ridge.sum()), 4)
+        if bead.sum() > max(5, 0.03 * ridge.sum()):
+            ys, xs = np.nonzero(bead)
+            out.add("beading", int(bead.sum()), "line brightness pulses along its length (beaded): the line "
+                    "is too thin for the texel grid or was rasterised without coverage", _pos(at, ys, xs))
+
+    # specks: small pieces; judged later against every texture set in 3D
+    small = (count <= 12) & (area < 0.15 * max(float(np.median(area)), 1e-6) + 1e-9) if n > 3 else count < 0
+    st["_lab"] = lab
+    st["_small"] = idx[small]
+    ys, xs = np.nonzero(B)
+    if len(ys) > 400_000:
+        k = np.linspace(0, len(ys) - 1, 400_000).astype(int)
+        ys, xs = ys[k], xs[k]
+    painted_pts.append((ts, at.pos[ys, xs], lab[ys, xs]))
+    st["_at"] = at
+    st["_mass"] = mass
+
+
+def _specks(out: _Out, atlases, stats, painted_pts):
+    from scipy.spatial import cKDTree
+
+    if not painted_pts:
+        return
+    P = np.vstack([p for _, p, _ in painted_pts])
+    owner = np.concatenate([np.full(len(p), i) for i, (_, p, _) in enumerate(painted_pts)])
+    labs = np.concatenate([lb for _, _, lb in painted_pts])
+    ok = np.isfinite(P).all(1)
+    P, owner, labs = P[ok], owner[ok], labs[ok]
+    if not len(P):
+        return
+    tree = cKDTree(P)
+    found = []
+    for i, (ts, _, _) in enumerate(painted_pts):
+        st = stats[ts]
+        at = st.pop("_at")
+        lab = st.pop("_lab")
+        small = st.pop("_small")[:400]
+        r = 3.0 * at.tex_med
+        from scipy import ndimage
+
+        boxes = ndimage.find_objects(lab) if len(small) else []
+        for c in small:
+            sl = boxes[c - 1]
+            ys, xs = np.nonzero(lab[sl] == c)
+            pts = at.pos[sl][ys, xs]
+            pts = pts[np.isfinite(pts).all(1)]
+            if not len(pts):
+                continue
+            nb = tree.query_ball_point(pts.mean(0), r + float(np.ptp(pts, 0).max()))
+            others = [j for j in nb if not (owner[j] == i and labs[j] == c)]
+            if not others:
+                found.append(pts.mean(0))
+    out.add("speck", len(found), "tiny isolated blobs with no other paint within 3 texels in 3D", found)
+    for ts in stats:
+        stats[ts].pop("_lab", None)
+        stats[ts].pop("_small", None)
+        stats[ts].pop("_mass", None)
+        stats[ts].pop("_at", None)
+
+
+def inspect(mesh, atlases: dict[str, Atlas], images: dict, kind: str = "auto", seams: bool = True,
+            threshold: float | None = None) -> dict:
+    """Check one layer (or one read-back channel) over all its texture sets.
+
+    ``images``: {texture set: PNG path or array}. ``kind``: "auto", "crisp", "soft" or
+    "texture" (a read-back colour/grey map: only seams, island borders and pinholes are
+    judged, since a finished texture legitimately has every other feature)."""
+    from . import verify as V
+
+    out = _Out(mesh)
+    stats: dict = {}
+    painted: list = []
+    arrays, infos = {}, {}
+    for ts, src in images.items():
+        at = atlases.get(ts)
+        if at is None:
+            continue
+        v, info = _as_float(src)
+        if v.shape != (at.res, at.res):
+            from PIL import Image
+
+            v = np.asarray(Image.fromarray(v).resize((at.res, at.res), Image.BILINEAR), np.float32)
+            info["resampled_from"] = list(v.shape)
+        bad = ~np.isfinite(v)
+        lo, hi = int((v < -1e-6).sum()), int((v > 1 + 1e-6).sum())
+        if bad.any() or lo or hi:
+            ys, xs = np.nonzero(bad | (v < -1e-6) | (v > 1 + 1e-6))
+            out.add("out_of_range", int(bad.sum()) + lo + hi, "NaN, negative or above-1 values: they clip "
+                    "or turn black in Painter", _pos(at, ys[:2000], xs[:2000]))
+            v = np.clip(np.nan_to_num(v), 0, 1)
+        arrays[ts], infos[ts] = v, info
+    k = kind
+    if k == "auto":
+        k = "texture" if any(i.get("colour") for i in infos.values()) else _classify_all(atlases, arrays)
+    for ts, v in arrays.items():
+        stats.setdefault(ts, {}).update({kk: vv for kk, vv in infos[ts].items() if kk in ("bits", "colour")})
+        ins = atlases[ts].inside_img
+        stats[ts]["coverage"] = round(float(v[ins].mean()), 5) if ins.any() else 0.0
+        win, vc = _window(atlases[ts], v)
+        _checks_image(win, vc, k, out, ts, stats, painted)
+    _specks(out, atlases, stats, painted)
+    if seams and arrays:
+        th = threshold or THRESH[k]
+        r = V.seams(mesh, arrays, threshold=th, atlases=atlases)
+        if r["breaks"]:
+            out.add("seam_break", r["breaks"], f"paint changes by more than {th} across a UV seam "
+                    "(beyond its own slope)", [w["pos"] for w in r["worst"]])
+        for ts in stats:
+            stats[ts]["painted_seam_edges"] = r["painted_seam_edges"]
+    return {"ok": not out.issues, "kind": k, "issues": out.issues, "stats": stats}

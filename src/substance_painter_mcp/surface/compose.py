@@ -275,17 +275,25 @@ class Compiler:
                 out = _load_chains(spec, self.base_dir)
                 if split:
                     out = F.split_long_chords(out)
-                has_normals = bool(out) and all(c.get("normals") is not None and all(
-                    n is not None for n in c["normals"]) for c in out)
-                if repair and has_normals:
+                surf = None
+                bare = [c for c in out if c.get("normals") is None or any(n is None for n in c["normals"])]
+                if bare:
+                    # chains without normals used to be skipped silently by repair and rivets;
+                    # take the surface's own normal under each point instead
+                    surf = self._surface()
+                    for c in bare:
+                        P = np.asarray(c["points"], np.float64).reshape(-1, 3)
+                        _, j = surf.tree.query(P, k=4)
+                        n = surf.N[j].mean(1)
+                        c["normals"] = (n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)).tolist()
+                    self.log.append(f"{len(bare)} chains had no normals: took them from the surface")
+                if repair and out:
                     disk = self._repair_cache_path(out)
                     hit = _read_json(disk)
                     if hit is not None:
                         out, report = hit["chains"], hit["report"]
                     else:
-                        surf = self.shared.get("linework_surface")
-                        if surf is None:
-                            surf = self.shared["linework_surface"] = LW.Surface(self.mesh, self.atlases)
+                        surf = surf or self._surface()
                         out, report = LW.repair(out, surf)
                         report.pop("log", None)
                         _write_json(disk, {"chains": out, "report": report})
@@ -315,6 +323,14 @@ class Compiler:
         h.update(_code_stamp().encode())
         h.update(json.dumps(chains, sort_keys=True, default=_jsonable).encode())
         return os.path.join(os.path.dirname(paths[0]), f"repaired_{h.hexdigest()}.json")
+
+    def _surface(self):
+        from . import linework as LW
+
+        surf = self.shared.get("linework_surface")
+        if surf is None:
+            surf = self.shared["linework_surface"] = LW.Surface(self.mesh, self.atlases)
+        return surf
 
     def _samples(self, spec, spacing, split=True, prune=0.0, repair=True):
         chains = self._chains(spec, split, prune, repair)

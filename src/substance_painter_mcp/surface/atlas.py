@@ -105,7 +105,7 @@ def _raster_faces(P, faces, R, tri, bary, cover=None):
         emit(np.full(X.size, k), X.reshape(-1), Y.reshape(-1))
 
 
-_CACHE_VERSION = 2
+_CACHE_VERSION = 3
 
 
 class Atlas:
@@ -231,8 +231,21 @@ class Atlas:
         w0 = ((Bp[:, 1] - C[:, 1]) * (xs - C[:, 0]) + (C[:, 0] - Bp[:, 0]) * (ys - C[:, 1])) / den
         w1 = ((C[:, 1] - A[:, 1]) * (xs - C[:, 0]) + (A[:, 0] - C[:, 0]) * (ys - C[:, 1])) / den
         w = np.stack([w0, w1, 1 - w0 - w1], 1)
-        w = np.clip(w, 0, None)
-        w /= np.maximum(w.sum(1, keepdims=True), 1e-9)
+        wc = np.clip(w, 0, None)
+        wc /= np.maximum(wc.sum(1, keepdims=True), 1e-9)
+        # The first texels outside an island are what bilinear filtering blends in at the
+        # island border: they must show the surface continued past the edge (extrapolated
+        # barycentrics), or a boundary lying on a UV seam reads 0.75 on one side and 0.25 on
+        # the other. Farther out, and on triangles with near-zero UV area (where extrapolation
+        # would leap across the model), the point is clamped onto the triangle instead.
+        mesh = self.mesh
+        uv = mesh.tri_uv[src]
+        a_uv = 0.5 * np.abs((uv[:, 1, 0] - uv[:, 0, 0]) * (uv[:, 2, 1] - uv[:, 0, 1])
+                            - (uv[:, 1, 1] - uv[:, 0, 1]) * (uv[:, 2, 0] - uv[:, 0, 0])) * self.res ** 2
+        ts = np.sqrt(mesh.F_area[src] / np.maximum(a_uv, 1e-12))
+        med = float(np.median(ts)) if len(ts) else 0.0
+        ext = (d[ys, xs] <= 2.5) & (ts <= 3.0 * med) & (w.min(1) > -4.0)
+        w = np.where(ext[:, None], w, wc)
         tri[ys, xs] = src
         bary[ys, xs] = w
 
