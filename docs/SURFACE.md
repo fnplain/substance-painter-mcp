@@ -16,6 +16,7 @@ installs finished masks as fill layers (about 0.1 s per layer per texture set).
 | `painter_surface_view` | offline render with a labelled world-coordinate grid and part names; returns a `view_id` (about 1 s) |
 | `painter_surface_pick` | 3D position/normal/part under pixels of a view image |
 | `painter_surface_paint` | compile a layer document, install it in Painter, self-check it, return a preview |
+| `painter_surface_readback` | export what Painter really computed (channels, baked maps) and load it: view it from any angle, compare it with the plan, feed baked AO / curvature to the engine |
 
 ## Layer document
 See the `painter_surface_paint` docstring for the full mask language. Example:
@@ -38,6 +39,29 @@ See the `painter_surface_paint` docstring for the full mask language. Example:
   seam crossings; the field painter broke 0.
 * `parts_touched`: area share per part, to catch overspill.
 * `symmetry_x` (with `"expect_symmetry": true`): painted texels with no mirror partner.
+
+## Read-back: checking the real result (`painter_surface_readback`)
+
+The preview is the engine's own prediction. The read-back is Painter's answer: the project's
+actual maps, exported at a small size (1024 by default) through an in-memory export preset.
+
+* `painter_surface_view(mode="painter")` renders the real base colour on the labelled views;
+  `channel="roughness"`, `"mesh:curvature"` and so on show any other map that was read back.
+* `compare` (returned by the read-back whenever a paint document exists) lists, per texture
+  set, the share of texels where Painter differs from the plan, where they are (parts, world
+  position), and the document layers that mostly do not show as planned. Only texels the
+  document covers completely are compared, at the read-back's resolution with a one-texel
+  tolerance. On the jet, dropping any one of 11 layers in the "Painter" result names that
+  layer; an identical result reports 0.1 % (thin lines at half resolution).
+  `mode="difference"` shows the differing texels in white.
+* Baked mesh maps become inputs: `{"baked": "curvature"}`, `{"baked": "ambient_occlusion"}`,
+  `{"baked": {"map": "position", "channel": 1}}`. Once Painter's AO or curvature is loaded,
+  the offline `dirt`, `cavity`, `ao` and `curvature` terms use it instead of the engine's
+  own approximation, and cached masks that depend on it are rebuilt.
+
+Installing a document, building a native stack and `painter_batch` each make one entry in
+Painter's history and trigger one texture recompute (`layerstack.ScopedModification`), so a
+whole livery is a single Ctrl+Z, or `painter_undo`.
 
 ## Speed (F.3 jet, 22k triangles, 2 x 2048^2 texture sets, 4-core cloud CPU)
 | step | before | now |

@@ -10,20 +10,22 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from . import panels
+from . import panels, scope
 
 
 def apply(params: dict[str, Any]) -> dict[str, Any]:
     t0 = time.time()
     out = []
-    for layer in params.get("layers", []):
-        uids = layer.get("layer_uids") or {}
-        entry = {"name": layer["name"], "texture_sets": {}}
-        for ts_name, png in (layer.get("masks") or {}).items():
-            r = panels._install_mask(ts_name, png, layer["name"], uids.get(ts_name), layer.get("fill"))
-            entry["texture_sets"][ts_name] = r.get("layer_uid")
-        out.append(entry)
-    return {"layers": out, "seconds": round(time.time() - t0, 2)}
+    # one undo step, one texture recompute for the whole document ("scoped": false to opt out)
+    with scope.modification(params.get("undo_name", "Claude: paint layers"), params.get("scoped", True)) as one:
+        for layer in params.get("layers", []):
+            uids = layer.get("layer_uids") or {}
+            entry = {"name": layer["name"], "texture_sets": {}}
+            for ts_name, png in (layer.get("masks") or {}).items():
+                r = panels._install_mask(ts_name, png, layer["name"], uids.get(ts_name), layer.get("fill"))
+                entry["texture_sets"][ts_name] = r.get("layer_uid")
+            out.append(entry)
+    return {"layers": out, "seconds": round(time.time() - t0, 2), "single_undo_step": bool(one)}
 
 
 def mesh_info(params: dict[str, Any]) -> dict[str, Any]:

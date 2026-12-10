@@ -145,7 +145,7 @@ def _text_image(text, font=None, px=256):
 # where the product can still be non-zero
 _COST = {"all": 0, "parts": 0, "not_parts": 0, "box": 1, "halfspace": 1, "gradient": 1, "facing": 1,
          "disc": 1, "threshold": 1, "decal": 2, "text": 2, "project": 2, "curves": 4, "band": 4, "edges": 4, "noise": 5,
-         "rivets": 4, "sphere": 1, "anchor": 1, "ao": 3, "cavity": 3, "curvature": 4, "edge_wear": 5, "dirt": 6}
+         "rivets": 4, "sphere": 1, "anchor": 1, "baked": 1, "ao": 3, "cavity": 3, "curvature": 4, "edge_wear": 5, "dirt": 6}
 
 
 def _cost(e) -> int:
@@ -312,6 +312,14 @@ class Compiler:
             return np.clip(self.ev(a[0], at, dom) * float(a[1]), 0, 1).astype(np.float32)
         if op == "threshold":
             return (self.ev(a[0], at, dom) >= float(a[1])).astype(np.float32)
+        if op == "baked":
+            spec = {"map": a} if isinstance(a, str) else a
+            v = at.cache.get(("baked", spec["map"]))
+            if v is None:
+                raise DocError(f"baked map '{spec['map']}' has not been read back from Painter "
+                               "(painter_surface_readback with \"mesh:" + str(spec["map"]) + "\")")
+            v = v[dom] if v.ndim == 1 else v[dom, int(spec.get("channel", 0))]
+            return v.astype(np.float32)
         from . import generators as G
 
         if op in G.OPS:
@@ -438,7 +446,8 @@ class Compiler:
 
             def run(job, li=li, layer=layer, name=name):
                 ts_name, at = job
-                key = json.dumps([ts_name, at.res, pad, layer.get("mask", "all"), layer.get("opacity", 1.0)],
+                key = json.dumps([ts_name, at.res, pad, layer.get("mask", "all"), layer.get("opacity", 1.0),
+                                  at.cache.get("baked_stamp", 0)],
                                  sort_keys=True, default=str)
                 # anchors feed later layers, and anchor refs depend on earlier ones: never cached
                 live = bool(layer.get("anchor")) or '"anchor"' in key
@@ -514,13 +523,16 @@ def dilate(m: np.ndarray, at: Atlas, pad: int) -> np.ndarray:
     return out
 
 
-def flatten(result: dict, atlases: dict[str, Atlas], channel: str = "basecolor") -> dict[str, np.ndarray]:
-    """Alpha-over the compiled layers into one preview texture per texture set (RGB float)."""
+def flatten(result: dict, atlases: dict[str, Atlas], channel: str = "basecolor",
+            alpha: bool = False) -> dict[str, np.ndarray]:
+    """Alpha-over the compiled layers into one preview texture per texture set (RGB float).
+    ``alpha=True`` adds a 4th channel: how much of each texel the layers cover."""
     from PIL import Image
 
     def one(item):
         ts_name, at = item
         img = np.zeros((at.N, 3), np.float32)
+        cov = np.zeros(at.N, np.float32)
         for L in result["layers"]:
             fill = (L.get("fill") or {}).get(channel)
             if fill is None or ts_name not in L["masks"]:
@@ -539,8 +551,11 @@ def flatten(result: dict, atlases: dict[str, Atlas], channel: str = "basecolor")
                 continue
             m = mv[nz].astype(np.float32)[:, None] * (1 / 255)
             img[nz] = img[nz] * (1 - m) + col * m
-        out = np.zeros((at.res * at.res, 3), np.float32)
+            cov[nz] = cov[nz] * (1 - m[:, 0]) + m[:, 0]
+        if alpha:
+            img = np.concatenate([img, cov[:, None]], 1)
+        out = np.zeros((at.res * at.res, img.shape[1]), np.float32)
         out[at.vflat] = img
-        return ts_name, out.reshape(at.res, at.res, 3)
+        return ts_name, out.reshape(at.res, at.res, img.shape[1])
 
     return dict(_TS_POOL.map(one, atlases.items()))

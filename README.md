@@ -212,7 +212,15 @@ The bridge binds to loopback only. It executes arbitrary Python inside Painter b
 | `painter_screenshot` | **Capture the viewport** — see the result instead of inferring it |
 | `painter_get_parameters` / `painter_set_parameters` / `painter_apply_preset` | **Tune generators** — the look-dev loop |
 | `painter_list_export_presets` / `painter_export_textures` | Export maps |
+| `painter_export_engine` | Packed export for Unreal, Unity URP / HDRP, Godot or glTF, with the written files verified |
+| `painter_batch` | Several ops in one round trip, one undo step, one texture recompute |
+| `painter_undo` | Undo / redo history steps |
 | `painter_list_ops` / `painter_call` / `painter_exec` | Escape hatches |
+
+The surface engine (paint by description, offline views, reference pictures, read-back of
+Painter's real result) is described in [docs/SURFACE.md](docs/SURFACE.md). How this server
+compares with other Painter MCP servers, including what it lacks:
+[docs/COMPARISON.md](docs/COMPARISON.md).
 
 ### The tuning loop
 

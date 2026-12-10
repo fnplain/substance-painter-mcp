@@ -6,7 +6,6 @@ to export its mesh once and to install finished masks.
 from __future__ import annotations
 
 import copy
-import json
 import os
 import tempfile
 import time
@@ -26,7 +25,8 @@ class Session:
         self.mesh = None
         self.atlases: dict[str, Atlas] = {}
         self.views: dict[str, tuple] = {}     # id -> (cam, gbuffer)
-        self.preview: dict | None = None      # flattened basecolor for "painted" views
+        self.preview: dict | None = None      # flattened basecolor (+ coverage) for "painted" views
+        self.painter: dict[str, dict] = {}    # map spec -> {texture set: image read back from Painter}
         self.layer_uids: dict[str, dict] = {}  # layer name -> {texture set: uid}
         self.n = 0
         self.mask_cache: dict = {}
@@ -43,6 +43,7 @@ class Session:
             self.views = {}
             self.mask_cache = {}
             self.shared_cache = {}
+            self.painter = {}
         key = f"{os.path.abspath(obj)}|{mt}|{os.path.getsize(obj)}"
         self.atlases = build_all(self.mesh, {m: int((resolutions or {}).get(m, 2048)) for m in self.mesh.materials},
                                  pad, cache_dir=os.path.join(tempfile.gettempdir(), "substance_painter_mcp_surface",
@@ -65,7 +66,7 @@ class Session:
 
     # -- eyes -------------------------------------------------------------------
     def view(self, name="top", mode="parts", fit=None, hide_parts=(), only_parts=None, px=1100,
-             labels=True, grid=True, view_id=None):
+             labels=True, grid=True, view_id=None, channel="basecolor"):
         self.need()
         cam = R.Camera.preset(self.mesh, name, px=px, fit=fit)
         gb = R.rasterize(self.mesh, cam, hide_parts=tuple(hide_parts or ()), only_parts=only_parts)
@@ -73,6 +74,9 @@ class Session:
             if not self.preview:
                 raise RuntimeError("nothing painted yet in this session")
             img = R.shade(self.mesh, gb, self.preview, mode="texture")
+        elif mode in ("painter", "difference"):
+            img = R.shade(self.mesh, gb, self._painter_textures(mode, channel), mode="texture",
+                          flat=channel != "basecolor" or mode == "difference")
         else:
             img = R.shade(self.mesh, gb, None, mode=mode)
         img = R.annotate(img, self.mesh, cam, gb, grid=grid, labels=labels)
@@ -83,6 +87,141 @@ class Session:
         R.save(img, path)
         return {"view_id": vid, "image": path, "camera": cam.describe(),
                 "how_to_point": "give pixel coordinates [x, y] measured on this image (top-left origin)"}
+
+    # -- what Painter really shows ---------------------------------------------
+    def readback(self, maps: list[dict]) -> dict:
+        """Take in maps exported from Painter (bridge op export.maps): they become viewable
+        (view mode "painter"), comparable with the engine's preview (``compare``), and baked
+        mesh maps feed the engine: {"baked": "curvature"} masks, and Painter's own ambient
+        occlusion / curvature replace the engine's approximations in dirt, cavity, ao, curvature."""
+        from PIL import Image
+
+        self.need()
+        got, baked = {}, False
+        for e in maps:
+            spec = e["map"]
+            for tile, path in (e.get("files") or {}).items():
+                ts = e["texture_set"]
+                key = ts if ts in self.atlases else f"{ts}.{tile or 1001}"
+                at = self.atlases.get(key)
+                if at is None or not os.path.exists(path):
+                    continue
+                img = R._to_float_tex(np.asarray(Image.open(path)))
+                self.painter.setdefault(spec, {})[key] = img
+                got.setdefault(spec, []).append(key)
+                if spec.startswith("mesh:"):
+                    v = self._texels(at, img)
+                    name = spec[5:]
+                    if name in ("ambient_occlusion", "curvature", "thickness", "height", "opacity") and v.ndim == 2:
+                        v = v[:, 0]
+                    at.cache[("baked", name)] = np.ascontiguousarray(v, np.float32)
+                    at.cache["baked_stamp"] = at.cache.get("baked_stamp", 0) + 1
+                    baked = True
+        out = {"maps": got}
+        if baked:
+            out["engine"] = ("baked maps loaded: usable as {\"baked\": \"<name>\"} masks; ambient occlusion and "
+                             "curvature from Painter now drive the offline dirt / cavity / ao / curvature previews")
+        if self.preview and "basecolor" in self.painter:
+            out["compare"] = self.compare()
+        return out
+
+    @staticmethod
+    def _texels(at, img):
+        """Sample an image (any size) at the centre of each valid atlas texel."""
+        y, x = np.divmod(at.vflat, at.res)
+        return R._bilinear(img, (x + 0.5) / at.res, 1.0 - (y + 0.5) / at.res)
+
+    def compare(self, tol: float = 0.08, min_cover: float = 0.98) -> dict:
+        """Where does Painter's base colour differ from the engine's preview of the last paint
+        document? Only texels fully covered by the document's layers are compared (anything
+        below them in Painter's stack is unknown here). Catches masks Painter did not refresh,
+        layers hidden or reordered, and layers above ours."""
+        self.need()
+        if not self.preview or "basecolor" not in self.painter:
+            raise RuntimeError("need a paint document (painter_surface_paint) and a read-back of basecolor")
+        out = {}
+        self._diff = {}
+        for key, at in self.atlases.items():
+            pv, pt = self.preview.get(key), self.painter["basecolor"].get(key)
+            if pv is None or pt is None or pv.shape[2] < 4 or pt.ndim != 3:
+                continue
+            # compare at the read-back's resolution, tolerating a one-texel shift, so thin
+            # lines and resampling do not count as differences
+            from scipy import ndimage as ndi
+
+            S = pt.shape[0]
+            if pv.shape[0] != S:
+                f = pv.shape[0] / S
+                small = (pv.reshape(S, int(f), S, int(f), 4).mean((1, 3)) if f >= 1 and f == int(f)
+                         else ndi.zoom(pv, (1 / f, 1 / f, 1), order=1))
+            else:
+                small = pv
+            lo = ndi.minimum_filter(small, size=(3, 3, 1))
+            hi = ndi.maximum_filter(small[..., :3], size=(3, 3, 1))
+            have = pt[..., :3]
+            dimg = np.maximum(np.maximum(lo[..., :3] - have, have - hi), 0).max(-1)
+            # and the other way round, or a thin line missing in Painter would hide in the envelope
+            want = small[..., :3]
+            dimg = np.maximum(dimg, np.maximum(np.maximum(ndi.minimum_filter(have, size=(3, 3, 1)) - want,
+                                                          want - ndi.maximum_filter(have, size=(3, 3, 1))), 0).max(-1))
+            y, x = np.divmod(at.vflat, at.res)
+            yy, xx = (y * S) // at.res, (x * S) // at.res
+            sel = (lo[yy, xx, 3] >= min_cover) & at.INS
+            d = np.zeros(at.N, np.float32)
+            d[sel] = dimg[yy[sel], xx[sel]]
+            self._diff[key] = at.image(np.clip(d * 4, 0, 1))
+            n = int(sel.sum())
+            off = sel & (d > tol)
+            r = {"compared_share": round(n / max(int(at.INS.sum()), 1), 4),
+                 "mean_abs_diff": round(float(d[sel].mean()), 4) if n else None,
+                 "share_off": round(float(off.sum()) / max(n, 1), 5)}
+            bad = self._layers_off(key, at, off, sel)
+            if bad:
+                r["layers_not_showing_as_planned"] = bad
+            if off.sum() > max(20, 0.0002 * n):
+                parts, cnt = np.unique(at.PART[off], return_counts=True)
+                top = parts[np.argsort(-cnt)[:3]]
+                r["where"] = {"parts": [self.mesh.parts[int(p)] for p in top if p >= 0],
+                              "center": [round(float(c), 2) for c in np.median(at.P[off], 0)],
+                              "look": 'painter_surface_view(mode="difference") shows it in white'}
+            out[key] = r
+        return out
+
+    def _layers_off(self, key, at, off, sel, flag: float = 0.25):
+        """Layers of the last document whose visible texels mostly disagree with Painter."""
+        from PIL import Image
+
+        layers = [L for L in (getattr(self, "_last", None) or {}).get("layers", [])
+                  if (L.get("fill") or {}).get("basecolor") is not None and key in L.get("masks", {})]
+        above = np.ones(at.N, np.float32)
+        out = []
+        for L in reversed(layers):
+            p = L["masks"][key]
+            mv = C.MASKS.get(p)
+            if mv is None:
+                if not os.path.exists(p):
+                    continue
+                mv = np.asarray(Image.open(p)).reshape(-1)[at.vflat]
+            m = mv.astype(np.float32) * (1 / 255)
+            region = (m * above > 0.5) & sel
+            above *= 1 - m
+            n = int(region.sum())
+            if n >= 20:
+                share = float((off & region).sum()) / n
+                if share > flag:
+                    out.append({"layer": L["name"], "share_of_its_visible_texels_off": round(share, 3)})
+        return out[::-1]
+
+    def _painter_textures(self, mode, channel):
+        if mode == "difference":
+            if not getattr(self, "_diff", None):
+                self.compare()
+            return {k: np.repeat(v[..., None], 3, 2) for k, v in self._diff.items()}
+        tex = self.painter.get(channel)
+        if not tex:
+            raise RuntimeError(f"'{channel}' has not been read back from Painter: call painter_surface_readback "
+                               f"(have: {sorted(self.painter) or 'nothing'})")
+        return {k: (v if v.ndim == 3 else np.repeat(v[..., None], 3, 2)) for k, v in tex.items()}
 
     def pick(self, view_id, points, ref_id=None):
         """3D surface info under points of a view image, or of a registered reference image
@@ -266,7 +405,9 @@ class Session:
         res = comp.compile(doc, out_dir)
         res["seconds"] = round(time.time() - t, 2)
         if doc.get("preview", True):
-            self.preview = C.flatten(res, self.atlases)
+            self.preview = C.flatten(res, self.atlases, alpha=True)
+            self._diff = None
+            self._last = res
         for L in res["layers"]:
             L["layer_uids"] = self.layer_uids.get(L["name"], {})
         return res

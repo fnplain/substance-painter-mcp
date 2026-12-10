@@ -415,3 +415,33 @@ the rest is deterministic and scriptable.
   a wear generator is how "more here, less there" gets expressed.
 * Effects inside a mask stack accept `set_opacity`/`set_blending_mode` without a channel;
   layers outside one do not.
+
+
+## Researched from the 12.x documentation, not yet confirmed in a running Painter
+
+Written against the public Python API reference (0.3.7, Painter 12.1) and tested offline with
+stand-in data. Each item needs one live check; remove it from this list once confirmed.
+
+* `layerstack.ScopedModification(name)` as a context manager: one history entry for every
+  edit inside, and texture computation deferred to the end of the block. Used by
+  `surface.apply`, `surface.build_native`, `mask.lines` and `bridge.batch` (`scope.py`).
+  To confirm: reading a just-inserted generator's `get_parameters()` and importing project
+  resources inside the scope both behave as outside it. Opt out with `"scoped": false`.
+* `export.export_project_textures` with inline `exportPresets` (`exportcfg.py`): map sources
+  are `documentMap` (channel names in lower case, except `ambientOcclusion`), `meshMap`
+  (`ambient_occlusion`, `curvature`, `position`, `thickness`, `world_space_normals`, `id`,
+  `normal_base`) and `virtualMap` (`Normal_OpenGL`, `Normal_DirectX`, `AO_Mixed`,
+  `Glossiness`). To confirm: `srcChannel: "L"` for greyscale sources packed into R/G/B/A,
+  `exportPreset` per `exportList` entry, and the names `AO_Mixed` / `Glossiness`. If a map
+  fails, `export.maps` retries map by map and reports which one; `export.profile` reports
+  the status and missing files.
+* `textureset.TextureSet.get_mesh_map_resource(MeshMapUsage.X)` returning `None` for maps
+  that were not baked (used to leave unavailable mesh maps out of the export).
+* Undo: the Python API has no undo call. `history.undo` looks for the main window's
+  `QAction` with the standard Undo shortcut (or the text "Undo") and triggers it. If the
+  action is not found the error lists the actions that do have shortcuts.
+* Not used yet, worth knowing: `application.disable_engine_computations()` /
+  `enable_engine_computations()`, `project.execute_when_not_busy(fn)`,
+  `event.BusyStatusChanged`, `event.TextureStateEvent` (fires when a stack's textures are
+  recomputed: the right signal for "Painter has finished updating"), JavaScript
+  `alg.mapexport.save([texture set, channel], file path, settings)` for single-map exports (argument order to be checked).

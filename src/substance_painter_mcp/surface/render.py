@@ -473,7 +473,7 @@ def _uv_footprint(mesh: Mesh, gb: GBuffer):
 def shade(mesh: Mesh, gb: GBuffer, textures=None, mode: str = "clay", *,
           mask_color=(0.22, 0.22, 0.24), clay=CLAY, background=BACKGROUND,
           outlines: bool = True, crisp: bool = False, mip: str = "mean",
-          part_color=None) -> np.ndarray:
+          part_color=None, flat: bool = False) -> np.ndarray:
     """Shade a G-buffer into an (H, W, 3) uint8 image.
 
     mode="clay"    lambert + rim on a uniform clay colour.
@@ -496,7 +496,10 @@ def shade(mesh: Mesh, gb: GBuffer, textures=None, mode: str = "clay", *,
         _apply_textures(mesh, gb, albedo, textures or {}, mask_color, crisp, mip)
     elif mode != "clay":
         raise ValueError(f"unknown mode {mode!r}")
-    col = albedo * diffuse[..., None] + rim[..., None]
+    if flat:                                 # unlit: pixel values are the texture's values
+        col = albedo.copy()
+    else:
+        col = albedo * diffuse[..., None] + rim[..., None]
     if outlines:
         col *= _outline(gb)[..., None]
     out = np.empty((H, W, 3), np.float32)
@@ -512,8 +515,18 @@ def _apply_textures(mesh, gb, albedo, textures, mask_color, crisp, mip):
     ys, xs, rho = _uv_footprint(mesh, gb)
     mats = gb.mat[ys, xs]
     for name, tex in textures.items():
-        mid = mesh.mat_id(name)
+        tile = None
+        if name in mesh.materials:
+            mid = mesh.mat_id(name)
+        else:                               # UDIM tile key "material.1002"
+            base, _, num = name.rpartition(".")
+            if base not in mesh.materials or not num.isdigit():
+                continue
+            mid, n = mesh.mat_id(base), int(num) - 1001
+            tile = (n % 10, n // 10)
         sel = mats == mid
+        if tile is not None:
+            sel &= (np.floor(gb.uv[ys, xs, 0]) == tile[0]) & (np.floor(gb.uv[ys, xs, 1]) == tile[1])
         if not sel.any():
             continue
         key = (id(tex), mip)
@@ -524,6 +537,10 @@ def _apply_textures(mesh, gb, albedo, textures, mask_color, crisp, mip):
         levels = _MIP_CACHE[key][1]
         y, x = ys[sel], xs[sel]
         u, v = gb.uv[y, x, 0], gb.uv[y, x, 1]
+        if tile is not None:
+            u, v = u - tile[0], v - tile[1]
+        else:                               # single-tile sets wrap into 0..1, as in Painter
+            u, v = u - np.floor(u), v - np.floor(v)
         r = rho[sel] * max(levels[0].shape[:2])                        # texels per pixel
         lod = np.clip(np.log2(np.maximum(r, 1e-6)), 0, len(levels) - 1)
         l0 = np.floor(lod).astype(int)

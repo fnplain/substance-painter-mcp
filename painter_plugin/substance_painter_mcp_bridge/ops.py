@@ -23,7 +23,8 @@ import substance_painter.textureset as textureset
 import substance_painter.ui as spui
 
 from . import marshal
-from .registry import OpError, op, op_names, require
+from . import exportcfg, scope
+from .registry import OpError, dispatch, op, op_names, require
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -1022,6 +1023,193 @@ def export_list_presets(params: dict[str, Any]) -> dict[str, Any]:
     return {"presets": predefined + shelf, "total": len(predefined) + len(shelf)}
 
 
+def _texture_set_info(names: list[str] | None = None) -> dict[str, dict[str, Any]]:
+    """Per texture set: document channels and baked mesh maps it really has (export names),
+    whether it uses UV tiles, and its resolution. Maps it lacks are never put in a config,
+    because one unresolvable map fails the whole export."""
+    out: dict[str, dict[str, Any]] = {}
+    for ts in textureset.all_texture_sets():
+        name = str(_try(ts.name) or ts)
+        if names and name not in names:
+            continue
+        channels: list[str] = []
+        try:
+            for ch_type in ts.get_stack().all_channels():
+                channels.append(exportcfg.doc_map_name(getattr(ch_type, "name", str(ch_type))))
+        except Exception:  # noqa: BLE001 - layered materials: several stacks
+            for st in _try(ts.all_stacks) or []:
+                for ch_type in _try(st.all_channels) or {}:
+                    n = exportcfg.doc_map_name(getattr(ch_type, "name", str(ch_type)))
+                    if n not in channels:
+                        channels.append(n)
+        mesh_maps = []
+        usage_enum = getattr(textureset, "MeshMapUsage", None)
+        for map_name, member in exportcfg.MESH_MAPS.items():
+            usage = getattr(usage_enum, member, None) if usage_enum is not None else None
+            if usage is not None and _try(lambda u=usage: ts.get_mesh_map_resource(u)) is not None:
+                mesh_maps.append(map_name)
+        res = _try(ts.get_resolution)
+        out[name] = {"channels": channels, "mesh_maps": mesh_maps,
+                     "tiles": bool(_try(ts.has_uv_tiles)), "size": getattr(res, "width", None)}
+    if names:
+        missing = [n for n in names if n not in out]
+        if missing:
+            raise OpError(f"No texture set named {missing}. Have: {sorted(out) or 'none'}", kind="bad_params")
+    return out
+
+
+def _run_export(config: dict[str, Any]) -> tuple[str, str, list[str]]:
+    result = export.export_project_textures(config)
+    status = str(marshal.value(_try(lambda: result.status)))
+    paths: list[str] = []
+    for files in (_try(lambda: result.textures) or {}).values():
+        paths += [str(p) for p in files]
+    return status, str(_try(lambda: result.message) or ""), paths
+
+
+@op("export.maps")
+def export_maps(params: dict[str, Any]) -> dict[str, Any]:
+    """Read back what Painter really computed: document channels ("basecolor", "roughness"..),
+    baked mesh maps ("mesh:ambient_occlusion", "mesh:curvature", "mesh:position"..) and
+    converted maps ("virtual:Normal_OpenGL") as small PNGs, for the server's surface engine."""
+    import time
+
+    _require_project()
+    t0 = time.time()
+    maps = params.get("maps") or ["basecolor", "roughness", "metallic", "height",
+                                  "mesh:ambient_occlusion", "mesh:curvature"]
+    size = int(params.get("size", 1024))
+    out_dir = params.get("out_dir") or str(Path(tempfile.gettempdir()) / "substance_painter_mcp_readback")
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    info = _texture_set_info(params.get("texture_sets"))
+    try:
+        config, expected, skipped = exportcfg.readback_config(info, maps, size, out_dir)
+    except ValueError as exc:
+        raise OpError(str(exc), kind="bad_params") from exc
+    if not expected:
+        return {"maps": [], "skipped": skipped, "texture_sets": info, "out_dir": out_dir}
+    status, message, paths = _run_export(config)
+    failed: list[dict[str, Any]] = []
+    if "success" not in status.lower():
+        # one bad map name fails everything: retry map by map and report which ones failed
+        paths = []
+        for spec in maps:
+            cfg1, exp1, _ = exportcfg.readback_config(info, [spec], size, out_dir)
+            if not exp1:
+                continue
+            st1, msg1, p1 = _run_export(cfg1)
+            if "success" in st1.lower():
+                paths += p1
+            else:
+                failed.append({"map": spec, "status": st1, "message": msg1})
+    return {"maps": exportcfg.match_files(paths, expected), "skipped": skipped, "failed": failed,
+            "status": status, "message": message, "size": size, "out_dir": out_dir,
+            "texture_sets": info, "seconds": round(time.time() - t0, 2)}
+
+
+@op("export.profile")
+def export_profile(params: dict[str, Any]) -> dict[str, Any]:
+    """Packed export for a game engine (unreal, unity_urp, unity_hdrp, godot, gltf), built from
+    the channels each texture set has, then verified: every expected file is listed with the
+    paths written, and anything missing or left out is reported."""
+    _require_project()
+    out_dir = require(params, "out_dir")
+    info = _texture_set_info(params.get("texture_sets"))
+    try:
+        config, expected, omitted = exportcfg.profile_config(
+            require(params, "profile"), info, out_dir, params.get("size"),
+            params.get("format", "png"), params.get("padding", "infinite"))
+    except ValueError as exc:
+        raise OpError(str(exc), kind="bad_params") from exc
+    if params.get("dry_run"):
+        return {"dry_run": True, "config": config, "expected": expected, "omitted_channels": omitted}
+    status, message, paths = _run_export(config)
+    files = exportcfg.verify_files(paths, expected)
+    for f in files:
+        f["files"] = [p for p in f["files"] if Path(p).is_file() and Path(p).stat().st_size > 0]
+    return {"status": status, "message": message, "files": files,
+            "missing_files": [f["file"] for f in files if not f["files"]],
+            "omitted_channels": omitted, "out_dir": out_dir}
+
+
+# ---------------------------------------------------------------------------
+# batching and history
+# ---------------------------------------------------------------------------
+
+
+@op("bridge.batch")
+def bridge_batch(params: dict[str, Any]) -> dict[str, Any]:
+    """Run several ops in one round trip, as one undo step with one texture recompute.
+    ``calls``: [{"op", "params"}]; a string "$<i>.<field>" in params is replaced by a field
+    of an earlier call's result (e.g. "$0.uid"). Stops at the first failure."""
+    calls = require(params, "calls")
+    results: list[Any] = []
+    failure = None
+    with scope.modification(params.get("name", "Claude: batch"), params.get("scoped", True)) as one:
+        for i, call in enumerate(calls):
+            try:
+                name = call["op"]
+                if name == "bridge.batch":
+                    raise OpError("batches cannot be nested", kind="bad_params")
+                results.append(dispatch(name, exportcfg.substitute(call.get("params") or {}, results)))
+            except Exception as exc:  # noqa: BLE001 - report which call failed, keep earlier results
+                failure = {"failed_at": i, "op": call.get("op") if isinstance(call, dict) else None,
+                           "error": str(exc), "not_run": len(calls) - i - 1}
+                break
+    out: dict[str, Any] = {"results": results, "single_undo_step": bool(one)}
+    if failure:
+        out.update(failure)
+        out["hint"] = "earlier calls were applied; history.undo reverts them" if results else ""
+    return out
+
+
+def _history_action(which: str) -> Any:
+    """Painter's Python API has no undo call; the Edit menu's QAction is the supported route."""
+    from PySide6 import QtGui
+
+    std = QtGui.QKeySequence(QtGui.QKeySequence.StandardKey.Undo if which == "undo"
+                             else QtGui.QKeySequence.StandardKey.Redo)
+    seen = []
+    by_text = None
+    for act in spui.get_main_window().findChildren(QtGui.QAction):
+        text = str(act.text()).replace("&", "").strip()
+        if not text:
+            continue
+        if act.shortcut() == std and which in text.lower():
+            return act
+        if text.lower() == which or text.lower().startswith(which + " "):
+            by_text = by_text or act
+        if act.shortcut().toString():
+            seen.append(f"{text} [{act.shortcut().toString()}]")
+    if by_text is not None:
+        return by_text
+    raise OpError(f"Could not find Painter's {which} action. Actions with shortcuts: {seen[:40]}", kind="unsupported")
+
+
+def _history(which: str, params: dict[str, Any]) -> dict[str, Any]:
+    _require_project()
+    steps = max(1, min(int(params.get("steps", 1)), 50))
+    done = 0
+    for _ in range(steps):
+        act = _history_action(which)
+        if not act.isEnabled():
+            break
+        act.trigger()
+        done += 1
+    return {which: done, "requested": steps, "note": "" if done == steps else f"nothing more to {which}"}
+
+
+@op("history.undo")
+def history_undo(params: dict[str, Any]) -> dict[str, Any]:
+    """Undo the last ``steps`` history entries (a batch / paint document / native build is one)."""
+    return _history("undo", params)
+
+
+@op("history.redo")
+def history_redo(params: dict[str, Any]) -> dict[str, Any]:
+    return _history("redo", params)
+
+
 # ---------------------------------------------------------------------------
 # viewport capture
 # ---------------------------------------------------------------------------
@@ -1180,7 +1368,8 @@ def mask_lines(params: dict[str, Any]) -> dict[str, Any]:
     from . import panels
 
     try:
-        return panels.build_line_mask(params)
+        with scope.modification("Claude: line mask", params.get("scoped", True)):
+            return panels.build_line_mask(params)
     except (panels.PanelError, native.NativeError) as exc:
         raise OpError(str(exc), kind="bad_params") from exc
 
