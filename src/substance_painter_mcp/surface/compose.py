@@ -457,7 +457,8 @@ class Compiler:
             def run(job, li=li, layer=layer, name=name):
                 ts_name, at = job
                 key = json.dumps([ts_name, at.res, pad, layer.get("mask", "all"), layer.get("opacity", 1.0),
-                                  at.cache.get("baked_stamp", 0)],
+                                  at.cache.get("baked_stamp", 0), layer.get("mask_bits", doc.get("mask_bits")),
+                                  F.MASK_BITS],
                                  sort_keys=True, default=str)
                 # anchors feed later layers, and anchor refs depend on earlier ones: never cached
                 live = bool(layer.get("anchor")) or '"anchor"' in key
@@ -472,7 +473,8 @@ class Compiler:
                 safe = "".join(ch if ch.isalnum() else "_" for ch in f"{li:02d}_{name}_{ts_name}")
                 path = os.path.join(out_dir, safe + ".png")
                 if cov > 0 or layer.get("keep_empty"):
-                    F.to_png(dilate(at.image(v), at, pad), path)
+                    bits = F.mask_bits(v[at.INS], layer.get("mask_bits", doc.get("mask_bits")))
+                    F.to_png(dilate(at.image(v), at, pad), path, bits)
                     MASKS.put(path, np.clip(v * 255 + 0.5, 0, 255).astype(np.uint8))
                 self.mask_cache[key] = (path, cov)
                 return path, cov, False
@@ -556,8 +558,6 @@ def flatten(result: dict, atlases: dict[str, Atlas], channel: str = "basecolor",
     edges matches a linear-light blend with the mask used as is (3.5-3.9 levels mean error,
     the residue of estimating the colours either side) and not an sRGB-space blend (11.6-11.8)
     or a mask decoded as sRGB (17-18). Data channels (roughness, metallic...) blend as is."""
-    from PIL import Image
-
     colour = channel in _COLOUR_CHANNELS
 
     def one(item):
@@ -578,7 +578,7 @@ def flatten(result: dict, atlases: dict[str, Atlas], channel: str = "basecolor",
             p = L["masks"][ts_name]
             mv = MASKS.get(p)
             if mv is None:
-                mv = np.asarray(Image.open(p)).reshape(-1)[at.vflat]
+                mv = np.clip(F.read_mask(p).reshape(-1)[at.vflat] * 255 + 0.5, 0, 255).astype(np.uint8)
             nz = np.nonzero(mv)[0]
             if not len(nz):
                 continue

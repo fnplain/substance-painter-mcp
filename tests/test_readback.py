@@ -254,3 +254,22 @@ def test_faceted_baked_normals_make_facing_a_bitmap(tmp_path):
     plan = compile_native(S, doc, scene, str(tmp_path / "b"))
     assert kinds(plan) == ["bitmap"] and plan["notes"][0]["facing"] == "painted as a bitmap"
     assert kinds(compile_native(S, dict(doc, native_terms=["facing"]), scene, str(tmp_path / "c"))) == ["generator"]
+
+
+def test_soft_masks_can_be_16_bit_and_read_back_either_way(tmp_path):
+    from substance_painter_mcp.surface import fields as F
+
+    s = _session(tmp_path)
+    doc = {"mask_bits": "auto", "layers": [
+        {"name": "fade", "fill": {"basecolor": "#000000"}, "mask": {"gradient": {"start": [-10, 0, 0], "end": [10, 0, 0]}}},
+        {"name": "hard", "fill": {"basecolor": "#ffffff"}, "mask": {"parts": ["Left"]}}]}
+    res = s.compile(doc, str(tmp_path / "o"))
+    fade, hard = (Image.open(L["masks"]["M"]) for L in res["layers"])
+    assert fade.mode == "I;16" and hard.mode == "L"
+    at = s.atlases["M"]
+    g = F.read_mask(res["layers"][0]["masks"]["M"]).reshape(-1)[at.vflat][at.INS]
+    q = np.round(g * 65535).astype(int)
+    assert (q % 257 != 0).mean() > 0.9                         # values 8 bit cannot hold
+    assert 0.45 < g.mean() < 0.55
+    assert s.preview["M"].shape[-1] == 4                       # preview still builds from 16-bit masks
+    assert F.mask_bits(np.array([0.0, 1.0] * 50), 8) == 8 and F.mask_bits(np.array([0.5] * 10), 16) == 16
