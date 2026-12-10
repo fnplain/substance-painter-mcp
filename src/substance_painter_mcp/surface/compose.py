@@ -196,6 +196,14 @@ class Compiler:
         with _CHAIN_LOCK:
             out = self.shared.get(key)
             if out is None:
+                # repair does not depend on prune: curves (pruned) and bands (not) over the same
+                # chains share one repair instead of running it twice
+                rkey = key[:-2] + ("repaired",)
+                out = self.shared.get(rkey)
+                if out is not None:
+                    self.shared[key] = out
+                    self.shared[("linework", key)] = self.shared.get(("linework", rkey))
+            if out is None:
                 out = _load_chains(spec, self.base_dir)
                 if split:
                     out = F.split_long_chords(out)
@@ -208,6 +216,8 @@ class Compiler:
                     out, report = LW.repair(out, surf)
                     report.pop("log", None)
                     self.shared[("linework", key)] = dict(report, chains=label)
+                    self.shared[rkey] = out
+                    self.shared[("linework", rkey)] = self.shared[("linework", key)]
                 elif prune > 0:
                     out, dropped = CH.prune(out, prune, 0.002 * self.mesh.diag)
                     if dropped:

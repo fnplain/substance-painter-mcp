@@ -41,7 +41,8 @@ class Surface:
         self.diag = mesh.diag
         self.P = np.vstack([a.P for a in atlases.values()]).astype(np.float64)
         self.N = np.vstack([a.NRM for a in atlases.values()]).astype(np.float64)
-        self.tree = cKDTree(self.P)
+        # 6 M texels on the jet: an unbalanced, non-compacted tree builds in half the time
+        self.tree = cKDTree(self.P, balanced_tree=False, compact_nodes=False)
         self.texel = float(np.median([a.tex_med for a in atlases.values()]))
         fe = E.feature_edges(mesh, 40.0, "any", boundary=True, respect_smoothing=True)
         self.edge_pts = F.Samples(fe, max(self.texel, 1e-4 * self.diag)).S
@@ -191,7 +192,8 @@ class _Index:
         self.own = np.concatenate([np.full(len(l.P), i) for i, l in enumerate(lines)]) if lines else np.zeros(0, int)
         self.idx = np.concatenate([np.arange(len(l.P)) for l in lines]) if lines else np.zeros(0, int)
         self.pts = np.vstack([l.P for l in lines]) if lines else np.zeros((0, 3))
-        self.tree = cKDTree(self.pts) if len(self.pts) else None
+        # rebuilt after every extension: build speed matters more than query speed here
+        self.tree = cKDTree(self.pts, balanced_tree=False, compact_nodes=False) if len(self.pts) else None
 
     def others(self, p, r, me=None, me_idx=None, guard=0):
         """Samples within r of p that belong to another line, or to this line but more than
