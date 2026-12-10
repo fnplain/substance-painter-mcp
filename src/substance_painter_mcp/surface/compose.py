@@ -55,6 +55,7 @@ from .atlas import Atlas
 
 
 _TS_POOL = ThreadPoolExecutor(4)
+_CHAIN_LOCK = __import__("threading").RLock()
 
 
 class _LRU:
@@ -120,6 +121,8 @@ def _load_chains(spec, base_dir):
                         "closed": bool(c.get("closed"))})
         else:
             out.append({"points": pts, "normals": c.get("normals"), "closed": bool(c.get("closed"))})
+        if c.get("src") is not None:      # which view traced it: lets linework merge views
+            out[-1]["src"] = c["src"]
     return out
 
 
@@ -172,35 +175,55 @@ class Compiler:
         self.atlases = atlases
         self.base_dir = base_dir
         self.anchors = {}      # (anchor name, texture set) -> mask vector, filled by compile()
+        self.linework = {}     # chain source -> audit of its line work (free ends, doubles...)
         self.log = []
 
     # -- shared inputs ----------------------------------------------------------
-    def _chains(self, spec, split=True, prune=0.0):
-        """Loaded chains, chords split and isolated fragments shorter than ``prune`` dropped."""
+    def _chains(self, spec, split=True, prune=0.0, repair=True):
+        """Loaded chains, made seam-like (see linework.repair): chords split, views merged,
+        free ends closed onto lines or edges, doubles and orphans removed. The audit of the
+        result is kept in ``self.linework`` and returned by compile()."""
         from . import chains as CH
+        from . import linework as LW
 
         if isinstance(spec, str):
             path = spec if os.path.isabs(spec) else os.path.join(self.base_dir, spec)
-            key = ("chainlist", path, os.path.getmtime(path), split, prune)
+            key = ("chainlist", path, os.path.getmtime(path), split, prune, repair)
+            label = os.path.basename(path)
         else:
-            key = ("chainlist", json.dumps(spec, sort_keys=True, default=_jsonable), split, prune)
-        out = self.shared.get(key)
-        if out is None:
-            out = _load_chains(spec, self.base_dir)
-            if split:
-                out = F.split_long_chords(out)
-            if prune > 0:
-                out, dropped = CH.prune(out, prune, 0.002 * self.mesh.diag)
-                if dropped:
-                    self.log.append(f"pruned {dropped} isolated fragments shorter than {prune:g}")
-            self.shared[key] = out
+            key = ("chainlist", json.dumps(spec, sort_keys=True, default=_jsonable), split, prune, repair)
+            label = f"inline chains ({len(spec)})"
+        with _CHAIN_LOCK:
+            out = self.shared.get(key)
+            if out is None:
+                out = _load_chains(spec, self.base_dir)
+                if split:
+                    out = F.split_long_chords(out)
+                has_normals = bool(out) and all(c.get("normals") is not None and all(
+                    n is not None for n in c["normals"]) for c in out)
+                if repair and has_normals:
+                    surf = self.shared.get("linework_surface")
+                    if surf is None:
+                        surf = self.shared["linework_surface"] = LW.Surface(self.mesh, self.atlases)
+                    out, report = LW.repair(out, surf)
+                    report.pop("log", None)
+                    self.shared[("linework", key)] = dict(report, chains=label)
+                elif prune > 0:
+                    out, dropped = CH.prune(out, prune, 0.002 * self.mesh.diag)
+                    if dropped:
+                        self.log.append(f"pruned {dropped} isolated fragments shorter than {prune:g}")
+                self.shared[key] = out
+            rpt = self.shared.get(("linework", key))
+            if rpt is not None:
+                self.linework[label] = rpt
         return out
 
-    def _samples(self, spec, spacing, split=True, prune=0.0):
-        key = ("chains", id(self._chains(spec, split, prune)), spacing)
+    def _samples(self, spec, spacing, split=True, prune=0.0, repair=True):
+        chains = self._chains(spec, split, prune, repair)
+        key = ("chains", id(chains), spacing)
         smp = self.shared.get(key)
         if smp is None:
-            smp = self.shared[key] = F.Samples(self._chains(spec, split, prune), spacing)
+            smp = self.shared[key] = F.Samples(chains, spacing)
         return smp
 
     def _edges(self, a, spacing):
@@ -315,13 +338,14 @@ class Compiler:
         if op == "curves":
             w = float(a.get("width", 1.5))
             smp = self._samples(a["chains"], F.curve_spacing(w, self.mesh.diag), bool(a.get("split_chords", True)),
-                                float(a.get("min_isolated", 8 * w)))
+                                float(a.get("min_isolated", 8 * w)), bool(a.get("repair", True)))
             return F.curves_v(at, dom, smp, w, float(a.get("gate_cos", 0.0)))
         if op == "rivets":
             from . import chains as CH
 
             r = float(a.get("radius", 0.25))
-            src = self._chains(a["chains"], bool(a.get("split_chords", True)), float(a.get("min_isolated", 12.0)))
+            src = self._chains(a["chains"], bool(a.get("split_chords", True)), float(a.get("min_isolated", 12.0)),
+                               bool(a.get("repair", True)))
             key = ("rivets", id(src), float(a.get("pitch", 4.0)), float(a.get("offset", 1.2)), a.get("sides", "both"))
             smp = self.shared.get(key)
             if smp is None:
@@ -444,7 +468,10 @@ class Compiler:
                 entry["coverage"][ts_name] = round(cov, 5)
             entry["seconds"] = round(time.time() - t, 2)
             res.append(entry)
-        return {"layers": res}
+        out = {"layers": res}
+        if self.linework:
+            out["linework"] = self.linework
+        return out
 
 
 def _jsonable(o):

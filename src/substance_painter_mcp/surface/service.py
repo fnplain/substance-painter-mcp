@@ -293,6 +293,16 @@ def check(session: Session, result: dict, layers=None, symmetric: bool = True) -
         if symmetric:
             r["symmetry_x"] = V.symmetry(session.atlases, L["masks"])
         out[L["name"]] = r
+    lw = result.get("linework")
+    if lw:
+        # the defects a person sees first: seams that stop in mid-air, doubled seams, crumbs
+        out["linework"] = {k: {"ok": v["audit"]["ok"], "free_ends": v["audit"]["free_ends"],
+                               "double_runs": v["audit"]["double_runs"], "orphans": v["audit"]["orphans"],
+                               "before_repair": v["before"], "extended_ends": v["extended_ends"],
+                               "merged_view_groups": v["merged_view_groups"],
+                               "look_at (free ends, world xyz)": v["audit"]["free_end_points"][:12],
+                               "look_at (doubles, world xyz)": v["audit"]["double_points"][:8]}
+                           for k, v in lw.items()}
     return out
 
 
@@ -323,4 +333,7 @@ def compile_native(session: Session, doc: dict, scene: dict, out_dir: str | None
                     e["png"] = r["masks"]
                     e["coverage"] = r["coverage"]
         plans.append(plan)
-    return {"group": doc.get("group", "Claude stack"), "layers": plans, "seconds": round(time.time() - t, 2)}
+    out = {"group": doc.get("group", "Claude stack"), "layers": plans, "seconds": round(time.time() - t, 2)}
+    if comp.linework:
+        out["self_check"] = check(session, {"layers": [], "linework": comp.linework})
+    return out
