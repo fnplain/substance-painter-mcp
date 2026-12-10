@@ -449,6 +449,14 @@ the rest is deterministic and scriptable.
   size still adds a history entry. The baked position map agrees with the engine's atlas on
   the F.3 (median error 0.1 % of the model size, the 8-bit step).
 
+* Viewport captures read screen pixels (the 3D view is a native child window; `QWidget.grab()`
+  returns a flat colour). With Painter minimised or covered they would contain whatever else
+  is on screen, and the background-colour test cannot see that when the model fills the view.
+  `grab_viewport` now refuses when the window is minimised or when `WindowFromPoint` on a grid
+  finds another window over the viewport, and waits for `project.is_busy()` to clear so a
+  grab right after a build shows computed textures. Read-back plus the offline render
+  (`painter_surface_view(mode="painter")`) needs no visible window at all.
+
 ## Researched from the 12.x documentation, not yet confirmed in a running Painter
 
 * The virtual map name `Glossiness`, and `meshMap` names `thickness`,

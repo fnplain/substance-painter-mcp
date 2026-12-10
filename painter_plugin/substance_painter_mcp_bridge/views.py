@@ -371,6 +371,64 @@ def _set_topmost(widget, on: bool) -> bool:
         return False
 
 
+def _top_hwnd(widget):
+    import ctypes
+    from ctypes import wintypes
+
+    u = ctypes.windll.user32
+    u.GetAncestor.restype = wintypes.HWND
+    u.GetAncestor.argtypes = [wintypes.HWND, ctypes.c_uint]
+    return u, u.GetAncestor(wintypes.HWND(int(widget.window().winId())), 2)
+
+
+def _minimised(widget) -> bool:
+    try:
+        u, hwnd = _top_hwnd(widget)
+        return bool(u.IsIconic(hwnd))
+    except Exception:  # noqa: BLE001 - non-Windows
+        return bool(widget.window().isMinimized())
+
+
+def _covered(widget, n: int = 9) -> float:
+    """Share of a grid of points in the widget whose topmost window is not Painter's
+    (Windows only; 0.0 where it cannot be asked). Works when the model fills the view,
+    where the background-colour test in occlusion() has nothing to look at."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        u, top = _top_hwnd(widget)
+        u.WindowFromPoint.restype = wintypes.HWND
+        u.WindowFromPoint.argtypes = [wintypes.POINT]
+        ratio = widget.devicePixelRatioF()
+        g = widget.mapToGlobal(widget.rect().topLeft())
+        bad = total = 0
+        for iy in range(n):
+            for ix in range(n):
+                x = (g.x() + (ix + 0.5) * widget.width() / n) * ratio
+                y = (g.y() + (iy + 0.5) * widget.height() / n) * ratio
+                h = u.WindowFromPoint(wintypes.POINT(int(x), int(y)))
+                total += 1
+                bad += int(not h or u.GetAncestor(h, 2) != top)
+        return bad / max(total, 1)
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def _wait_idle(max_s: float = 20.0) -> None:
+    """Let Painter finish computing textures, so a grab right after a build shows them."""
+    import substance_painter.project as project
+
+    end = time.time() + max_s
+    while time.time() < end:
+        try:
+            if not project.is_busy():
+                return
+        except Exception:  # noqa: BLE001
+            return
+        native.pump(150)
+
+
 def occlusion(img, ids, step: int = 4) -> float:
     """Share of 'empty' pixels (no mesh in the id buffer) that are not
     viewport background: high means another window covered the viewport."""
@@ -412,15 +470,22 @@ def grab_viewport(view: dict, settle_ms: float = 700):
     cam.rotation = [view["pitch"], view["yaw"], 0.0]
     c, f = view["center"], view["fwd"]
     cam.position = [c[k] - f[k] * view["depth"] for k in range(3)]
+    if _minimised(v):
+        raise ViewError("Painter's window is minimised, so the viewport is not drawn")
     _set_topmost(v, True)
     try:
         v.update()
         native.pump(settle_ms)
+        _wait_idle()
         v.update()
         native.pump(120)
         s = v.screen()
         g = v.mapToGlobal(v.rect().topLeft())
         sg = s.geometry()
+        covered = _covered(v)
+        if covered:
+            # the grab reads screen pixels: never return another application's window
+            raise ViewError(f"another window covers {covered:.0%} of Painter's viewport")
         pm = s.grabWindow(0, g.x() - sg.x(), g.y() - sg.y(), v.width(), v.height())
     finally:
         _set_topmost(v, False)

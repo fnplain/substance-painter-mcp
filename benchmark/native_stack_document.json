@@ -199,7 +199,7 @@
     "mul": [
      {
       "edge_wear": {
-       "level": 0.55,
+       "level": 0.35,
        "contrast": 0.6,
        "grunge": 0.5,
        "seed": 3
@@ -210,6 +210,23 @@
        "Landing Gear Open",
        "Hardpoints"
       ]
+     },
+     {
+      "invert": {
+       "halfspace": {
+        "origin": [
+         0,
+         0,
+         740.5
+        ],
+        "normal": [
+         0,
+         0,
+         1
+        ],
+        "feather": 6
+       }
+      }
      }
     ]
    }
