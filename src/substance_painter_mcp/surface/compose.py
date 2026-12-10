@@ -174,6 +174,7 @@ class Compiler:
         self.mesh = mesh
         self.atlases = atlases
         self.base_dir = base_dir
+        self.adjusted: dict = {}
         self.anchors = {}      # (anchor name, texture set) -> mask vector, filled by compile()
         self.linework = {}     # chain source -> audit of its line work (free ends, doubles...)
         self.log = []
@@ -369,7 +370,14 @@ class Compiler:
             if smp is None:
                 pts = CH.rivets(src, key[2], key[3], key[4])
                 smp = self.shared[key] = F.Samples(pts, F.curve_spacing(2 * r, self.mesh.diag))
-            return F.curves_v(at, dom, smp, 2 * r, float(a.get("gate_cos", 0.3)))
+            # a dot under ~2.5 texels across flickers, drops out at distance and breaks at UV
+            # seams (measured on a real read-back): never paint one smaller than that
+            d = max(2 * r, float(a.get("min_texels", 2.5)) * float(at.tex_med))
+            if d > 2 * r + 1e-9:
+                self.adjusted.setdefault("rivets", {})[at.material if hasattr(at, "material") else "?"] = {
+                    "asked_diameter": round(2 * r, 3), "painted_diameter": round(d, 3),
+                    "why": "smaller than 2.5 texels at this resolution"}
+            return F.curves_v(at, dom, smp, d, float(a.get("gate_cos", 0.3)))
         if op == "band":
             r = float(a["radius"])
             smp = self._samples(a["chains"], F.band_spacing(r, self.mesh.diag), bool(a.get("split_chords", True)))
@@ -492,6 +500,8 @@ class Compiler:
         out = {"layers": res}
         if self.linework:
             out["linework"] = self.linework
+        if self.adjusted:
+            out["adjusted"] = self.adjusted
         return out
 
 

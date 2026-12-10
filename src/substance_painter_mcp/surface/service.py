@@ -544,4 +544,6 @@ def compile_native(session: Session, doc: dict, scene: dict, out_dir: str | None
         out["notes"] = notes
     if comp.linework:
         out["self_check"] = check(session, {"layers": [], "linework": comp.linework})
+    if comp.adjusted:
+        out.setdefault("notes", []).append({"adjusted": comp.adjusted})
     return out

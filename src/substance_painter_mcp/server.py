@@ -1555,6 +1555,8 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
                                "layers": [{"name": L["name"], "coverage": L["coverage"],
                                            "cached": L.get("cached", False)} for L in res["layers"]],
                                "self_check": checks}
+    if res.get("adjusted"):
+        summary["adjusted"] = res["adjusted"]
     if apply:
         applied, err = _call_raw("surface.apply", {"layers": res["layers"]}, timeout=600)
         if applied is None:
