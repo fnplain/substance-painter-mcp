@@ -174,7 +174,7 @@ def check(session: Session, result: dict, layers=None, symmetric: bool = True) -
         if not L["masks"] or all(c >= 0.999 for c in L["coverage"].values()):
             continue
         r = {"parts_touched (area share)": V.parts_touched(session.atlases, L["masks"], session.mesh),
-             "seams": V.seams(session.mesh, L["masks"])}
+             "seams": V.seams(session.mesh, L["masks"], atlases=session.atlases)}
         if symmetric:
             r["symmetry_x"] = V.symmetry(session.atlases, L["masks"])
         out[L["name"]] = r

@@ -216,7 +216,7 @@ class Atlas:
         b = self.bary_img.reshape(-1, 3)[self.vflat].astype(np.float64)
         Vt = m.V[m.F_v[t]]                                  # (N,3,3)
         self.P = np.einsum("nkc,nk->nc", Vt, b).astype(np.float32)
-        Nt = m.tri_nrm()[t]
+        Nt = m.paint_normals()[t]
         n = np.einsum("nkc,nk->nc", Nt, b)
         n /= np.maximum(np.linalg.norm(n, axis=-1, keepdims=True), 1e-9)
         self.NRM = n.astype(np.float32)

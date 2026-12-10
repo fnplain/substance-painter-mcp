@@ -61,43 +61,78 @@ def seam_edges(mesh: Mesh, weld: float | None = None):
     return mesh._seams
 
 
-def seams(mesh: Mesh, masks: dict[str, str], samples: int = 5, inset: float = 0.25, res: int = 2048,
-          threshold: float = 0.5, max_crease: float = 50.0):
+def seams(mesh: Mesh, masks: dict[str, str], samples: int = 5, inset: float = 0.25, res: int | None = None,
+          threshold: float = 0.5, max_crease: float = 50.0, atlases: dict | None = None):
     """Sample each UV-seam edge from both sides (``inset`` texels inside each triangle).
     Seams on creases sharper than ``max_crease`` degrees are skipped: paint may legitimately
-    stop at a hard edge (e.g. a wing's top skin line does not wrap onto the bottom skin)."""
+    stop at a hard edge (e.g. a wing's top skin line does not wrap onto the bottom skin).
+
+    With ``atlases``, samples whose texel shows a different 3D point than the seam point
+    (UV islands thinner than a texel, very dense meshes) are not judged: the texture cannot
+    resolve that spot at this resolution. They are counted as ``unresolved_seam_edges``."""
+    from .atlas import face_tiles
+
     imgs = {k: _load(v) for k, v in masks.items()}
     f0, f1, uv0, uv1, p = seam_edges(mesh)
     flat = np.einsum("ij,ij->i", mesh.F_normal[f0], mesh.F_normal[f1]) > np.cos(np.radians(max_crease))
     f0, f1, uv0, uv1, p = f0[flat], f1[flat], uv0[flat], uv1[flat], p[flat]
     t = (np.arange(samples) + 0.5) / samples
-    vals = []
+    P3 = p[:, None, 0] + (p[:, None, 1] - p[:, None, 0]) * t[None, :, None]           # (E,S,3)
+    ftile = face_tiles(mesh)
+    # which mask image (and UV shift) serves each face: by material, UDIM tile when keyed so
+    targets = []
+    for name, img in imgs.items():
+        at = (atlases or {}).get(name)
+        mat = at.material if at is not None else name.rsplit(".", 1)[0] if name not in mesh.materials else name
+        if mat not in mesh.materials:
+            continue
+        tile = at.tile if at is not None else None
+        if tile is None and name != mat:
+            u = int(name.rsplit(".", 1)[1]) - 1001
+            tile = (u % 10, u // 10)
+        targets.append((name, img, mesh.mat_id(mat), tile, at))
+    vals, ok = [], np.ones((len(f0), samples), bool)
     for f, uv in ((f0, uv0), (f1, uv1)):
         pts = uv[:, None, 0] + (uv[:, None, 1] - uv[:, None, 0]) * t[None, :, None]     # (E,S,2)
         c = mesh.tri_uv[f].mean(1)[:, None, :]
         d = c - pts
         d /= np.maximum(np.linalg.norm(d, axis=2, keepdims=True), 1e-12)
-        pts = pts + d * (inset / res)
         v = np.zeros(pts.shape[:2], np.float32)
         mats = mesh.F_mat[f]
-        for name, img in imgs.items():
-            sel = mats == mesh.mat_id(name)
-            if sel.any():
-                v[sel] = _bilinear(img, pts[sel].reshape(-1, 2)).reshape(-1, samples)
+        for name, img, mid, tile, at in targets:
+            sel = mats == mid
+            if tile is not None:
+                sel &= (ftile[f, 0] == tile[0]) & (ftile[f, 1] == tile[1])
+            if not sel.any():
+                continue
+            R = img.shape[1]
+            q = pts[sel] + d[sel] * (inset / (res or R))
+            q = q - np.floor(mesh.tri_uv[f[sel]].mean(1))[:, None, :]           # wrap into the 0..1 tile
+            v[sel] = _bilinear(img, q.reshape(-1, 2)).reshape(-1, samples)
+            if at is not None:
+                x = np.clip((q[..., 0] * R).astype(int), 0, R - 1)
+                y = np.clip(((1 - q[..., 1]) * R).astype(int), 0, R - 1)
+                pos = at.pos[y, x]
+                tex = at.texel[y, x]
+                far = ~(np.linalg.norm(pos - P3[sel], axis=-1) <= 2.0 * np.minimum(tex, 1e30))
+                ok[sel] &= ~far
         vals.append(v)
-    diff = np.abs(vals[0] - vals[1])
+    diff = np.abs(vals[0] - vals[1]) * ok
     worst = diff.max(1)
     badi = np.nonzero(worst > threshold)[0]
     badi = badi[np.argsort(-worst[badi])]
+    nd = max(0, 3 - int(np.floor(np.log10(max(mesh.diag, 1e-12)))))
     rows = []
     for e in badi[:15]:
         j = int(diff[e].argmax())
-        pos = p[e, 0] + (p[e, 1] - p[e, 0]) * t[j]
-        rows.append({"pos": np.round(pos, 1).tolist(), "diff": round(float(worst[e]), 2),
+        rows.append({"pos": np.round(P3[e, j], nd).tolist(), "diff": round(float(worst[e]), 2),
                      "parts": sorted({mesh.parts[mesh.F_part[f0[e]]], mesh.parts[mesh.F_part[f1[e]]]})})
-    painted = (np.maximum(vals[0], vals[1]).max(1) > threshold).sum()
-    return {"seam_edges": int(len(f0)), "painted_seam_edges": int(painted), "breaks": int(len(badi)),
-            "worst": rows}
+    painted = (np.maximum(vals[0], vals[1]).max(1) > threshold)
+    out = {"seam_edges": int(len(f0)), "painted_seam_edges": int(painted.sum()), "breaks": int(len(badi)),
+           "worst": rows}
+    if atlases is not None:
+        out["unresolved_seam_edges"] = int((painted & ~ok.all(1)).sum())
+    return out
 
 
 def symmetry(atlases: dict[str, Atlas], masks: dict[str, str], axis: int = 0, threshold: float = 0.5,

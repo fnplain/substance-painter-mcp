@@ -39,6 +39,55 @@ class Mesh:
             return np.repeat(self.F_normal[:, None, :], 3, axis=1)
         return self.N[self.F_n]
 
+    def paint_normals(self, crease: float = 50.0) -> np.ndarray:
+        """Per-corner normals (F,3,3) for painting, continuous across UV seams.
+
+        Many assets split their shading normals wherever the UVs split (a side effect of
+        exporting for normal-map baking), so a "facing" mask built on them breaks at every
+        UV seam. Here each corner averages the shading normals of all corners at the same
+        welded position whose face is within ``crease`` degrees of its own face, or whose
+        shading normal already agrees with its own. Real hard edges (sharper than ``crease``
+        and split by the artist) stay hard. Cached."""
+        key = ("_pn", crease)
+        if getattr(self, "_pn_key", None) == key:
+            return self._pn
+        tn = self.tri_nrm().reshape(-1, 3)
+        nf = len(self.F_v)
+        if nf == 0:
+            return tn.reshape(-1, 3, 3)
+        wkey = np.round(self.V / self.weld_tol()).astype(np.int64)
+        _, wid = np.unique(wkey, axis=0, return_inverse=True)
+        w = wid.reshape(-1)[self.F_v.reshape(-1)]                 # welded vertex per corner
+        fc = np.repeat(np.arange(nf), 3)
+        order = np.argsort(w, kind="stable")
+        ws = w[order]
+        start = np.nonzero(np.r_[True, ws[1:] != ws[:-1]])[0]
+        size = np.diff(np.r_[start, len(ws)])
+        size = np.minimum(size, 64)                               # pathological poles: cap pairs
+        g = np.repeat(np.arange(len(start)), size * size)
+        k = np.arange(int((size * size).sum())) - np.repeat(np.cumsum(size * size) - size * size, size * size)
+        sz = np.repeat(size, size * size)
+        a = order[start[g] + k // sz]
+        b = order[start[g] + k % sz]
+        fa, fb = self.F_normal[fc[a]], self.F_normal[fc[b]]
+        link = (np.einsum("ij,ij->i", fa, fb) > np.cos(np.radians(crease))) | \
+               (np.einsum("ij,ij->i", tn[a], tn[b]) > 0.999)
+        # smoothing groups = connected components of linked corners around each vertex, so the
+        # two faces of any smooth edge always end up with the same normal there
+        from scipy.sparse import coo_matrix
+        from scipy.sparse.csgraph import connected_components
+
+        n = len(tn)
+        G = coo_matrix((np.ones(int(link.sum()), np.int8), (a[link], b[link])), shape=(n, n))
+        _, lab = connected_components(G, directed=False)
+        acc = np.zeros((lab.max() + 1, 3))
+        np.add.at(acc, lab, tn)
+        acc = acc[lab]
+        nrm = np.linalg.norm(acc, axis=1, keepdims=True)
+        out = np.where(nrm > 1e-9, acc / np.maximum(nrm, 1e-12), tn)
+        self._pn, self._pn_key = out.reshape(-1, 3, 3), key
+        return self._pn
+
     def part_id(self, name: str) -> int:
         return self.parts.index(name)
 
