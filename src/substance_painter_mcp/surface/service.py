@@ -84,16 +84,83 @@ class Session:
         return {"view_id": vid, "image": path, "camera": cam.describe(),
                 "how_to_point": "give pixel coordinates [x, y] measured on this image (top-left origin)"}
 
-    def pick(self, view_id, points):
+    def pick(self, view_id, points, ref_id=None):
+        """3D surface info under points of a view image, or of a registered reference image
+        (``ref_id``: points measured on the reference picture itself)."""
         self.need()
+        if ref_id:
+            cam, gb, pts = self._ref_points(ref_id, points)
+            return R.pick_many(self.mesh, cam, gb, pts, annotated=False)
         cam, gb = self.views[view_id]
         return R.pick_many(self.mesh, cam, gb, points, annotated=True)
 
-    def trace(self, view_id, points, closed=False, step_px=1.0):
+    # -- references ---------------------------------------------------------------
+    def reference(self, image, view="top", mode="similarity", fit=None, hide_parts=(), px=1100,
+                  ref_id=None, orientations=None):
+        """Register a reference picture (blueprint, photo, render) to a view of the model by
+        silhouette. Returns the fit quality and an overlay image to check it. Afterwards,
+        points measured on the reference can be picked/traced (``ref_id``), and masks can
+        take values straight from the reference ({"reference": {...}})."""
+        from PIL import Image
+
+        from . import register as G
+
+        self.need()
+        im = np.asarray(Image.open(image))
+        if im.ndim == 3 and im.shape[2] == 4 and (im[..., 3] > 250).all():
+            im = im[..., :3]
+        cam = R.Camera.preset(self.mesh, view, px=px, fit=fit)
+        gb = R.rasterize(self.mesh, cam, hide_parts=tuple(hide_parts or ()))
+        reg = G.register(G.silhouette(im), gb.mask, mode=mode, orientations=orientations)
+        self.n += 1
+        rid = ref_id or f"r{self.n}"
+        self.views[rid] = (cam, gb)
+        self.shared_cache.setdefault("refs", {})[rid] = {"cam": cam, "depth": np.where(gb.mask, gb.depth, np.nan),
+                                                         "image": im, "A": reg["A"]}
+        for k in [k for k in self.shared_cache if isinstance(k, tuple) and k[:2] == ("refvals", rid)]:
+            del self.shared_cache[k]
+        # overlay: model (clay) and the registered reference half and half, with the grid
+        base = R.shade(self.mesh, gb, None, mode="clay")
+        base = np.asarray(base, np.float32)
+        base = base / 255.0 if base.max() > 1.5 else base
+        w = G.warp_image(im[..., :3] if im.ndim == 3 else im, reg["A"], gb.mask.shape)
+        if w.shape[2] == 1:
+            w = np.repeat(w, 3, 2)
+        ok = ~np.isnan(w[..., 0])
+        over = base.copy()
+        over[ok] = 0.45 * base[ok] + 0.55 * w[ok]
+        over = (np.clip(over, 0, 1) * 255 + 0.5).astype(np.uint8)
+        img = R.annotate(over, self.mesh, cam, gb, grid=True, labels=False)
+        path = os.path.join(tempfile.gettempdir(), "substance_painter_mcp_surface", f"reference_{rid}.jpg")
+        R.save(img, path)
+        q = {k: v for k, v in reg.items() if k != "A"}
+        q["ref_px_to_view_px"] = np.round(reg["A"][:2], 5).tolist()
+        verdict = ("good" if reg["iou"] > 0.9 else "usable, check the overlay" if reg["iou"] > 0.8
+                   else "poor: crop the reference to one view, or pass orientations")
+        return {"ref_id": rid, "view": view, "fit": q, "verdict": verdict, "overlay": path,
+                "how_to_use": ("measure points on the ORIGINAL reference image: pick(ref_id=..), "
+                               "trace {'ref_id':..,'points':..}; or paint from it with mask "
+                               "{'reference': {'ref_id':.., 'mode': 'color'|'dark_lines'|'luma', 'color': '#rrggbb'}}")}
+
+    def _ref_points(self, ref_id, points):
+        from . import register as G
+
+        ref = self.shared_cache.get("refs", {}).get(ref_id)
+        if ref is None:
+            raise KeyError(f"unknown ref_id {ref_id!r}")
+        cam, gb = self.views[ref_id]
+        return cam, gb, G.apply(ref["A"], points).tolist()
+
+    def trace(self, view_id, points, closed=False, step_px=1.0, ref_id=None):
         """Polyline drawn on a view image -> 3D surface polyline (points + normals).
         Splits where the line leaves the model or jumps in depth (crosses onto another part
         far behind)."""
-        cam, gb = self.views[view_id]
+        annotated = True
+        if ref_id:
+            cam, gb, points = self._ref_points(ref_id, points)
+            annotated = False
+        else:
+            cam, gb = self.views[view_id]
         P = np.asarray(points, float)
         if closed:
             P = np.vstack([P, P[:1]])
@@ -101,7 +168,7 @@ class Session:
         for a, b in zip(P[:-1], P[1:]):
             n = max(1, int(np.ceil(np.linalg.norm(b - a) / step_px)))
             dense += [a + (b - a) * (k / n) for k in range(1, n + 1)]
-        hits = R.pick_many(self.mesh, cam, gb, dense, annotated=True)
+        hits = R.pick_many(self.mesh, cam, gb, dense, annotated=annotated)
         px_world = 1.0 / cam.scale
         runs, cur, last = [], [], None
         for h in hits:
@@ -131,9 +198,13 @@ class Session:
                 tr = v.pop("trace")
                 chains = []
                 for s in (tr if isinstance(tr, list) else [tr]):
-                    chains += self.trace(s["view_id"], s["points"], bool(s.get("closed")))
+                    chains += self.trace(s.get("view_id"), s["points"], bool(s.get("closed")),
+                                         ref_id=s.get("ref_id"))
                 v["chains"] = chains
                 out[k] = v
+            elif k == "reference" and isinstance(v, dict):
+                v = dict(v)
+                out["project"] = {"ref": v.pop("ref_id", v.pop("ref", None)), **v}
             else:
                 out[k] = self._resolve(v)
         return out

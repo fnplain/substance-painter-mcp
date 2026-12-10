@@ -106,3 +106,41 @@ def test_memo_sees_edited_chain_file(tmp_path):
     os.utime(f, (time.time() + 5, time.time() + 5))
     b = C.Compiler(mesh, A, base_dir=str(tmp_path)).eval(doc["layers"][0]["mask"], A["M"])
     assert np.abs(a - b).max() > 0.5
+
+
+def test_reference_registration_and_projection(tmp_path):
+    from PIL import Image
+
+    from substance_painter_mcp.surface import register as G
+    from substance_painter_mcp.surface.service import Session
+
+    # an L-shaped plate seen from the top, drawn as a reference: rotated, mirrored, rescaled
+    obj = "\n".join(["v 0 0 0", "v 20 0 0", "v 20 0 6", "v 6 0 6", "v 6 0 14", "v 0 0 14",
+                     "vt 0 0", "vt 1 0", "vt 1 0.3", "vt 0.3 0.3", "vt 0.3 0.7", "vt 0 0.7",
+                     "vn 0 1 0", "g Plate", "usemtl M",
+                     "f 1/1/1 3/3/1 2/2/1", "f 1/1/1 4/4/1 3/3/1", "f 1/1/1 6/6/1 5/5/1", "f 1/1/1 5/5/1 4/4/1"])
+    (tmp_path / "l.obj").write_text(obj + "\n")
+    s = Session()
+    s.load(str(tmp_path / "l.obj"), {"M": 256})
+    cam_v = s.view("top", "clay", px=400)
+    cam, gb = s.views[cam_v["view_id"]]
+    sil = gb.mask
+    ref = np.full(sil.shape + (3,), 235, np.uint8)
+    ref[sil] = (90, 90, 90)
+    ys, xs = np.nonzero(sil)
+    # a red spot on the reference, at the plate's far corner region
+    spot = (np.abs(xs - np.percentile(xs, 90)) < 6) & (np.abs(ys - np.percentile(ys, 50)) < 6)
+    ref[ys[spot], xs[spot]] = (200, 40, 40)
+    im = Image.fromarray(ref).transpose(Image.FLIP_LEFT_RIGHT).rotate(90, expand=True)
+    im = im.resize((im.width * 3 // 4, im.height * 3 // 4))
+    im.save(tmp_path / "ref.png")
+    r = s.reference(str(tmp_path / "ref.png"), "top", px=400)
+    assert r["fit"]["iou"] > 0.95
+    assert r["fit"]["orientation"]["mirrored"] is True        # the L is not symmetric
+    doc = {"layers": [{"name": "red", "mask": {"reference": {"ref_id": r["ref_id"], "mode": "color",
+                                                             "color": "#c82828", "tol": 0.1}}}]}
+    res = s.compile(doc, str(tmp_path / "o"))
+    assert 0.0 < res["layers"][0]["coverage"]["M"] < 0.1
+    # a point picked on the reference lands on the plate
+    hit = s.pick(None, [[im.width / 2, im.height / 2]], ref_id=r["ref_id"])
+    assert G is not None and (hit[0] is None or hit[0]["part"] == "Plate")

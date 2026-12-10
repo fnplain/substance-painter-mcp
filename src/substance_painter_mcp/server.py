@@ -1210,14 +1210,53 @@ def painter_surface_view(view: str = "top", mode: str = "parts", fit_json: str |
 
 
 @mcp.tool()
-def painter_surface_pick(view_id: str, points_json: str | list[Any]) -> str:
+def painter_surface_pick(view_id: str, points_json: str | list[Any], ref_id: str | None = None) -> str:
     """3D surface info (world position, normal, part, texture set, uv) under pixels
-    [[x, y], ...] of a painter_surface_view image."""
+    [[x, y], ...] of a painter_surface_view image, or (with ref_id) under pixels of a
+    reference picture registered with painter_surface_reference."""
     try:
         pts = _json_arg(points_json, "points_json")
-        return json.dumps(_surface().pick(view_id, pts), indent=2, default=str)
+        return json.dumps(_surface().pick(view_id, pts, ref_id=ref_id), indent=2, default=str)
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"error": str(exc)})
+
+
+@mcp.tool()
+def painter_surface_reference(image_path: str, view: str = "top", mode: str = "similarity",
+                              fit_json: str | list[Any] | None = None,
+                              hide_parts_json: str | list[Any] | None = None) -> list:
+    """REGISTER a reference picture (blueprint, photo or render of the real thing, on a plain
+    background) to a view of the model, automatically, by silhouette. No point pairs needed;
+    a rotated or mirrored reference is detected (a left/right symmetric shape cannot tell
+    mirroring apart: check the returned mirror_ambiguous).
+
+    Returns ref_id, fit quality (silhouette IoU, boundary error in px, mismatch_fraction =
+    share of outline that disagrees, e.g. stores or a different wing sweep, which the robust
+    fit ignores) and an overlay image (model + reference with the world grid) to check it.
+
+    Then:
+      * measure points on the ORIGINAL reference image: painter_surface_pick(ref_id=...),
+        or "trace": [{"ref_id": "r1", "points": [[x, y], ...]}] in curves/band masks;
+      * paint straight from the reference: {"reference": {"ref_id": "r1", "mode": "color",
+        "color": "#c83a3a", "tol": 0.15}} (colour key, e.g. roundels, walkways),
+        "mode": "dark_lines" (panel lines / outlines, "width_px": 2.5) or "luma".
+        Values land only on texels that view sees (depth tested), so combine with "levels".
+
+    Args:
+        view: the model view the picture shows (top, bottom, left, right, front, back).
+        mode: similarity (uniform scale, default) or affine (non-uniform, e.g. squashed scans).
+    """
+    try:
+        fit = _json_arg(fit_json, "fit_json")
+        hide = _json_arg(hide_parts_json, "hide_parts_json") or []
+        r = _surface().reference(image_path, view, mode, fit, hide)
+    except Exception as exc:  # noqa: BLE001
+        return [json.dumps({"error": str(exc)})]
+    out: list = [json.dumps({k: v for k, v in r.items() if k != "overlay"}, indent=2, default=str)]
+    img = _image(r["overlay"])
+    if img is not None:
+        out.append(img)
+    return out
 
 
 @mcp.tool()
@@ -1241,7 +1280,10 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
       {"noise": {"scale": 20, "octaves": 4, "seed": 0, "stretch": [1,1,1]}}  (seamless 3D)
       {"curves": {"chains": [{"points": [[x,y,z],..], "closed": false}], "width": 1.5}}
       {"curves": {"trace": [{"view_id": "s1", "points": [[px,py],..], "closed": false}], "width": 1.5}}
-          (lines drawn on a painter_surface_view image, projected onto the surface)
+          (lines drawn on a painter_surface_view image, projected onto the surface;
+           or {"ref_id": "r1", "points": ..} measured on a registered reference picture)
+      {"reference": {"ref_id": "r1", "mode": "color|dark_lines|luma", "color": "#rrggbb", "tol": 0.15}}
+          (values taken from a reference picture registered with painter_surface_reference)
       {"band": {...same as curves..., "radius": 4, "power": 1}}  (soft falloff around lines)
       {"edges": {"kind": "convex|concave", "min_angle": 40, "radius": 2, "power": 1.5}}  (wear, dirt)
       {"disc": {"center", "radius", "normal"}}   {"text": {"text", "center", "right", "up", "height"}}
