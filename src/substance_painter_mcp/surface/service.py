@@ -123,6 +123,9 @@ class Session:
                         self.baked_health.setdefault("world_space_normals", {})[key] = self._normal_check(at, v)
                     if name == "position" and v.ndim == 2:
                         got.setdefault("_position_check", {})[key] = self._position_check(at, v)
+                    if name == "ambient_occlusion" and not self.baked_health["ambient_occlusion"][key]["agrees"]:
+                        at.cache.pop(("baked", name), None)   # do not feed a broken bake to the engine
+                        continue
                     at.cache[("baked", name)] = np.ascontiguousarray(v, np.float32)
                     at.cache["baked_stamp"] = at.cache.get("baked_stamp", 0) + 1
                     baked = True
@@ -130,6 +133,8 @@ class Session:
         out = {"maps": got}
         if self.baked_health.get("world_space_normals"):
             out["baked_normals_vs_smooth"] = self.baked_health["world_space_normals"]
+        if self.baked_health.get("ambient_occlusion"):
+            out["baked_occlusion_seams"] = self.baked_health["ambient_occlusion"]
         if check:
             out["atlas_vs_painter_position"] = check
         if baked:
