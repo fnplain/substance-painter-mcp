@@ -206,6 +206,15 @@ def decal(at: Atlas, image, center, right, up, size, max_angle: float = 70.0, tw
     img = np.asarray(image, np.float32)
     if img.ndim == 2:
         img = img[..., None]
+    # prefilter: shrink the source to ~2 samples per texel it lands on, so small text and
+    # logos are area-averaged instead of aliased (bilinear alone skips source pixels)
+    ts_med = float(np.median(at.texel[at.inside])) if at.inside.any() else 1.0
+    want_w = int(max(8, 2.0 * size[0] / ts_med))
+    if img.shape[1] > want_w * 1.5:
+        from PIL import Image as _I
+        want_h = max(8, int(round(img.shape[0] * want_w / img.shape[1])))
+        img = np.stack([np.asarray(_I.fromarray(img[..., c]).resize((want_w, want_h), _I.LANCZOS), np.float32)
+                        for c in range(img.shape[2])], -1)
     H, W = img.shape[:2]
     r = np.asarray(right, np.float64)
     r /= np.linalg.norm(r)

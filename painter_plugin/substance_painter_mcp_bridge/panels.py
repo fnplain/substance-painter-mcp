@@ -91,9 +91,15 @@ def _offsets(v) -> list[float]:
 # ---------------------------------------------------------------------------
 
 
+def _srgb_to_linear(v: float) -> float:
+    return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+
+
 def _hex(c: str):
+    """'#rrggbb' -> Painter colour. Painter's layerstack Color takes the sRGB values directly
+    (checked in the viewport: converting to linear first made every fill far too dark)."""
     c = c.lstrip("#")
-    return ls.Color(int(c[0:2], 16) / 255, int(c[2:4], 16) / 255, int(c[4:6], 16) / 255)
+    return ls.Color(*[int(c[i:i + 2], 16) / 255 for i in (0, 2, 4)])
 
 
 _CHANNELS = {
