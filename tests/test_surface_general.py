@@ -144,3 +144,17 @@ def test_reference_registration_and_projection(tmp_path):
     # a point picked on the reference lands on the plate
     hit = s.pick(None, [[im.width / 2, im.height / 2]], ref_id=r["ref_id"])
     assert G is not None and (hit[0] is None or hit[0]["part"] == "Plate")
+
+
+def test_line_centrelines_close_junctions():
+    from substance_painter_mcp.surface import register as G
+
+    strength = np.zeros((60, 90), np.float32)
+    strength[28:31, 8:82] = 1.0          # a horizontal line
+    strength[8:52, 43:46] = 1.0          # crossing it
+    inside = np.ones_like(strength, bool)
+    paths = G.line_centrelines(strength, inside, threshold=0.4, min_len_px=5, edge_margin_px=1, smooth_px=0)
+    assert len(paths) == 4
+    ends = np.vstack([p[[0, -1]] for p in paths])
+    centre = ends[np.linalg.norm(ends - [44.5, 29.5], axis=1) < 3]
+    assert len(centre) == 4 and np.ptp(centre, axis=0).max() < 1e-6   # all four meet at one point

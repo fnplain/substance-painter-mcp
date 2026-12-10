@@ -79,3 +79,11 @@ error 2 px, 1.5 s, with the external tanks reported as mismatch. Afterwards:
 * paint from it: `{"reference": {"ref_id", "mode": "color"|"dark_lines"|"luma"}}` projects
   the picture onto every texel the view sees (depth tested), e.g. a colour-keyed roundel or
   the reference's own panel lines as a first draft or a check.
+* extract its lines as clean 3D chains (`painter_surface_reference_lines`): dark-line
+  strength, thinned to 1-px centrelines with T/X junctions closed, simplified, lifted onto
+  the surface; paint at any constant world width. F.3 top + bottom: 480 chains in 0.7 s.
+  They follow the reference, so where the reference and the model's own relief disagree
+  (about half the lines on the F.3, whose interior layout differs from the WT renders by up
+  to 60 cm) the hand-traced model positions remain the better choice; use them as a first
+  draft for meshes without relief, and as a check.
+

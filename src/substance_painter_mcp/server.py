@@ -1260,6 +1260,33 @@ def painter_surface_reference(image_path: str, view: str = "top", mode: str = "s
 
 
 @mcp.tool()
+def painter_surface_reference_lines(ref_id: str, threshold: float = 0.25, width_px: float = 2.5,
+                                    min_len_px: float = 12) -> list:
+    """EXTRACT the panel lines / outlines of a registered reference picture as clean 3D chains.
+
+    Dark lines of the picture -> 1-px centrelines (T and X junctions closed, simplified) ->
+    lifted onto the model surface through the registered view. Returns a chains JSON path:
+    paint it at any constant world width with {"curves": {"chains": <path>, "width": 1.5}},
+    or load, prune and edit it first. The preview shows the centrelines (red) on the overlay;
+    lines the reference draws where the model has different detail should be checked.
+
+    Args:
+        threshold: 0..1 line strength to keep (lower = more, fainter lines).
+        width_px: typical line width in reference pixels.
+        min_len_px: drop shorter fragments (view pixels).
+    """
+    try:
+        r = _surface().reference_lines(ref_id, threshold, width_px, min_len_px)
+    except Exception as exc:  # noqa: BLE001
+        return [json.dumps({"error": str(exc)})]
+    out: list = [json.dumps({k: v for k, v in r.items() if k != "preview"}, indent=2, default=str)]
+    img = _image(r["preview"])
+    if img is not None:
+        out.append(img)
+    return out
+
+
+@mcp.tool()
 def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = True,
                           preview_view: str | None = "three_quarter_front") -> list:
     """PAINT by description: a layer document compiled to masks and installed as fill layers.
