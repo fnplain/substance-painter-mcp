@@ -39,22 +39,69 @@ def ambient_occlusion(mesh: Mesh, atlases: dict[str, Atlas], directions: int = 3
         return _bake(mesh, atlases, directions, px, bias_px, key)
 
 
+def depth_map(mesh: Mesh, cam, budget: int = 1 << 22) -> np.ndarray:
+    """Nearest depth per pixel (inf = empty), depth-only rasterization (no G-buffer).
+    Fragments are reduced with a sort instead of ufunc.at, which is several times faster."""
+    W, H = cam.width, cam.height
+    sx, sy, sd = cam.project(mesh.V)
+    Fv = mesh.F_v
+    tx, ty, td = sx[Fv], sy[Fv], sd[Fv]
+    eps = 1e-7
+    x0 = np.maximum(np.ceil(tx.min(1) - 0.5 - eps), 0).astype(np.int64)
+    x1 = np.minimum(np.floor(tx.max(1) - 0.5 + eps), W - 1).astype(np.int64)
+    y0 = np.maximum(np.ceil(ty.min(1) - 0.5 - eps), 0).astype(np.int64)
+    y1 = np.minimum(np.floor(ty.max(1) - 0.5 + eps), H - 1).astype(np.int64)
+    area2 = (tx[:, 1] - tx[:, 0]) * (ty[:, 2] - ty[:, 0]) - (ty[:, 1] - ty[:, 0]) * (tx[:, 2] - tx[:, 0])
+    keep = (x1 >= x0) & (y1 >= y0) & (np.abs(area2) > 1e-12)
+    tx, ty, td, area2, x0, y0 = tx[keep], ty[keep], td[keep], area2[keep], x0[keep], y0[keep]
+    bw, bh = x1[keep] - x0 + 1, y1[keep] - y0 + 1
+    cnt = bw * bh
+    z = np.full(H * W, np.inf)
+    cs = np.cumsum(cnt)
+    start, n = 0, len(cnt)
+    while start < n:
+        base = cs[start - 1] if start else 0
+        stop = max(start + 1, int(np.searchsorted(cs, base + budget, side="right")))
+        kk = np.arange(start, stop)
+        c = cnt[kk]
+        k = np.repeat(kk, c)
+        off = np.arange(int(c.sum())) - np.repeat(np.cumsum(c) - c, c)
+        oy, ox = np.divmod(off, bw[k])
+        px, py = x0[k] + ox, y0[k] + oy
+        cx, cy = px + 0.5, py + 0.5
+        ax, ay = tx[k, 0], ty[k, 0]
+        inv = 1.0 / area2[k]
+        w1 = ((cx - ax) * (ty[k, 2] - ay) - (cy - ay) * (tx[k, 2] - ax)) * inv
+        w2 = ((tx[k, 1] - ax) * (cy - ay) - (ty[k, 1] - ay) * (cx - ax)) * inv
+        w0 = 1.0 - w1 - w2
+        ins = (w0 >= -1e-6) & (w1 >= -1e-6) & (w2 >= -1e-6)
+        k, pix = k[ins], (py * W + px)[ins]
+        d = w0[ins] * td[k, 0] + w1[ins] * td[k, 1] + w2[ins] * td[k, 2]
+        o = np.argsort(-d, kind="stable")          # far first: the nearest write wins
+        zc = np.full(H * W, np.inf)
+        zc[pix[o]] = d[o]
+        np.minimum(z, zc, out=z)
+        start = stop
+    return z.reshape(H, W)
+
+
 def _bake(mesh, atlases, directions, px, bias_px, key):
+    from concurrent.futures import ThreadPoolExecutor
+
     from . import render as R
 
     lo, hi = mesh.V.min(0), mesh.V.max(0)
     c, diag = (lo + hi) / 2, float(np.linalg.norm(hi - lo))
     pix_w = diag * 1.02 / px
-    acc = {}
-    for k, at in atlases.items():
-        n = at.NRM.astype(np.float64)
-        acc[k] = (at.P.astype(np.float64) + n * pix_w * 0.75, n, np.zeros(at.N), np.zeros(at.N))
-    for d in fibonacci_dirs(directions):
+    base = {k: ((at.P.astype(np.float64) + at.NRM.astype(np.float64) * pix_w * 0.75), at.NRM.astype(np.float32))
+            for k, at in atlases.items()}
+
+    def one(d):
         cam = R.Camera.ortho(-d, (0, 1, 0), c, diag * 1.02, px, px)
-        gb = R.rasterize(mesh, cam)
-        z = np.where(gb.tri >= 0, gb.depth, np.inf).astype(np.float64)
-        for k, (p, n, vis, wsum) in acc.items():
-            w = np.clip(n @ d, 0, None)
+        z = depth_map(mesh, cam)
+        out = {}
+        for k, (p, n) in base.items():
+            w = np.clip(n @ d.astype(np.float32), 0, None)
             on = np.nonzero(w > 0)[0]
             if not len(on):
                 continue
@@ -64,20 +111,27 @@ def _bake(mesh, atlases, directions, px, bias_px, key):
             wo = w[on]
             slope = np.sqrt(np.clip(1 - wo ** 2, 0, 1)) / np.maximum(wo, 0.2)
             lit = dep <= z[yi, xi] + pix_w * (bias_px + slope)
-            vis[on] += lit * wo
-            wsum[on] += wo
+            out[k] = (on, (lit * wo).astype(np.float32), wo)
+        return out
+
+    vis = {k: np.zeros(at.N, np.float32) for k, at in atlases.items()}
+    wsum = {k: np.zeros(at.N, np.float32) for k, at in atlases.items()}
+    with ThreadPoolExecutor(4) as ex:
+        for res in ex.map(one, list(fibonacci_dirs(directions))):
+            for k, (on, v, w) in res.items():
+                vis[k][on] += v
+                wsum[k][on] += w
     out = {}
     for k, at in atlases.items():
-        _, _, vis, wsum = acc[k]
-        out[k] = at.cache[key] = (vis / np.maximum(wsum, 1e-9)).astype(np.float32)
+        out[k] = at.cache[key] = (vis[k] / np.maximum(wsum[k], 1e-9)).astype(np.float32)
     return out
 
 
-def vertex_curvature(mesh: Mesh, weld: float = 1e-3) -> np.ndarray:
+def vertex_curvature(mesh: Mesh, weld: float | None = None) -> np.ndarray:
     """Signed mean curvature per (unwelded) vertex, from welded positions and face normals.
     > 0 convex (ridges, edges that chip), < 0 concave (creases where dirt collects)."""
     V = mesh.V
-    key = np.round(V / weld).astype(np.int64)
+    key = np.round(V / mesh.weld_tol(weld)).astype(np.int64)
     _, wid = np.unique(key, axis=0, return_inverse=True)
     wid = wid.reshape(-1)
     nw = wid.max() + 1
