@@ -206,9 +206,9 @@ The bridge binds to loopback only. It executes arbitrary Python inside Painter b
 | `painter_bake` / `painter_baking_status` | Bake mesh maps (async, with optional wait) |
 | `painter_layer_tree` | Read the layer stack; every node has a `uid` |
 | `painter_insert_smart_material` | Instantiate a shelf smart material |
-| `painter_insert_layer` / `painter_insert_generator` / `painter_add_mask` | Build stacks |
+| `painter_insert_layer` / `painter_insert_generator` / `painter_add_mask` | Build stacks (fill set up in the same step, instance layers) |
 | `painter_set_fill_source` / `painter_import_resource` | Assign a bitmap or flat colour to a fill layer's channel |
-| `painter_set_layer` / `painter_delete_layer` | Name, visibility, opacity, blending mode; delete |
+| `painter_delete_layer` | Delete layers or effects |
 | `painter_screenshot` | **Capture the viewport** — see the result instead of inferring it |
 | `painter_get_parameters` / `painter_set_parameters` / `painter_apply_preset` | **Tune generators** — the look-dev loop |
 | `painter_list_export_presets` / `painter_export_textures` | Export maps |
@@ -217,6 +217,19 @@ The bridge binds to loopback only. It executes arbitrary Python inside Painter b
 | `painter_bake_preflight` | Catch bake settings and UV problems that waste a bake |
 | `painter_texture_sets` / `painter_set_channel` / `painter_set_resolution` | Inspect and change texture sets and channels |
 | `painter_audit` | Tidy-up report: default names, hidden or empty layers, unused resources |
+| `painter_set_fill` | A fill layer or fill effect in one call: per-channel colours (sRGB hex), values, bitmaps, procedurals with parameters, anchors, a material, projection (UV, triplanar, planar, ...) and symmetry |
+| `painter_add_effect` | Any effect into a mask or content stack, configured: generator, filter, levels, compare mask, colour selection (ID map), anchor point, fill, paint, smart mask |
+| `painter_set_layer` | Rename, show / hide, opacity and blending per channel, mask, geometry mask (mesh parts or UV tiles), active channels, select, move, copy (also to another texture set), several layers at once |
+| `painter_find_layers` / `painter_inspect_layer` | Search every texture set by name, type, blending, resource; everything about one node |
+| `painter_stack_recipe` | A layer stack as an editable JSON recipe; re-create it on any texture set or project |
+| `painter_id_map_colors` | The distinct colours of the baked ID map, and the mesh parts each covers, for colour-selection masks |
+| `painter_display` | Environment map, colour LUT, tone mapping, shader parameters, paint-tool symmetry |
+| `painter_project_file` | Backup copy, template, mesh export, mesh reload, notes stored in the .spp |
+| `painter_assets` | Shelves, outdated resources, save smart materials / masks, import to a shelf |
+| `painter_texture_set_tools` | Active texture set, per-UDIM-tile resolution, external mesh maps |
+| `painter_bake_sets` | Bake several texture sets in a row, with linked settings |
+| `painter_wait_idle` | Wait until Painter has finished computing before a read-back or export |
+| `painter_validate` | Hand-off rules: naming, resolution, texture memory budget, required channels, layer count, nesting |
 | `painter_undo` | Undo / redo history steps |
 | `painter_history` | List recent history entries and the undo cursor |
 | `painter_list_ops` / `painter_call` / `painter_exec` | Escape hatches |

@@ -33,9 +33,11 @@ def reload_plugin() -> None:
     Order matters: ``registry`` first, since reloading it resets the op table
     that ``ops`` then repopulates on import.
     """
-    from . import marshal, ops, registry, server
+    from . import marshal, ops, projectops, registry, server, stackops
 
-    for module in (registry, marshal, ops, server):
+    # stackops / projectops register ops: reload them after the registry is emptied and
+    # before ops (which imports them at its end and rebuilds the parameter check)
+    for module in (registry, marshal, stackops, projectops, ops, server):
         importlib.reload(module)
 
     # __init__ bound these from the *previous* server module object, so rebind

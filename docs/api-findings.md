@@ -507,3 +507,35 @@ the rest is deterministic and scriptable.
   17-18. The preview (`compose.flatten`) now blends colour channels the same way.
 * Mask bitmaps land exactly on their texels: best correlation at shift (0, 0), none when V is
   flipped.
+
+## Probed on Painter 12.2.0 (read-only `dir()` probe, December 2026)
+
+* `layerstack` has every insert function (`insert_compare_mask_effect`,
+  `insert_color_selection_effect`, `instantiate`, `insert_anchor_point_effect`), the projection
+  parameter classes (`UVProjectionParams`, `TriplanarProjectionParams`, `PlanarProjectionParams`,
+  `SphericalProjectionParams`, `CylindricalProjectionParams`, `WarpProjectionParams`,
+  `UVSetToUVSetProjectionParams`, `UVTransformationParams`, `Projection3DParams`,
+  `ProjectionCullingParams`), `MirrorSymmetryParams` / `RadialSymmetryParams`, and
+  `GeometryMaskMeshParams(inclusion_list, meshes)` / `GeometryMaskUVTilesParams(inclusion_list,
+  uv_tiles)`. `SelectionType`: Content, Mask, GeometryMask, Properties.
+* There is **no move or duplicate** call in Python, and JavaScript has no `alg.layers`. The
+  bridge moves and copies layers by capturing them as a recipe, re-creating them and (for a
+  move) deleting the original. Paint strokes cannot be read, so layers with strokes are refused.
+* `textureset` also has `set_resolutions` (several sets at once). `MeshMapUsage`: AO, BentNormals,
+  Curvature, Height, ID, Normal, Opacity, Position, Thickness, WorldSpaceNormal. `ChannelType`
+  carries both the legacy and the OpenPBR names (Roughness and SpecularRoughness, Metallic and
+  BaseMetalness, Emissive and EmissionColor, ...); `stack.has_channel` tells which one a
+  project uses.
+* `resource` also has `list_layer_stack_resources` and `update_layer_stack_resource`
+  (deprecated since 0.3.4).
+* `display`: environment, colour LUT, tone mapping and the camera only.
+  `get_tone_mapping()` raises "The project is color managed" on colour-managed projects.
+* `substance_painter.js.evaluate` returns parsed data (a dict), not a JSON string as the docs say.
+  The JavaScript API has `alg.shaders` (`instances`, `parameters`, `parameter`, `setParameters`,
+  `groups`, `materials`, `updateShaderInstance`, ...), `alg.display` (environment and LUT only),
+  `alg.texturesets`, `alg.mapexport`, `alg.baking`, `alg.resources`, `alg.project`,
+  `alg.fileIO`, `alg.subprocess`, `alg.ui`, `alg.log`. Shader parameters go through `alg.shaders`.
+* The paint tools' symmetry is the main window's checkable QAction with objectName `SYMMETRY`
+  ("Enable symmetry"). Its axis settings sit in a popup (`symmetry_settings` button) with no API.
+  Exposure, environment rotation and the renderer settings are only in the Display Settings
+  panel; neither Python nor JavaScript exposes them.

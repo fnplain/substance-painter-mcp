@@ -359,23 +359,53 @@ def painter_insert_layer(
     uid: int | None = None,
     stack: str = "Substack",
     name: str | None = None,
+    texture_set: str | None = None,
+    fill_json: str | dict | None = None,
+    instance_of: int | None = None,
 ) -> str:
-    """Insert a fill, paint or group layer.
+    """Insert a fill, paint or group layer, or an instance of a layer.
 
     Args:
-        kind: "fill", "paint" or "group".
+        kind: "fill", "paint", "group" or "instance" (of instance_of: it follows every
+            edit of that layer; may sit in another texture set).
         at: "top", "above", "below" or "inside".
         uid: Target node uid, required unless at="top".
         stack: For at="inside" — "Substack", "Content" or "Mask".
         name: Name for the new layer.
+        texture_set: for at="top", which texture set (default the first).
+        fill_json: for kind="fill", set it up in the same undo step (as painter_set_fill:
+            {"channels": {"BaseColor": "#8a8f94", "Roughness": 0.35, "Metallic": 1}}).
     """
-    if kind not in {"fill", "paint", "group"}:
-        return json.dumps({"error": "kind must be one of: fill, paint, group"})
+    if kind not in {"fill", "paint", "group", "instance"}:
+        return json.dumps({"error": "kind must be one of: fill, paint, group, instance"})
     params: dict[str, Any] = {"at": at, "stack": stack}
     if uid is not None:
         params["uid"] = uid
+    if texture_set:
+        params["texture_set"] = texture_set
+    if kind == "instance":
+        if instance_of is None:
+            return json.dumps({"error": "kind=instance needs instance_of (the layer uid)"})
+        inst: dict[str, Any] = {"uid": instance_of}
+        if name:
+            inst["name"] = name
+        if at == "top" and texture_set:
+            inst["texture_set"] = texture_set
+        elif at != "top" or uid is not None:
+            inst["at"] = params
+        return _call("layers.instance", inst)
     if name:
         params["name"] = name
+    if kind == "fill" and fill_json is not None:
+        try:
+            fill = _json_arg(fill_json, "fill_json")
+        except ValueError as exc:
+            return json.dumps({"error": str(exc)})
+        if not isinstance(fill, dict):
+            return json.dumps({"error": "fill_json must be an object"})
+        calls = [{"op": "layers.insert_fill", "params": params},
+                 {"op": "fill.set", "params": {"uid": "$0.uid", **fill}}]
+        return _call("bridge.batch", {"calls": calls, "name": f"Claude: {name or 'fill'}"}, timeout=120)
     return _call(f"layers.insert_{kind}", params)
 
 
@@ -501,36 +531,77 @@ def painter_screenshot(file_path: str | None = None, max_width: int = 1600) -> l
 
 @mcp.tool()
 def painter_set_layer(
-    uid: int,
+    uid: int | None = None,
     name: str | None = None,
     visible: bool | None = None,
     opacity: float | None = None,
     blending_mode: str | None = None,
     channel: str | None = None,
+    uids_json: str | list[int] | None = None,
+    mask: str | None = None,
+    geometry_mask_json: str | dict | None = None,
+    active_channels_json: str | list[str] | None = None,
+    collapsed: bool | None = None,
+    select: bool | str | None = None,
+    move_json: str | dict | None = None,
+    copy_json: str | dict | None = None,
 ) -> str:
-    """Change a layer's name, visibility, opacity or blending mode.
+    """Edit one layer or effect (uid) or several (uids_json), as ONE undo step.
 
     Args:
-        uid: Target node.
-        name: New name.
-        visible: Show or hide.
-        opacity: 0.0-1.0.
-        blending_mode: e.g. "Normal", "Multiply", "Overlay".
-        channel: Restrict opacity/blending to one channel, e.g. "BaseColor",
-            "Roughness". Omit to apply to the whole layer.
+        name / visible: rename, show or hide.
+        opacity: 0..1; blending_mode: Normal, Multiply, Overlay, Screen, LinearDodge,
+            Subtract, Darken, Lighten, Replace, PassThrough, NormalMapCombine, ...
+            Applied to every channel (or the mask, for effects in a mask stack); give
+            channel ("BaseColor", "Roughness", ...) to change just one.
+        mask: black | white (add the mask, or set its background), remove, enable,
+            disable, invert.
+        geometry_mask_json: restrict the layer to mesh parts or UV tiles, a clean mask with
+            no pixels: {"meshes": ["Canopy", "/wheel/"]} / {"exclude_meshes": [...]} /
+            {"uv_tiles": [1001, 1002]} / null for everything. Names match loosely; /regex/.
+        active_channels_json: ["BaseColor", "Roughness"] or "all".
+        collapsed: fold or unfold a group.
+        select: select it in the Layers panel (true, or "Content" / "Mask" /
+            "GeometryMask" to pick which part); native brush strokes paint the selection.
+        move_json / copy_json: {"above": uid} | {"below": uid} | {"inside": group uid} |
+            {"top": "<texture set>"}; copy keeps the original (also to another texture
+            set). Painter's API has no move: the layer is re-created there (new uid) and
+            the old one deleted; layers with paint strokes or instances are refused.
     """
-    params: dict[str, Any] = {"uid": uid}
-    if name is not None:
-        params["name"] = name
-    if visible is not None:
-        params["visible"] = visible
-    if opacity is not None:
-        params["opacity"] = opacity
-    if blending_mode is not None:
-        params["blending_mode"] = blending_mode
-    if channel is not None:
-        params["channel"] = channel
-    return _call("layers.set", params)
+    try:
+        uids = _json_arg(uids_json, "uids_json")
+        params: dict[str, Any] = {"uids": uids if isinstance(uids, list) else [uids]} if uids else {}
+        if not params:
+            if uid is None:
+                return json.dumps({"error": "give uid or uids_json"})
+            params["uid"] = uid
+        if name is not None:
+            params["name"] = name
+        if visible is not None:
+            params["visible"] = visible
+        if opacity is not None:
+            params["opacity"] = {channel: opacity} if channel else opacity
+        if blending_mode is not None:
+            params["blending_mode"] = {channel: blending_mode} if channel else blending_mode
+        if mask is not None:
+            params["mask"] = mask
+        if geometry_mask_json is not None:
+            gm = _json_arg(geometry_mask_json, "geometry_mask_json")
+            params["geometry_mask"] = gm
+        if active_channels_json is not None:
+            ac = active_channels_json
+            params["active_channels"] = ac if ac in ("all", "*") else _json_arg(ac, "active_channels_json")
+        if collapsed is not None:
+            params["collapsed"] = collapsed
+        if select:
+            params["select"] = select
+        if move_json is not None:
+            params["move"] = _json_arg(move_json, "move_json")
+        if copy_json is not None:
+            params["copy"] = _json_arg(copy_json, "copy_json")
+    except ValueError as exc:
+        return json.dumps({"error": str(exc)})
+    return _call("layers.edit", params, timeout=120)
 
 
 # ---------------------------------------------------------------------------
@@ -1626,3 +1697,7 @@ def painter_surface_build(document_json: str | dict[str, Any], group: str = "Cla
         if plan.get(k):
             out[k] = plan[k]
     return json.dumps(out, indent=2, default=str)
+
+
+# texturing tools beyond plain wrappers (fills, effects, recipes, display, assets, ...)
+from . import tools_pro  # noqa: E402,F401

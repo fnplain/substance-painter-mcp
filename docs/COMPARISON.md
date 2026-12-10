@@ -54,25 +54,65 @@ All of them wrap Painter's Python API. None paints: MrReverso's README says so d
 | Project QA | MCP Pro | `painter_audit`: default names, hidden and empty layers, duplicate names, unused project resources. No naming-rule or budget configuration |
 | Refusing bad parameters | (none listed) | ops reject parameters they do not read, with the accepted names |
 
+## MCP Pro's 215 tools, category by category
+
+MCP Pro lists its tools by category on its product page (names given for about a third). Each
+category is matched below with the tool that covers it here. Where MCP Pro has one tool per
+setting, this server has one tool per intent with every setting as a parameter, so an LLM
+makes one call ("a rough red-brown fill, triplanar, scale 2, only on the canopy") instead of
+six.
+
+| MCP Pro category (count) | Here |
+|---|---|
+| Layer stack (25): add fill / paint / group, delete, rename, move, opacity, blending, visibility, content filters, anchor layers, instances | `painter_insert_layer` (fill set up in the same step, `kind="instance"`), `painter_set_layer` (rename, visibility, opacity and blending per channel or all, move, copy, several layers at once), `painter_add_effect`, `painter_delete_layer` |
+| Masks (10): black / white mask, mask generators, geometry mask per mesh, UDIM masks | `painter_set_layer(mask=..., geometry_mask_json=...)` (mesh parts matched loosely or by regex; UDIM numbers), `painter_add_effect` (generator, fill, levels, compare, colour selection, smart mask) |
+| Materials (15): smart materials, smart material from layers, variations, set colour, set source | `painter_insert_smart_material`, `painter_set_fill` (material, channels, parameters by UI label, presets, image inputs, anchors), `painter_assets(save_smart_material)`, `painter_stack_recipe` for variations on every texture set |
+| Channels & properties (13): add / remove channel, channel visibility, content curves, generic get / set | `painter_set_channel`, `painter_set_layer(active_channels_json)`, `painter_add_effect(kind="levels")`, `painter_inspect_layer`, `painter_get_parameters` / `painter_set_parameters`, `painter_call` |
+| Baking & mesh maps (11): bake all, AO, curvature, status, list baked, import mesh map | `painter_bake`, `painter_bake_sets` (several sets, linked settings), `painter_bake_preflight`, `painter_texture_sets` (baked maps), `painter_texture_set_tools(mesh_map)` |
+| Engine export (16): Unreal, Godot, Unity URP / HDRP, metal-rough / spec-gloss, async, custom preset | `painter_export_engine` (verified files, omitted channels listed), `painter_export_textures` (any preset or config) |
+| Texture sets & UV (10): list, info, resolution, select, UV tiles | `painter_texture_sets`, `painter_set_resolution`, `painter_texture_set_tools(active / tile_resolution)` |
+| Project & search (14): open / create / save, metadata, find layers by type or blending | project tools, `painter_project_file(metadata)`, `painter_find_layers` (name, regex, type, blending, resource, every texture set) |
+| Colour, shader & display (15): colour profile, shader, environment, exposure / tone map, renderer, MSAA | `painter_display`: environment, LUT, tone mapping, every shader parameter (`alg.shaders`). Exposure, renderer and MSAA have no API in Painter 12.2 |
+| Symmetry & selection (7) | `painter_display(painting_symmetry)` for the paint tools, fill-projection symmetry in `painter_set_fill`, `painter_set_layer(select=...)` |
+| Validation / QA (6): naming, budget, unused resources, audit | `painter_validate` (naming regex, default names, resolution range, texture-memory budget, required channels, layer count, nesting), `painter_audit` |
+| Batch & workflow (12): apply across sets, export all sets, record / replay | `painter_batch` (one undo step, dry run, rollback), `painter_stack_recipe` (capture once, apply to `"*"`), `painter_export_engine` on every set by default |
+| Events (5): subscribe, poll, wait | `painter_wait_idle` (busy flag plus texture-recompute events), bake and reload status polled inside the tools |
+| History (4) | `painter_undo`, `painter_history`; every mutating tool here is one undo step |
+| Introspection / self-test (10) | `painter_status`, `painter_list_ops`, `painter_batch(dry_run)` diff, the offline fake-API test suite |
+| Utility (6): ping, execute_python / js, screenshot | `painter_status`, `painter_exec`, `painter_screenshot`, `painter_surface_readback` (real maps, no window needed) |
+| v1.3 (36): smart material / mask export, mesh export, geometry mask include / exclude, async and linked bakes, colour selection and compare mask, fill projection modes | `painter_assets`, `painter_project_file(export_mesh / reload_mesh / save_copy / save_template)`, `painter_set_layer`, `painter_bake_sets`, `painter_add_effect`, `painter_set_fill` |
+
+Left out on purpose: one tool per setting (`set_layer_opacity`, `set_blending_mode`, ...),
+per-engine export tools (one profile parameter instead), `clear_undo_stack` (destroys the
+person's history), `dump_painter_api` / `probe_api_path` (`painter_exec` does both when needed).
+
+## Beyond what the others offer
+
+* **Recipes.** `painter_stack_recipe` turns any stack into readable JSON (fills with sRGB
+  colours, every generator parameter, projections, masks, anchors) and builds it back
+  exactly, on any texture set or project. Round trip tested to be lossless. This is also how
+  layers are moved and copied, which Painter's API cannot do.
+* **ID masks by name.** `painter_id_map_colors` reads the baked ID map, folds anti-aliased
+  border pixels into the real IDs and says which mesh parts each colour covers, so a colour
+  selection mask can be asked for as "the canopy frame".
+* **Geometry masks by meaning.** Mesh parts are matched loosely or by regex
+  (`"/wheel/"`), UDIM tiles by number; a mask with no pixels at all is the cleanest mask.
+* **No silent half-states.** Setting a fill's active channels resets its sources in Painter,
+  so the fill tool always sets channels first; a roughness-only fill does not paint grey
+  base colour over the stack; every mutating call is one undo step; `painter_wait_idle`
+  keeps read-backs and exports from catching a half-computed stack.
+
 ## What others have and we still lack
 
-Listed by how much it would matter for an LLM texturing an asset, most useful first.
-
-1. **Display, shader, environment and symmetry settings** (MCP Pro, Navelol).
-2. **Instance layers, compare-mask and colour-selection effects** (vvvssfffg, MCP Pro).
-3. **UV tile masks and per-tile resolution** (MCP Pro).
-4. **Sandboxed code execution and filesystem allowlists** (Navelol, vvvssfffg). Our
+1. **Exposure, environment rotation, renderer and MSAA settings** (MCP Pro). Painter 12.2
+   exposes none of them to Python or JavaScript; only the Display Settings panel has them.
+2. **Sandboxed code execution and filesystem allowlists** (Navelol, vvvssfffg). Our
    `painter_exec` runs anything; acceptable for a single-user private setup, not for sharing.
-5. **Workflow record and replay, configurable naming and budget rules** (MCP Pro).
-6. **Remote scripting transport with no plugin install** (MCP Pro, vvvssfffg). We need the
+3. **Remote scripting transport with no plugin install** (MCP Pro, vvvssfffg). We need the
    plugin because stroke injection and viewport access need to live inside Painter's Qt loop.
-7. **Deleting unused project resources.** Nobody can: Painter exposes no API for it. Repaints
-   leave replaced mask images in the .spp; `painter_audit` counts them and File > Clean
-   removes them.
-8. **macOS / Linux testing.** Only verified on Windows with Painter 12.2.
-
-Raw count of thin API wrappers (215 vs our 57) is not on this list on purpose: `painter_call`
-and `painter_batch` reach every bridge op, and `painter_exec` reaches the whole Python API.
+4. **Deleting unused project resources.** Nobody can: Painter exposes no API for it.
+   `painter_audit` counts them and File > Clean removes them.
+5. **macOS / Linux testing.** Only verified on Windows with Painter 12.2.
 
 ## Known weak spots of ours
 

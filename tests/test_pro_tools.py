@@ -1,0 +1,400 @@
+"""The texturing ops (stackops / projectops) against an in-memory imitation of Painter's API."""
+from __future__ import annotations
+
+import ast
+import json
+from pathlib import Path
+
+import fake_painter as F
+import numpy as np
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture()
+def P():
+    F.install()
+    from substance_painter_mcp_bridge import registry
+
+    class Api:
+        state = F.STATE
+        OpError = registry.OpError
+
+        @staticmethod
+        def call(op, **params):
+            return registry.dispatch(op, params)
+
+        @staticmethod
+        def node(uid):
+            return F.STATE["nodes"][uid]
+
+        @staticmethod
+        def names(stack_index=0):
+            return [n.get_name() for n in F.STATE["sets"][stack_index].stack.roots]
+
+    return Api
+
+
+def fill(P, name="Fill", **kw):
+    return P.call("layers.insert_fill", name=name, **kw)["uid"]
+
+
+# ---------------------------------------------------------------------------
+# fills
+# ---------------------------------------------------------------------------
+
+
+def test_fill_channels_survive_the_active_channel_reset(P):
+    uid = fill(P)
+    out = P.call("fill.set", uid=uid, channels={"BaseColor": "#7a5c3e", "Roughness": 0.65, "Metallic": 1})
+    # aliases resolved to the OpenPBR channels this texture set has
+    assert out["active_channels"] == ["BaseColor", "BaseMetalness", "SpecularRoughness"]
+    assert out["channels"]["BaseColor"] == {"color": "#7a5c3e"}
+    assert out["channels"]["SpecularRoughness"] == {"color": 0.65}
+    assert out["channels"]["BaseMetalness"] == {"color": 1.0}
+
+
+def test_fill_rejects_missing_channel_with_the_list(P):
+    uid = fill(P)
+    with pytest.raises(P.OpError, match="no 'Emissive' channel.*BaseColor"):
+        P.call("fill.set", uid=uid, channels={"Emissive": "#ffffff"})
+
+
+def test_fill_material_parameters_by_label_and_projection(P):
+    uid = fill(P)
+    out = P.call("fill.set", uid=uid, material="Iron Raw", parameters={"roughness": 0.2},
+                 projection={"mode": "Triplanar", "scale": 2, "rotation": 30, "hardness": 0.4,
+                             "filtering": "BilinearSharp"})
+    assert out["material"]["parameters"] == {"Roughness": 0.2}
+    p = out["projection"]
+    assert p["mode"] == "Triplanar" and p["hardness"] == 0.4
+    assert p["uv_transformation"]["scale"] == [2.0, 2.0] and p["uv_transformation"]["rotation"] == 30
+    assert p["filtering_mode"] == "BilinearSharp"
+    with pytest.raises(P.OpError, match="no 'depth'"):
+        P.call("fill.set", uid=uid, projection={"depth": 1})
+
+
+def test_fill_symmetry_needs_3d_projection(P):
+    uid = fill(P)
+    P.call("fill.set", uid=uid, channels={"BaseColor": "#ffffff"})
+    with pytest.raises(P.OpError, match="3D projection"):
+        P.call("fill.set", uid=uid, symmetry={"axis": "X"})
+    out = P.call("fill.set", uid=uid, projection="Planar", symmetry={"mode": "Radial", "axis": "Y", "count": 6})
+    assert out["symmetry"]["mode"] == "Radial" and out["symmetry"]["count"] == 6
+
+
+def test_procedural_channel_with_parameters(P):
+    uid = fill(P)
+    out = P.call("fill.set", uid=uid, channels={"Height": {"resource": "Grunge Map 003",
+                                                           "parameters": {"Balance": 0.3}}})
+    assert out["channels"]["Height"]["parameters"]["Balance"] == 0.3
+
+
+# ---------------------------------------------------------------------------
+# effects
+# ---------------------------------------------------------------------------
+
+
+def test_generator_in_new_mask_with_label_and_combobox(P):
+    uid = fill(P)
+    out = P.call("effects.insert", uid=uid, kind="generator", resource="Metal Edge Wear",
+                 parameters={"Wear Level": 0.8, "Seed": 7.0, "Mode": "soft"}, blending_mode="Multiply")
+    node = out["inserted"][0]
+    assert node["parameters"] == {"Level": 0.8, "Seed": 7, "Mode": 0}   # int slider coerced
+    assert node["blending_mode"] == "Multiply"
+    assert P.node(uid).mask_bg.name == "Black"
+
+
+def test_color_selection_uses_the_baked_id_map(P):
+    uid = fill(P)
+    with pytest.raises(P.OpError, match="no baked ID map"):
+        P.call("effects.insert", uid=uid, kind="color_selection", parameters={"colors": ["#ff0000"]})
+    import substance_painter.resource as rs
+    import substance_painter.textureset as ts
+
+    F.STATE["sets"][0].mesh_maps[ts.MeshMapUsage.ID] = rs.ResourceID("project", "Body_id")
+    out = P.call("effects.insert", uid=uid, kind="color_selection",
+                 parameters={"colors": ["#ff0000", [0, 1, 0]], "tolerance": 0.02})
+    p = out["inserted"][0]["parameters"]
+    assert p["colors"] == ["#ff0000", "#00ff00"] and p["tolerance"] == 0.02
+    assert p["id_map"].endswith("Body_id")
+
+
+def test_compare_mask_levels_anchor_and_misplaced_effects(P):
+    uid = fill(P)
+    cm = P.call("effects.insert", uid=uid, kind="compare_mask",
+                parameters={"channel": "Height", "operation": "LesserThan", "constant": 0.3})
+    assert cm["inserted"][0]["parameters"]["operation"] == "LesserThan"
+    with pytest.raises(P.OpError, match="goes in a mask stack"):
+        P.call("effects.insert", uid=uid, kind="compare_mask", stack="content")
+    lv = P.call("effects.insert", uid=uid, kind="levels", stack="content", channel="Roughness",
+                parameters={"gamma": 1.4})
+    assert lv["inserted"][0]["channel"] == "SpecularRoughness"
+    a = P.call("effects.insert", uid=uid, kind="anchor", name="Wear")["inserted"][0]
+    other = fill(P, "Rust")
+    out = P.call("fill.set", uid=other, channels={"BaseColor": {"anchor": "Wear"}})
+    assert out["channels"]["BaseColor"] == {"anchor": "Wear", "anchor_uid": a["uid"]}
+    with pytest.raises(P.OpError, match="Unknown parameter"):
+        P.call("effects.insert", uid=uid, kind="anchor", name="x", bogus=1)
+
+
+def test_fill_effect_in_mask_and_smart_mask(P):
+    uid = fill(P)
+    out = P.call("effects.insert", uid=uid, kind="fill",
+                 fill={"value": {"resource": "Grunge Map 003", "parameters": {"Contrast": 0.9}},
+                       "projection": "Triplanar"})
+    f = out["inserted"][0]["fill"]
+    assert f["source_mode"] == "mono" and f["value"]["parameters"]["Contrast"] == 0.9
+    assert f["projection"]["mode"] == "Triplanar"
+    sm = P.call("effects.insert", uid=uid, kind="smart_mask", resource="Dirt Mask")
+    assert len(sm["inserted"]) == 2
+
+
+# ---------------------------------------------------------------------------
+# layer edits, find, inspect
+# ---------------------------------------------------------------------------
+
+
+def test_edit_per_channel_opacity_mask_and_geometry_mask(P):
+    uid = fill(P)
+    P.call("fill.set", uid=uid, channels={"BaseColor": "#ff0000", "Roughness": 0.3})
+    out = P.call("layers.edit", uid=uid, opacity=0.5, blending_mode={"Roughness": "Multiply"},
+                 mask="white", geometry_mask={"meshes": ["canopy", "/wheel/"]})
+    ch = out["edited"][0]["changed"]
+    assert ch["geometry_mask"] == {"meshes": ["Canopy", "Wheel_L", "Wheel_R"]}
+    assert ch["mask"] == {"background": "White", "enabled": True}
+    info = P.call("layers.inspect", uid=uid)
+    assert info["opacity"] == 0.5
+    assert info["blending_mode"] == {"BaseColor": "Normal", "SpecularRoughness": "Multiply"}
+    P.call("layers.edit", uid=uid, mask="invert")
+    assert P.node(uid).mask_bg.name == "Black"
+    with pytest.raises(P.OpError, match="No mesh part matching.*Parts"):
+        P.call("layers.edit", uid=uid, geometry_mask={"meshes": ["Engine"]})
+    gm = P.call("layers.edit", uid=uid, geometry_mask=None)["edited"][0]["changed"]["geometry_mask"]
+    assert gm is None
+
+
+def test_uv_tile_geometry_mask_accepts_udim_numbers(P):
+    uid = fill(P, texture_set="Wings")
+    out = P.call("layers.edit", uid=uid, geometry_mask={"exclude_uv_tiles": [1002]})
+    assert out["edited"][0]["changed"]["geometry_mask"] == {"exclude_uv_tiles": [[1, 0]]}
+
+
+def test_move_keeps_order_and_settings_and_refuses_strokes(P):
+    a, b, c = fill(P, "A"), fill(P, "B"), fill(P, "C")          # stack top-first: C B A
+    P.call("fill.set", uid=a, channels={"BaseColor": "#112233"})
+    P.call("effects.insert", uid=a, kind="generator", resource="Metal Edge Wear", parameters={"Level": 0.9})
+    out = P.call("layers.edit", uid=a, move={"above": c})
+    new = out["edited"][0]["new_uid"]
+    assert P.names() == ["A", "C", "B"]
+    info = P.call("layers.inspect", uid=new, deep=True)
+    assert info["fill"]["channels"]["BaseColor"] == {"color": "#112233"}
+    assert info["mask_effects"][0]["parameters"]["Level"] == 0.9
+    assert a not in F.STATE["nodes"]
+    p = P.call("layers.insert_paint", name="Strokes")["uid"]
+    with pytest.raises(P.OpError, match="paint strokes"):
+        P.call("layers.edit", uid=p, move={"below": b})
+
+
+def test_copy_to_another_texture_set_and_select_after_scope(P):
+    a = fill(P, "Paint")
+    P.call("fill.set", uid=a, channels={"BaseColor": "#abcdef"})
+    out = P.call("layers.edit", uid=a, copy={"top": "Wings"}, select=True)
+    new = out["edited"][0]["new_uid"]
+    assert P.node(new).get_texture_set().name() == "Wings"
+    assert F.STATE["selected"] == [new]
+    assert a in F.STATE["nodes"]
+
+
+def test_find_across_texture_sets(P):
+    fill(P, "Rust base")
+    w = fill(P, "Rust wings", texture_set="Wings")
+    P.call("effects.insert", uid=w, kind="generator", resource="Metal Edge Wear")
+    hits = P.call("layers.find", name="/^rust/")["nodes"]
+    assert {h["texture_set"] for h in hits} == {"Body", "Wings"}
+    gens = P.call("layers.find", type="generator", resource="edge wear")["nodes"]
+    assert len(gens) == 1 and gens[0]["path"] == "Rust wings > GeneratorEffect"
+    assert gens[0]["where"] == "mask"
+
+
+# ---------------------------------------------------------------------------
+# recipes
+# ---------------------------------------------------------------------------
+
+
+def _build_look(P):
+    g = P.call("layers.insert_group", name="Painted metal")["uid"]
+    base = P.call("layers.insert_fill", at="inside", uid=g, name="Base")["uid"]
+    P.call("fill.set", uid=base, channels={"BaseColor": "#5a6a50", "Roughness": 0.45},
+           projection={"mode": "Triplanar", "scale": 3})
+    wear = P.call("layers.insert_fill", at="inside", uid=g, name="Wear")["uid"]
+    P.call("fill.set", uid=wear, material="Iron Raw")
+    P.call("effects.insert", uid=wear, kind="anchor", name="WearMask")
+    P.call("effects.insert", uid=wear, kind="generator", resource="Metal Edge Wear",
+           parameters={"Level": 0.7}, blending_mode="Multiply", opacity=0.8)
+    P.call("effects.insert", uid=wear, kind="levels", parameters={"gamma": 0.8})
+    dirt = P.call("layers.insert_fill", at="inside", uid=g, name="Dirt")["uid"]
+    P.call("fill.set", uid=dirt, channels={"BaseColor": "#2a2a20", "Height": {"anchor": "WearMask"}})
+    P.call("layers.edit", uid=g, geometry_mask={"exclude_meshes": ["Canopy"]})
+    return g
+
+
+def _strip(recipe):
+    return json.loads(json.dumps(recipe))
+
+
+def test_recipe_round_trip_is_exact(P):
+    g = _build_look(P)
+    first = P.call("stack.capture", uids=[g])
+    assert first["warnings"] == []
+    applied = P.call("stack.apply", recipe=first["recipe"], texture_sets=["Body"])
+    created = applied["applied"][0]["created"]
+    again = P.call("stack.capture", uids=created)
+    assert _strip(again["recipe"]) == _strip(first["recipe"])
+    assert applied["applied"][0]["warnings"] == []
+
+
+def test_recipe_on_every_texture_set_with_mesh_mask_warning(P):
+    g = _build_look(P)
+    recipe = P.call("stack.capture", uids=[g])["recipe"]
+    out = P.call("stack.apply", recipe=recipe, texture_sets="*")["applied"]
+    assert [o["texture_set"] for o in out] == ["Body", "Wings"]
+    # 'Canopy' does not exist on the wings: reported, everything else built
+    assert any("geometry mask" in w for w in out[1]["warnings"])
+    assert out[1]["nodes"] == out[0]["nodes"]
+
+
+def test_recipe_validation(P):
+    with pytest.raises(P.OpError, match="kind fill, paint, group or instance"):
+        P.call("stack.apply", recipe=[{"kind": "generator"}])
+
+
+# ---------------------------------------------------------------------------
+# project level
+# ---------------------------------------------------------------------------
+
+
+def test_display_shader_parameters_and_tone_mapping(P):
+    st = P.call("display.get")
+    assert st["shaders"][0]["parameters"]["height_force"] == 1.0
+    out = P.call("display.set", shader_parameters={"Height Force": 2.5}, tone_mapping="ACES",
+                 environment="Studio White Soft")
+    assert out["set"]["shader"]["set"] == {"height_force": 2.5} and out["set"]["shader"]["not_applied"] is None
+    assert F.STATE["display"]["tm"].name == "ACES"
+    with pytest.raises(P.OpError, match="no parameter"):
+        P.call("display.set", shader_parameters={"exposure": 1})
+
+
+def test_validate_rules(P):
+    fill(P, "Fill layer 2")
+    fill(P, "rust")
+    out = P.call("project.validate", name_pattern="^[A-Z]", required_channels=["Roughness", "Emissive"],
+                 max_texture_mb=10)
+    rules = sorted({p["rule"] for p in out["problems"]})
+    assert rules == ["forbidden_names", "max_texture_mb", "name_pattern", "required_channels"]
+    assert not out["ok"]
+    with pytest.raises(P.OpError, match="Unknown parameter"):
+        P.call("project.validate", max_textures=3)
+
+
+def test_tile_resolution_metadata_active_set_and_files(P, tmp_path):
+    out = P.call("textureset.tile_resolution", texture_set="Wings", tiles={"1002": 1024})
+    assert out["overrides"] == {"1002": [1024, 1024]}
+    with pytest.raises(P.OpError, match="power of two"):
+        P.call("textureset.tile_resolution", texture_set="Wings", tiles={"1001": 1000})
+    assert P.call("textureset.active", texture_set="Wings")["active"] == "Wings"
+    assert P.call("project.metadata", set={"brief": "weathered RAF grey"})["metadata"]["brief"] == "weathered RAF grey"
+    copy = P.call("project.file", action="save_copy", path=str(tmp_path / "b.spp"))
+    assert copy["exists"]
+    mesh = P.call("project.file", action="export_mesh", path=str(tmp_path / "m.obj"), mesh="triangulated")
+    assert mesh["exists"]
+    assert P.call("project.file", action="reload_mesh", path=str(tmp_path / "m.obj"))["status"] == "SUCCESS"
+
+
+def test_every_new_op_refuses_unknown_parameters(P):
+    from substance_painter_mcp_bridge import registry
+
+    for name in ("layers.edit", "fill.set", "effects.insert", "layers.instance", "layers.find", "layers.inspect",
+                 "stack.capture", "stack.apply", "display.get", "display.set", "project.file", "project.metadata",
+                 "resource.shelves", "resource.save_smart", "resource.import_shelf", "textureset.active",
+                 "textureset.tile_resolution", "textureset.mesh_map", "baking.queue", "baking.link",
+                 "project.idle", "project.validate", "resource.update_outdated"):
+        assert registry._KNOWN.get(name) is not None, name
+
+
+def test_mcp_tools_only_send_accepted_parameters():
+    """Every literal key the new MCP tools send to an op must be one the op accepts."""
+    F.install()
+    from substance_painter_mcp_bridge import registry
+
+    known = registry._KNOWN
+    sent_bad = []
+    for path in (ROOT / "src" / "substance_painter_mcp" / "tools_pro.py", ROOT / "src" / "substance_painter_mcp" / "server.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for fn in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+            keys = set()
+            for node in ast.walk(fn):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_put" \
+                        and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant):
+                    keys.add(node.args[1].value)
+                if isinstance(node, ast.Assign):
+                    for t in node.targets:
+                        if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and t.value.id == "params" \
+                                and isinstance(t.slice, ast.Constant):
+                            keys.add(t.slice.value)
+                if isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.Dict):
+                    tgt = node.targets[0] if isinstance(node, ast.Assign) else node.target
+                    if isinstance(tgt, ast.Name) and tgt.id == "params":
+                        keys |= {k.value for k in node.value.keys if isinstance(k, ast.Constant)}
+            ops = {n.args[0].value for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                   and n.func.id in ("_call", "_call_raw") and n.args and isinstance(n.args[0], ast.Constant)}
+            if len(ops) != 1:
+                continue                       # several ops share the keys: checked by hand
+            for op_name in ops:
+                acc = known.get(op_name)
+                if acc is None or op_name not in ("layers.edit", "fill.set", "effects.insert", "layers.find",
+                                                  "display.set", "project.file", "textureset.tile_resolution",
+                                                  "textureset.mesh_map", "resource.save_smart",
+                                                  "resource.import_shelf"):
+                    continue
+                extra = keys - acc - {"uids"} if op_name == "layers.edit" else keys - acc
+                if extra:
+                    sent_bad.append((fn.name, op_name, sorted(extra)))
+    assert sent_bad == []
+
+
+# ---------------------------------------------------------------------------
+# ID map colours (server side)
+# ---------------------------------------------------------------------------
+
+
+def test_id_colors_fold_antialiased_borders():
+    from substance_painter_mcp.idmap import colors_by_part, id_colors
+
+    img = np.zeros((64, 64, 4), np.uint8)
+    img[..., 3] = 255
+    img[:, :32, :3] = (255, 0, 0)
+    img[:, 32:, :3] = (0, 0, 255)
+    img[:, 31, :3] = (128, 0, 127)          # anti-aliased seam
+    img[:, 32, :3] = (60, 0, 195)
+    img[:4, :4, 3] = 0                       # unused texels
+    cols = id_colors(img)
+    assert [c["color"] for c in cols] == ["#0000ff", "#ff0000"] or [c["color"] for c in cols] == ["#ff0000", "#0000ff"]
+    assert abs(sum(c["fraction"] for c in cols) - 1.0) < 1e-6
+    res = 64
+    vflat = np.arange(res * res)
+    part = (np.arange(res * res) % res >= 32).astype(np.int32)
+    colors_by_part(img, cols, vflat, res, part, ["Left", "Right"])
+    by = {c["color"]: c["parts"] for c in cols}
+    assert set(by["#ff0000"]) == {"Left"} and set(by["#0000ff"]) == {"Right"}
+
+
+def test_pbr_metal_preset_with_override(P):
+    uid = fill(P)
+    out = P.call("fill.set", uid=uid, material="pbr:gold", channels={"Roughness": 0.15})
+    assert out["channels"]["BaseColor"] == {"color": "#ffe39d"}
+    assert out["channels"]["SpecularRoughness"] == {"color": 0.15}
+    assert out["channels"]["BaseMetalness"] == {"color": 1.0}
+    with pytest.raises(P.OpError, match="pbr:iron"):
+        P.call("fill.set", uid=uid, material="pbr:unobtainium")

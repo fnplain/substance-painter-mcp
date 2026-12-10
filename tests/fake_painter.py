@@ -1,0 +1,1081 @@
+"""A small in-memory imitation of Painter's Python API (12.2 / API 0.3.x), enough to run the
+bridge's layer-stack and project ops offline.
+
+It models the behaviour the ops depend on, including two traps found live: setting a fill's
+active channels resets its sources, and ``get_node_by_uid`` returns a node, not a list.
+Install with ``install()``; it puts ``substance_painter`` and a stub ``PySide6`` into
+sys.modules and returns the bridge package with every op registered.
+"""
+from __future__ import annotations
+
+import dataclasses
+import enum
+import importlib
+import itertools
+import json
+import sys
+import types
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+BRIDGE = Path(__file__).resolve().parents[1] / "painter_plugin"
+
+
+def _enum(name, members):
+    return enum.Enum(name, members)
+
+
+# ---------------------------------------------------------------------------
+# modules
+# ---------------------------------------------------------------------------
+
+
+def build() -> dict[str, types.ModuleType]:
+    m: dict[str, types.ModuleType] = {}
+
+    def mod(name):
+        x = types.ModuleType("substance_painter." + name)
+        m[name] = x
+        return x
+
+    # ---- colormanagement
+    cm = mod("colormanagement")
+    cm.GenericColorSpace = _enum("GenericColorSpace", "sRGB Working Raw")
+
+    class Color:
+        def __init__(self, r, g, b, color_space=None):
+            self.value_raw = (float(r), float(g), float(b))
+            self.color_space = color_space
+
+        @property
+        def sRGB(self):
+            if self.color_space is None:
+                raise RuntimeError("no colour space")
+            if self.color_space == cm.GenericColorSpace.sRGB:
+                return self.value_raw
+            return tuple(c ** (1 / 2.2) for c in self.value_raw)
+
+        @property
+        def value(self):
+            return self.value_raw
+
+    cm.Color = Color
+
+    # ---- textureset
+    ts = mod("textureset")
+    ts.ChannelType = _enum("ChannelType", "BaseColor Height Roughness Metallic Normal Opacity Emissive "
+                           "SpecularRoughness BaseMetalness EmissionColor AO User0")
+    ts.ChannelFormat = _enum("ChannelFormat", "sRGB8 L8 L16 L16F RGB8 RGB16F")
+    ts.MeshMapUsage = _enum("MeshMapUsage", "AO Curvature ID Normal Position Thickness WorldSpaceNormal "
+                            "Height Opacity BentNormals")
+
+    @dataclasses.dataclass
+    class Resolution:
+        width: int
+        height: int
+
+    @dataclasses.dataclass(frozen=True)
+    class UVTile:
+        u: int
+        v: int
+
+    class Channel:
+        def __init__(self, t, fmt):
+            self._t, self._f = t, fmt
+
+        def type(self):
+            return self._t
+
+        def format(self):
+            return self._f
+
+        def is_color(self):
+            return self._f.name.startswith(("sRGB", "RGB"))
+
+    class Stack:
+        def __init__(self, tset, channels):
+            self.tset = tset
+            self.channels = {c: Channel(c, f) for c, f in channels.items()}
+            self.roots: list = []
+
+        def all_channels(self):
+            return dict(self.channels)
+
+        def has_channel(self, c):
+            return c in self.channels
+
+        def get_channel(self, c):
+            return self.channels[c]
+
+        def material(self):
+            return self.tset
+
+    class TextureSet:
+        def __init__(self, name, channels, meshes, tiles=()):
+            self._name = name
+            self.stack = Stack(self, channels)
+            self.meshes = list(meshes)
+            self.tiles = [UVTile(*t) for t in tiles]
+            self.res = Resolution(2048, 2048)
+            self.mesh_maps: dict = {}
+            self.tile_res: dict = {}
+
+        def name(self):
+            return self._name
+
+        def all_stacks(self):
+            return [self.stack]
+
+        def get_stack(self, stack_name=""):
+            return self.stack
+
+        def get_resolution(self):
+            return self.res
+
+        def all_mesh_names(self):
+            return list(self.meshes)
+
+        def has_uv_tiles(self):
+            return bool(self.tiles)
+
+        def uv_tile(self, u, v):
+            t = UVTile(u, v)
+            if t not in self.tiles:
+                raise ValueError("no such tile")
+            return t
+
+        def get_mesh_map_resource(self, usage):
+            return self.mesh_maps.get(usage)
+
+        def set_mesh_map_resource(self, usage, rid):
+            self.mesh_maps[usage] = rid
+
+        def get_uvtiles_resolution(self):
+            return dict(self.tile_res)
+
+        def set_uvtiles_resolution(self, res):
+            self.tile_res.update(res)
+
+        def reset_uvtiles_resolution(self, tiles):
+            for t in tiles:
+                self.tile_res.pop(t, None)
+
+        @staticmethod
+        def from_name(name):
+            for t in STATE["sets"]:
+                if t.name() == name:
+                    return t
+            raise ValueError(name)
+
+        def __eq__(self, other):
+            return isinstance(other, TextureSet) and other._name == self._name
+
+        def __hash__(self):
+            return hash(self._name)
+
+    ts.Resolution, ts.UVTile, ts.Channel, ts.Stack, ts.TextureSet = Resolution, UVTile, Channel, Stack, TextureSet
+    ts.all_texture_sets = lambda: list(STATE["sets"])
+    ts.get_active_stack = lambda: STATE["active"]
+
+    def set_active_stack(st):
+        STATE["active"] = st
+
+    ts.set_active_stack = set_active_stack
+
+    # ---- resource
+    rs = mod("resource")
+    rs.Usage = _enum("Usage", "ALPHA BASE_MATERIAL BRUSH COLOR_LUT ENVIRONMENT EXPORT FILTER GENERATOR "
+                     "PROCEDURAL SMART_MASK SMART_MATERIAL TEXTURE MATERIAL")
+    rs.ResourceLocation = _enum("ResourceLocation", "SESSION PROJECT SHELF")
+
+    @dataclasses.dataclass(frozen=True)
+    class ResourceID:
+        context: str
+        name: str
+        version: str | None = None
+
+        def url(self):
+            return f"resource://{self.context}/{self.name}"
+
+        @classmethod
+        def from_url(cls, url):
+            ctx, name = url.split("://", 1)[1].split("/", 1)
+            return cls(ctx, name)
+
+        def location(self):
+            return rs.ResourceLocation.SHELF
+
+    class Resource:
+        def __init__(self, rid, usage):
+            self.rid, self.usage = rid, usage
+
+        def identifier(self):
+            return self.rid
+
+        def location(self):
+            return rs.ResourceLocation.SHELF
+
+        def usages(self):
+            return [self.usage]
+
+    rs.ResourceID, rs.Resource = ResourceID, Resource
+
+    def search(query):
+        q = query.lower().split()
+        usage = next((t[2:] for t in q if t.startswith("u:")), None)
+        words = [t for t in q if not t.startswith("u:")]
+        out = []
+        for r in STATE["shelf"]:
+            if usage and r.usage.name.lower().replace("_", "") != usage:
+                continue
+            if words and not all(w in r.rid.name.lower() for w in words):
+                continue
+            out.append(r)
+        return out
+
+    rs.search = search
+
+    def import_project_resource(path, usage, name=None, group=None):
+        r = Resource(ResourceID("project", name or Path(path).stem), usage)
+        STATE["project_resources"].append(r)
+        return r
+
+    rs.import_project_resource = import_project_resource
+    rs.import_session_resource = import_project_resource
+    rs.list_project_outdated_resources = lambda: {}
+
+    class Shelf:
+        def __init__(self, name):
+            self._n = name
+
+        def name(self):
+            return self._n
+
+        def path(self):
+            return "/shelf/" + self._n
+
+        def can_import_resources(self):
+            return self._n == "user"
+
+        def is_crawling(self):
+            return False
+
+        def import_resource(self, path, usage, name=None, group=None, uuid=None):
+            return Resource(ResourceID("user", name or Path(path).stem), usage)
+
+    rs.Shelf = Shelf
+    rs.Shelves = types.SimpleNamespace(all=lambda: [Shelf("starter_assets"), Shelf("user")],
+                                       user_shelf=lambda: Shelf("user"))
+
+    # ---- properties / substance sources
+    class Property:
+        def __init__(self, key, value, label, widget="Slider", enum_values=None):
+            self._k, self._v, self._l, self._w, self._e = key, value, label, widget, enum_values
+
+        def value(self):
+            return self._v
+
+        def name(self):
+            return self._k
+
+        def short_name(self):
+            return self._k
+
+        def label(self):
+            return self._l
+
+        def widget_type(self):
+            return self._w
+
+        def enum_values(self):
+            if self._w != "Combobox":
+                raise ValueError("not a combobox")
+            return dict(self._e)
+
+    class SourceSubstance:
+        def __init__(self, rid):
+            self.resource_id = rid
+            spec = STATE["substance_params"].get(rid.name, {"Level": (0.5, "Level")})
+            self.props = {}
+            for k, v in spec.items():
+                if isinstance(v, tuple) and len(v) == 3:
+                    self.props[k] = Property(k, v[0], v[1], "Combobox", v[2])
+                else:
+                    self.props[k] = Property(k, v[0], v[1])
+            self.inputs: dict = {}
+
+        def get_properties(self):
+            return dict(self.props)
+
+        def set_parameters(self, values):
+            for k, v in values.items():
+                cur = self.props[k]._v
+                if isinstance(cur, int) and not isinstance(cur, bool) and not isinstance(v, int):
+                    raise TypeError(f"expected <int32> but got {type(v).__name__}")
+                self.props[k]._v = v
+
+        def get_preset_list(self):
+            return ["Default"]
+
+        def set_source(self, ident, src):
+            self.inputs[ident] = src
+            return src
+
+    class SourceUniformColor:
+        def __init__(self, c):
+            self.c = c
+
+        def get_color(self):
+            return self.c
+
+    class SourceBitmap:
+        def __init__(self, rid):
+            self.resource_id = rid
+            self.cs = "sRGB"
+
+        def get_color_space(self):
+            return self.cs
+
+        def set_color_space(self, cs):
+            self.cs = cs
+
+    class SourceReference:
+        def __init__(self, anchor):
+            self.anchor = anchor
+
+    src = mod("source")
+    src.SourceSubstance, src.SourceUniformColor = SourceSubstance, SourceUniformColor
+    src.SourceBitmap, src.SourceReference = SourceBitmap, SourceReference
+    src.SourceMode = _enum("SourceMode", "Material Split")
+
+    # ---- layerstack
+    ls = mod("layerstack")
+    ls.NodeStack = _enum("NodeStack", "Substack Content Mask")
+    ls.MaskBackground = _enum("MaskBackground", "Black White")
+    ls.BlendingMode = _enum("BlendingMode", "Normal PassThrough Replace Multiply Overlay Screen LinearDodge "
+                            "Subtract Darken Lighten")
+    ls.NodeType = _enum("NodeType", "PaintLayer PaintEffect FillLayer FillEffect GeneratorEffect FilterEffect "
+                        "LevelsEffect CompareMaskEffect ColorSelectionEffect GroupLayer InstanceLayer "
+                        "AnchorPointEffect")
+    ls.SelectionType = _enum("SelectionType", "Content Mask GeometryMask Properties")
+    ls.ProjectionMode = _enum("ProjectionMode", "Fill UV Triplanar Planar Spherical Cylindrical Warp UVSetToUVSet")
+    ls.FilteringMode = _enum("FilteringMode", "BilinearHQ BilinearSharp Nearest")
+    ls.UVWrapMode = _enum("UVWrapMode", "RepeatNone RepeatHorizontally RepeatVertically Repeat")
+    ls.ShapeCropMode = _enum("ShapeCropMode", "CroppedToShape ExtendsOutsideShape")
+    ls.ScaleMode = _enum("ScaleMode", "Factors MaterialPhysicalSize CustomPhysicalSize")
+    ls.SymmetryAxis = _enum("SymmetryAxis", "X Y Z")
+    ls.CompareMaskEffectOperand = _enum("CompareMaskEffectOperand", "LayersBelow ThisLayer ThisMask Constant")
+    ls.CompareMaskEffectOperation = _enum("CompareMaskEffectOperation", "LesserThan WithinTolerance GreaterThan")
+    ls.ColorSelectionBackgroundColor = _enum("ColorSelectionBackgroundColor", "Transparent Black White Gray")
+
+    D = dataclasses.dataclass
+    F = dataclasses.field
+
+    @D
+    class UVTransformationParams:
+        scale_mode: Any = None
+        scale: Any = None
+        rotation: Any = None
+        offset: Any = None
+
+    @D
+    class Projection3DParams:
+        offset: Any = None
+        rotation: Any = None
+        scale: Any = None
+
+    @D
+    class ProjectionCullingParams:
+        enabled: Any = None
+        hardness: Any = None
+
+    @D
+    class UVProjectionParams:
+        filtering_mode: Any = None
+        uv_wrapping_mode: Any = None
+        uv_transformation: UVTransformationParams = F(default_factory=UVTransformationParams)
+
+    @D
+    class TriplanarProjectionParams:
+        filtering_mode: Any = None
+        shape_crop_mode: Any = None
+        hardness: Any = None
+        uv_transformation: UVTransformationParams = F(default_factory=UVTransformationParams)
+        projection_3d: Projection3DParams = F(default_factory=Projection3DParams)
+
+    @D
+    class PlanarProjectionParams:
+        filtering_mode: Any = None
+        uv_wrapping_mode: Any = None
+        shape_crop_mode: Any = None
+        depth_culling: ProjectionCullingParams = F(default_factory=ProjectionCullingParams)
+        backface_culling: ProjectionCullingParams = F(default_factory=ProjectionCullingParams)
+        backface_culling_angle: Any = None
+        uv_transformation: UVTransformationParams = F(default_factory=UVTransformationParams)
+        projection_3d: Projection3DParams = F(default_factory=Projection3DParams)
+
+    for name in ("SphericalProjectionParams", "CylindricalProjectionParams", "WarpProjectionParams",
+                 "UVSetToUVSetProjectionParams"):
+        setattr(ls, name, dataclasses.make_dataclass(name, [
+            ("filtering_mode", Any, None),
+            ("uv_transformation", UVTransformationParams, F(default_factory=UVTransformationParams)),
+            ("projection_3d", Projection3DParams, F(default_factory=Projection3DParams))]))
+    ls.UVTransformationParams, ls.Projection3DParams = UVTransformationParams, Projection3DParams
+    ls.ProjectionCullingParams, ls.UVProjectionParams = ProjectionCullingParams, UVProjectionParams
+    ls.TriplanarProjectionParams, ls.PlanarProjectionParams = TriplanarProjectionParams, PlanarProjectionParams
+
+    @D
+    class MirrorSymmetryParams:
+        axis: Any = None
+        flip_u: Any = None
+        flip_v: Any = None
+        axis_position: Any = None
+
+    @D
+    class RadialSymmetryParams:
+        axis: Any = None
+        flip_u: Any = None
+        flip_v: Any = None
+        axis_position: Any = None
+        count: Any = None
+        angle_span: Any = None
+
+    ls.MirrorSymmetryParams, ls.RadialSymmetryParams = MirrorSymmetryParams, RadialSymmetryParams
+    ls.is_3d_projection_mode = lambda p: p.name not in ("Fill", "UV", "UVSetToUVSet")
+
+    class GeometryMaskMeshParams:
+        def __init__(self, inclusion_list, meshes):
+            self.inclusion_list, self.meshes = inclusion_list, list(meshes)
+
+    class GeometryMaskUVTilesParams:
+        def __init__(self, inclusion_list, uv_tiles):
+            self.inclusion_list, self.uv_tiles = inclusion_list, list(uv_tiles)
+
+    ls.GeometryMaskMeshParams, ls.GeometryMaskUVTilesParams = GeometryMaskMeshParams, GeometryMaskUVTilesParams
+
+    @D
+    class CompareMaskEffectParams:
+        channel: Any
+        left_operand: Any
+        right_operand: Any
+        operation: Any
+        constant: float
+        tolerance: float
+        hardness: float
+
+    @D
+    class ColorSelectionEffectParams:
+        id_mask: Any
+        output_value: float
+        hardness: float
+        tolerance: float
+        background_color: Any
+        colors: list
+
+    @D
+    class LevelsParamsMono:
+        input_min: float = 0.0
+        input_max: float = 1.0
+        gamma: float = 1.0
+        output_min: float = 0.0
+        output_max: float = 1.0
+        clamp: bool = False
+
+    ls.CompareMaskEffectParams, ls.ColorSelectionEffectParams = CompareMaskEffectParams, ColorSelectionEffectParams
+    ls.LevelsParamsMono = LevelsParamsMono
+
+    uid_counter = itertools.count(100)
+
+    class Node:
+        type_name = "Node"
+
+        def __init__(self, stack, container):
+            self._uid = next(uid_counter)
+            self._stack, self.container = stack, container
+            self.parent = None
+            self._name = self.type_name
+            self._visible = True
+            self.in_mask = False
+            self.opacity: dict = {}
+            self.blend: dict = {}
+            STATE["nodes"][self._uid] = self
+
+        def uid(self):
+            return self._uid
+
+        def get_type(self):
+            return getattr(ls.NodeType, self.type_name)
+
+        def get_name(self):
+            return self._name
+
+        def set_name(self, n):
+            self._name = n
+
+        def is_visible(self):
+            return self._visible
+
+        def set_visible(self, v):
+            self._visible = v
+
+        def get_stack(self):
+            return self._stack
+
+        def get_texture_set(self):
+            return self._stack.tset
+
+        def get_parent(self):
+            return self.parent
+
+        def is_in_mask_stack(self):
+            return self.in_mask
+
+        def has_blending(self):
+            return True
+
+        def _key(self, channel):
+            if channel is None and not self.in_mask:
+                raise ValueError("")
+            if channel is not None and self.in_mask:
+                raise ValueError("mask stack: no channel")
+            return channel
+
+        def set_opacity(self, v, channel=None):
+            self.opacity[self._key(channel)] = v
+
+        def get_opacity(self, channel=None):
+            return self.opacity.get(self._key(channel), 1.0)
+
+        def set_blending_mode(self, m, channel=None):
+            self.blend[self._key(channel)] = m
+
+        def get_blending_mode(self, channel=None):
+            return self.blend.get(self._key(channel), ls.BlendingMode.Normal)
+
+    class LayerNode(Node):
+        def __init__(self, stack, container):
+            super().__init__(stack, container)
+            self.content: list = []
+            self.mask: list | None = None
+            self.mask_bg = None
+            self.mask_on = True
+            self.gm = GeometryMaskMeshParams(False, [])
+
+        def content_effects(self):
+            return list(self.content)
+
+        def mask_effects(self):
+            return list(self.mask or [])
+
+        def has_mask(self):
+            return self.mask is not None
+
+        def add_mask(self, bg):
+            if self.mask is not None:
+                raise ValueError("mask exists")
+            self.mask, self.mask_bg = [], bg
+
+        def remove_mask(self):
+            self.mask = None
+
+        def get_mask_background(self):
+            return self.mask_bg
+
+        def set_mask_background(self, bg):
+            self.mask_bg = bg
+
+        def is_mask_enabled(self):
+            return self.mask_on
+
+        def enable_mask(self, e):
+            self.mask_on = e
+
+        def get_geometry_mask(self):
+            return self.gm
+
+        def set_geometry_mask(self, p):
+            if hasattr(p, "meshes") and any(m not in self.get_texture_set().meshes for m in p.meshes):
+                raise ValueError("unknown mesh")
+            self.gm = p
+
+        def instances(self):
+            return [n for n in STATE["nodes"].values() if getattr(n, "source", None) is self]
+
+    class ActiveMixin:
+        @property
+        def active_channels(self):
+            return set(self._active)
+
+        @active_channels.setter
+        def active_channels(self, chans):
+            self._active = set(chans)
+            if hasattr(self, "sources"):
+                self.sources = {}          # the live trap: sources reset
+
+    class FillMixin(ActiveMixin):
+        def _fill_init(self):
+            self._active = set(self._stack.channels)
+            self.sources: dict = {}
+            self.material = None
+            self.proj_mode = ls.ProjectionMode.UV
+            self.proj = UVProjectionParams()
+            self.sym_on = False
+            self.sym = MirrorSymmetryParams()
+
+        @property
+        def source_mode(self):
+            if self.in_mask:
+                return None
+            return src.SourceMode.Material if self.material is not None else src.SourceMode.Split
+
+        def _wrap(self, s):
+            if isinstance(s, cm.Color):
+                return SourceUniformColor(s)
+            if isinstance(s, AnchorPointEffectNode):
+                return SourceReference(s)
+            if s.name in STATE["substance_params"]:
+                return SourceSubstance(s)
+            return SourceBitmap(s)
+
+        def set_source(self, channel, s):
+            if channel is None and not self.in_mask:
+                raise ValueError("channel required")
+            if channel is not None and channel not in self._active:
+                raise ValueError("inactive channel")
+            self.material = None
+            self.sources[channel] = self._wrap(s)
+            return self.sources[channel]
+
+        def get_source(self, channel=None):
+            return self.sources.get(channel) or SourceUniformColor(cm.Color(0.5, 0.5, 0.5))
+
+        def set_material_source(self, s):
+            self.material = SourceReference(s) if isinstance(s, AnchorPointEffectNode) else SourceSubstance(s)
+            return self.material
+
+        def get_material_source(self):
+            return self.material
+
+        def get_projection_mode(self):
+            return self.proj_mode
+
+        def set_projection_mode(self, m):
+            self.proj_mode = m
+            self.proj = None if m.name == "Fill" else self.proj
+
+        def get_projection_parameters(self):
+            return None if self.proj_mode.name == "Fill" else self.proj
+
+        def set_projection_parameters(self, p):
+            self.proj = p
+            self.proj_mode = getattr(ls.ProjectionMode, type(p).__name__.replace("ProjectionParams", ""))
+
+        def is_symmetry_enabled(self):
+            if not ls.is_3d_projection_mode(self.proj_mode):
+                raise RuntimeError("3D projections only")
+            return self.sym_on
+
+        def set_symmetry_enabled(self, e):
+            self.sym_on = e
+
+        def get_symmetry_parameters(self):
+            return self.sym
+
+        def set_symmetry_parameters(self, p):
+            self.sym = p
+
+    class FillLayerNode(FillMixin, LayerNode):
+        type_name = "FillLayer"
+
+        def __init__(self, *a):
+            super().__init__(*a)
+            self._fill_init()
+
+    class FillEffectNode(FillMixin, Node):
+        type_name = "FillEffect"
+
+        def __init__(self, *a):
+            super().__init__(*a)
+            self._fill_init()
+
+    class PaintLayerNode(ActiveMixin, LayerNode):
+        type_name = "PaintLayer"
+
+        def __init__(self, *a):
+            super().__init__(*a)
+            self._active = set(self._stack.channels)
+
+    class PaintEffectNode(Node):
+        type_name = "PaintEffect"
+
+    class GroupLayerNode(LayerNode):
+        type_name = "GroupLayer"
+
+        def __init__(self, *a):
+            super().__init__(*a)
+            self.subs: list = []
+            self.collapsed = False
+
+        def sub_layers(self):
+            return list(self.subs)
+
+        def is_collapsed(self):
+            return self.collapsed
+
+        def set_collapsed(self, c):
+            self.collapsed = c
+
+    class InstanceLayerNode(LayerNode):
+        type_name = "InstanceLayer"
+
+        def instance_source(self):
+            return self.source
+
+    class SubstanceEffect(ActiveMixin, Node):
+        def __init__(self, *a):
+            super().__init__(*a)
+            self._active = set(self._stack.channels)
+            self._src = None
+
+        def get_source(self):
+            return self._src
+
+    class GeneratorEffectNode(SubstanceEffect):
+        type_name = "GeneratorEffect"
+
+    class FilterEffectNode(SubstanceEffect):
+        type_name = "FilterEffect"
+
+    class LevelsEffectNode(Node):
+        type_name = "LevelsEffect"
+
+        def __init__(self, *a):
+            super().__init__(*a)
+            self.affected_channel = None
+            self.params = LevelsParamsMono()
+
+        def get_parameters(self):
+            return dataclasses.replace(self.params)
+
+        def set_parameters(self, p):
+            self.params = p
+
+    class CompareMaskEffectNode(Node):
+        type_name = "CompareMaskEffect"
+
+        def __init__(self, *a):
+            super().__init__(*a)
+            self.params = CompareMaskEffectParams(ts.ChannelType.Height, ls.CompareMaskEffectOperand.ThisLayer,
+                                                  ls.CompareMaskEffectOperand.Constant,
+                                                  ls.CompareMaskEffectOperation.GreaterThan, 0.5, 0.1, 0.5)
+
+        def get_parameters(self):
+            return dataclasses.replace(self.params)
+
+        def set_parameters(self, p):
+            self.params = p
+
+    class ColorSelectionEffectNode(Node):
+        type_name = "ColorSelectionEffect"
+
+        def __init__(self, *a):
+            super().__init__(*a)
+            self.params = ColorSelectionEffectParams(None, 1.0, 1.0, 0.1, ls.ColorSelectionBackgroundColor.Black, [])
+
+        def get_parameters(self):
+            return dataclasses.replace(self.params, colors=list(self.params.colors))
+
+        def set_parameters(self, p):
+            if p.id_mask is None:
+                raise LookupError("ResourceNotFoundError: id_mask")
+            self.params = p
+
+    class AnchorPointEffectNode(Node):
+        type_name = "AnchorPointEffect"
+
+    for c in (Node, LayerNode, FillLayerNode, FillEffectNode, PaintLayerNode, PaintEffectNode, GroupLayerNode,
+              InstanceLayerNode, GeneratorEffectNode, FilterEffectNode, LevelsEffectNode, CompareMaskEffectNode,
+              ColorSelectionEffectNode, AnchorPointEffectNode):
+        setattr(ls, c.__name__, c)
+
+    class InsertPosition:
+        def __init__(self, stack, container, index, parent, in_mask):
+            self.stack, self.container, self.index, self.parent, self.in_mask = (stack, container, index,
+                                                                                    parent, in_mask)
+
+        @staticmethod
+        def from_textureset_stack(stack):
+            return InsertPosition(stack, stack.roots, 0, None, False)
+
+        @staticmethod
+        def above_node(n):
+            return InsertPosition(n._stack, n.container, n.container.index(n), n.parent, n.in_mask)
+
+        @staticmethod
+        def below_node(n):
+            return InsertPosition(n._stack, n.container, n.container.index(n) + 1, n.parent, n.in_mask)
+
+        @staticmethod
+        def inside_node(n, which):
+            if which == ls.NodeStack.Substack:
+                return InsertPosition(n._stack, n.subs, 0, n, False)
+            if which == ls.NodeStack.Mask:
+                if n.mask is None:
+                    raise ValueError("no mask")
+                return InsertPosition(n._stack, n.mask, 0, n, True)
+            return InsertPosition(n._stack, n.content, 0, n, False)
+
+    ls.InsertPosition = InsertPosition
+
+    def _place(cls, pos, layer=None):
+        is_layer = issubclass(cls, LayerNode)
+        content = pos.parent is not None and pos.container is not getattr(pos.parent, "subs", None)
+        if is_layer and content:
+            raise ValueError("layers cannot go into an effect stack")
+        if not is_layer and not content:
+            raise ValueError("effects go into a content or mask stack")
+        n = cls(pos.stack, pos.container)
+        n.parent, n.in_mask = pos.parent, pos.in_mask
+        pos.container.insert(pos.index, n)
+        STATE["log"].append(("insert", cls.__name__))
+        return n
+
+    def _fill_or_paint(layer_cls, effect_cls):
+        def insert(pos):
+            content = pos.parent is not None and pos.container is not getattr(pos.parent, "subs", None)
+            return _place(effect_cls if content else layer_cls, pos)
+        return insert
+
+    ls.insert_fill = _fill_or_paint(FillLayerNode, FillEffectNode)
+    ls.insert_paint = _fill_or_paint(PaintLayerNode, PaintEffectNode)
+    ls.insert_group = lambda pos: _place(GroupLayerNode, pos)
+
+    def _substance(cls):
+        def insert(pos, rid=None):
+            n = _place(cls, pos)
+            if rid is not None:
+                n._src = SourceSubstance(rid)
+            return n
+        return insert
+
+    ls.insert_generator_effect = _substance(GeneratorEffectNode)
+    ls.insert_filter_effect = _substance(FilterEffectNode)
+    ls.insert_levels_effect = lambda pos: _place(LevelsEffectNode, pos)
+
+    def mask_only(cls):
+        def insert(pos):
+            if not pos.in_mask:
+                raise ValueError("mask stack only")
+            return _place(cls, pos)
+        return insert
+
+    ls.insert_compare_mask_effect = mask_only(CompareMaskEffectNode)
+    ls.insert_color_selection_effect = mask_only(ColorSelectionEffectNode)
+
+    def insert_anchor_point_effect(pos, name):
+        n = _place(AnchorPointEffectNode, pos)
+        n._name = name
+        return n
+
+    ls.insert_anchor_point_effect = insert_anchor_point_effect
+
+    def insert_smart_mask(pos, rid):
+        return [_place(GeneratorEffectNode, pos), _place(FilterEffectNode, pos)]
+
+    ls.insert_smart_mask = insert_smart_mask
+
+    def instantiate(pos, layer):
+        n = _place(InstanceLayerNode, pos)
+        n.source = layer
+        return n
+
+    ls.instantiate = instantiate
+
+    def delete_node(n):
+        def drop(x):
+            STATE["nodes"].pop(x._uid, None)
+            for c in getattr(x, "subs", []) + getattr(x, "content", []) + (getattr(x, "mask", None) or []):
+                drop(c)
+        n.container.remove(n)
+        drop(n)
+
+    ls.delete_node = delete_node
+    ls.get_root_layer_nodes = lambda stack: list(stack.roots)
+
+    def get_node_by_uid(uid):
+        if uid not in STATE["nodes"]:
+            raise ValueError(f"no node {uid}")
+        return STATE["nodes"][uid]
+
+    ls.get_node_by_uid = get_node_by_uid
+
+    def set_selected_nodes(nodes):
+        if STATE["scope_depth"]:
+            raise RuntimeError("cannot select inside ScopedModification")
+        STATE["selected"] = [n.uid() for n in nodes]
+
+    ls.set_selected_nodes = set_selected_nodes
+    ls.get_selected_nodes = lambda stack: [STATE["nodes"][u] for u in STATE["selected"]]
+    ls.set_selection_type = lambda n, t: STATE.__setitem__("selection_type", t)
+
+    class ScopedModification:
+        def __init__(self, name):
+            self.name = name
+
+        def __enter__(self):
+            STATE["scope_depth"] += 1
+            STATE["history"].append(self.name)
+
+        def __exit__(self, *exc):
+            STATE["scope_depth"] -= 1
+
+    ls.ScopedModification = ScopedModification
+    for name in ("create_smart_material", "create_smart_mask"):
+        setattr(ls, name, lambda node, n: Resource(ResourceID("user", n), rs.Usage.SMART_MATERIAL))
+
+    def _export(node, name, path):
+        Path(path).write_text("smart")
+
+    ls.export_as_smart_material = _export
+    ls.export_as_smart_mask = _export
+
+    # ---- project / display / js / misc
+    pj = mod("project")
+    pj.is_open = lambda: True
+    pj.is_busy = lambda: False
+    pj.is_in_edition_state = lambda: True
+    pj.execute_when_not_busy = lambda fn: fn()
+    pj.name = lambda: "fake"
+
+    class Metadata:
+        store: dict = {}
+
+        def __init__(self, ctx):
+            self.d = Metadata.store.setdefault(ctx, {})
+
+        def list(self):
+            return list(self.d)
+
+        def get(self, k):
+            return self.d.get(k)
+
+        def set(self, k, v):
+            self.d[k] = v
+
+    pj.Metadata = Metadata
+    pj.save_as_copy = lambda path, mode=None: Path(path).write_text("spp")
+    pj.MeshReloadingSettings = lambda **kw: kw
+
+    def reload_mesh(path, settings, cb):
+        cb("SUCCESS")
+
+    pj.reload_mesh = reload_mesh
+
+    dp = mod("display")
+    dp.ToneMappingFunction = _enum("ToneMappingFunction", "Linear ACES")
+    dp.get_environment_resource = lambda: STATE["display"].get("env")
+    dp.set_environment_resource = lambda r: STATE["display"].__setitem__("env", r)
+    dp.get_color_lut_resource = lambda: None
+    dp.set_color_lut_resource = lambda r: STATE["display"].__setitem__("lut", r)
+    dp.get_tone_mapping = lambda: STATE["display"].get("tm", dp.ToneMappingFunction.Linear)
+    dp.set_tone_mapping = lambda t: STATE["display"].__setitem__("tm", t)
+
+    js = mod("js")
+    js.evaluate = fake_js
+
+    ex = mod("export")
+    ex.MeshExportOption = _enum("MeshExportOption", "BaseMesh TriangulatedMesh TessellationNormalsBaseMesh "
+                                "TessellationRecomputeNormals")
+
+    def export_mesh(path, option):
+        Path(path).write_text("mesh")
+        return types.SimpleNamespace(status="Success", message="")
+
+    ex.export_mesh = export_mesh
+
+    bk = mod("baking")
+    bk.MeshMapUsage = ts.MeshMapUsage
+    ev = mod("event")
+    ev.DISPATCHER = types.SimpleNamespace(connect_strong=lambda cls, cb: None, connect=lambda cls, cb: None)
+    for name in ("BakingProcessEnded", "BakingProcessProgress", "BakingProcessAboutToStart", "TextureStateEvent",
+                 "LayerStacksModelDataChanged", "BusyStatusChanged"):
+        setattr(ev, name, type(name, (), {}))
+    app = mod("application")
+    app.engine_computations_status = lambda: True
+    app.version = lambda: "12.2.0"
+    mod("ui")
+    lg = mod("logging")
+    lg.info = lg.warning = lg.error = lambda *a: None
+    mod("properties").Property = Property
+    return m
+
+
+def fake_js(code):
+    """alg.shaders.* in Painter's JavaScript API, enough for the display ops."""
+    sh = STATE["shaders"]
+    if "alg.shaders.instances()" in code and "out.push" in code:
+        return [{"instance": {"id": i, "label": s["label"]}, "parameters": dict(s["params"])}
+                for i, s in sh.items()]
+    if "setParameters" in code:
+        sid = json.loads(code.split("var id=")[1].split(";")[0])
+        vals = json.loads(code.split("var v=")[1].split(";try")[0])
+        sh[sid]["params"].update(vals)
+        return "setParameters"
+    if code.startswith("alg.shaders.parameters("):
+        sid = json.loads(code[len("alg.shaders.parameters("):-1])
+        return dict(sh[sid]["params"])
+    raise RuntimeError("unsupported js in fake: " + code[:60])
+
+
+STATE: dict[str, Any] = {}
+
+
+def reset(sets=None) -> dict[str, Any]:
+    """A fresh project: texture sets 'Body' (meshes Hull, Canopy, Wheel_L, Wheel_R) and
+    'Wings' (Wing_L, Wing_R; UDIM tiles 1001, 1002)."""
+    mods = sys.modules
+    ts = mods["substance_painter.textureset"]
+    rs = mods["substance_painter.resource"]
+    STATE.update({"nodes": {}, "log": [], "history": [], "scope_depth": 0, "selected": [], "display": {},
+                  "project_resources": [],
+                  "substance_params": {"Metal Edge Wear": {"Level": (0.5, "Wear Level"),
+                                                           "Seed": (3, "Random Seed"),
+                                                           "Mode": (1, "Mode", {"Soft": 0, "Hard": 1})},
+                                       "Grunge Map 003": {"Balance": (0.5, "Balance"),
+                                                          "Contrast": (0.5, "Contrast")},
+                                       "Iron Raw": {"Roughness": (0.4, "Roughness")}},
+                  "shaders": {0: {"label": "Main shader", "params": {"emissive_intensity": 1.0,
+                                                                     "height_force": 1.0}}}})
+    sRGB = ts.ChannelFormat.sRGB8
+    L8 = ts.ChannelFormat.L8
+    base = {ts.ChannelType.BaseColor: sRGB, ts.ChannelType.Height: ts.ChannelFormat.L16F,
+            ts.ChannelType.SpecularRoughness: L8, ts.ChannelType.BaseMetalness: L8,
+            ts.ChannelType.Normal: ts.ChannelFormat.RGB16F}
+    STATE["sets"] = sets or [ts.TextureSet("Body", base, ["Hull", "Canopy", "Wheel_L", "Wheel_R"]),
+                             ts.TextureSet("Wings", base, ["Wing_L", "Wing_R"], tiles=[(0, 0), (1, 0)])]
+    STATE["active"] = STATE["sets"][0].stack
+    U = rs.Usage
+    STATE["shelf"] = [rs.Resource(rs.ResourceID("starter_assets", n), u) for n, u in (
+        ("Metal Edge Wear", U.GENERATOR), ("Grunge Map 003", U.PROCEDURAL), ("Blur", U.FILTER),
+        ("Iron Raw", U.BASE_MATERIAL), ("Dirt Mask", U.SMART_MASK), ("Studio White Soft", U.ENVIRONMENT))]
+    return STATE
+
+
+def install():
+    """Fake Painter + stub PySide6 in sys.modules; import the bridge package fresh."""
+    root = types.ModuleType("substance_painter")
+    root.__path__ = []
+    sys.modules["substance_painter"] = root
+    for name, module in build().items():
+        sys.modules["substance_painter." + name] = module
+        setattr(root, name, module)
+    for name in ("PySide6", "PySide6.QtCore", "PySide6.QtGui", "PySide6.QtWidgets", "PySide6.QtNetwork"):
+        sys.modules[name] = mock.MagicMock(name=name)
+    for key in [k for k in sys.modules if k.startswith("substance_painter_mcp_bridge")]:
+        del sys.modules[key]
+    if str(BRIDGE) not in sys.path:
+        sys.path.insert(0, str(BRIDGE))
+    pkg = importlib.import_module("substance_painter_mcp_bridge.ops")
+    reset()
+    return pkg
