@@ -39,7 +39,43 @@ See the `painter_surface_paint` docstring for the full mask language. Example:
 * `parts_touched`: area share per part, to catch overspill.
 * `symmetry_x` (with `"expect_symmetry": true`): painted texels with no mirror partner.
 
-## Speed (F.3, 2 × 2048², cloud CPU)
-* local edits (lines, discs, text, decals): 1–3 s per document (only texels near the shape are evaluated)
-* global effects (3D noise, edge wear): 8–20 s per layer
-* re-sending a document where only colours changed: 0.3 s (masks are cached by expression)
+## Speed (F.3 jet, 22k triangles, 2 x 2048^2 texture sets, 4-core cloud CPU)
+| step | before | now |
+|---|---|---|
+| load: geometry atlases | 8.4 s | 4.1 s, 1.6 s from the disk cache |
+| demo1 document, full compile (11 layers) | 78.5 s | 8-9 s |
+| re-send unchanged document | 2 s | 0.6 s |
+| edit edge-wear levels / panel-line width | ~20 s | 0.8 s / 2.1 s |
+
+How: masks are evaluated on compact per-texel arrays; a product evaluates its cheapest,
+most selective factor first and every later factor only where the result can still be
+non-zero (noise only near edges, curve distance only on upward-facing skin...); local
+shapes query a spatial grid; KD-tree queries are parallel and k=8 only where the normal
+gate needs it; expensive terms are memoised by texel subset so edits recompute only what
+changed; texture sets compile in parallel; atlases rasterize vectorized, in parallel, and
+are cached on disk. Inside UV islands the masks are identical to the old engine.
+
+## Any mesh
+* Tolerances are relative to the model size (a 7 cm toy car and a 28 m jet behave alike).
+* UDIM: a material whose UVs span several tiles gives one atlas per tile, keyed
+  `"Material.1002"`; a material on a single off-origin tile wraps into 0..1.
+* Stacked / overlapping UV islands are detected at load (`uv_overlaps`): paint on one copy
+  shows on all, fine for symmetric paint, wrong for text and decals.
+* Paint normals are continuous across UV seams (many assets split shading normals there),
+  hard edges sharper than 50 degrees stay hard.
+* Edge wear skips edges the model shades smoothly (`respect_smoothing`), so low-poly smooth
+  surfaces get no facet dashes. Densely sampled chains are split at long 3D chords
+  (`split_chords`).
+* The seam check skips spots the texture cannot resolve (UV islands thinner than a texel)
+  and reports them as `unresolved_seam_edges`.
+
+## Reference pictures (`painter_surface_reference`)
+Register a blueprint, photo or render to a view of the model by silhouette, with no point
+pairs: moments for the 8 axis orientations (rotated or mirrored references are found),
+then a robust least-squares fit on boundary distance fields that ignores outline parts that
+genuinely differ (stores, wing sweep). F.3 top/bottom renders: IoU 0.89, median boundary
+error 2 px, 1.5 s, with the external tanks reported as mismatch. Afterwards:
+* pick or trace on the reference picture itself (`ref_id`);
+* paint from it: `{"reference": {"ref_id", "mode": "color"|"dark_lines"|"luma"}}` projects
+  the picture onto every texel the view sees (depth tested), e.g. a colour-keyed roundel or
+  the reference's own panel lines as a first draft or a check.

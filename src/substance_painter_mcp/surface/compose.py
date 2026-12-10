@@ -84,7 +84,7 @@ class _LRU:
 # results of expensive leaf terms, keyed by (atlas, term, texel subset): an edit that only
 # changes cheap terms or levels re-uses the curve distances and noise of the last build
 _MEMO = _LRU(int(os.environ.get("SPMCP_MEMO_MB", "768")) << 20)
-_MEMO_OPS = {"curves", "band", "edges", "noise", "decal", "text"}
+_MEMO_OPS = {"curves", "band", "edges", "noise", "decal", "text", "project"}
 # compiled masks as compact uint8 per valid texel, keyed by PNG path (for previews)
 MASKS = _LRU(int(os.environ.get("SPMCP_MASKS_MB", "512")) << 20)
 
@@ -137,7 +137,7 @@ def _text_image(text, font=None, px=256):
 # selective terms run first and expensive ones (noise, curve distance) only see the texels
 # where the product can still be non-zero
 _COST = {"all": 0, "parts": 0, "not_parts": 0, "box": 1, "halfspace": 1, "gradient": 1, "facing": 1,
-         "disc": 1, "threshold": 1, "decal": 2, "text": 2, "curves": 4, "band": 4, "edges": 4, "noise": 5}
+         "disc": 1, "threshold": 1, "decal": 2, "text": 2, "project": 2, "curves": 4, "band": 4, "edges": 4, "noise": 5}
 
 
 def _cost(e) -> int:
@@ -274,6 +274,10 @@ class Compiler:
     def _stamp(self, a):
         """Modification times of files a term reads, so edited files are never served stale."""
         out = []
+        if isinstance(a, dict) and "ref" in a:
+            ref = self.shared.get("refs", {}).get(a["ref"])
+            if ref is not None:
+                out.append(hash(np.asarray(ref["A"]).tobytes()) ^ id(ref["image"]))
         for k in ("chains", "image"):
             p = a.get(k) if isinstance(a, dict) else None
             if isinstance(p, str):
@@ -309,7 +313,35 @@ class Compiler:
             w = h * img.shape[1] / img.shape[0]
             cov, _ = F.decal_v(at, dom, img, a["center"], a["right"], a["up"], (w, h), float(a.get("max_angle", 70)))
             return cov
+        if op == "project":
+            return self._project(a, at, dom)
         raise DocError(f"unknown mask operator '{op}'")
+
+    def _project(self, a, at, dom):
+        """A registered reference image, seen through its view, on the texels that view sees.
+        a: {"ref": id, "mode": "color"|"dark_lines"|"luma"|"alpha", "color", "tol", "width_px"}
+        (the session fills shared["refs"][id] = {"cam", "depth", "image", "A"})."""
+        from . import register as G
+
+        ref = self.shared.get("refs", {}).get(a["ref"])
+        if ref is None:
+            raise DocError(f"unknown reference '{a['ref']}': register it first (painter_surface_reference)")
+        mode = a.get("mode", "color")
+        vkey = ("refvals", a["ref"], mode, str(a.get("color")), float(a.get("tol", 0.12)), float(a.get("width_px", 3)))
+        vals = self.shared.get(vkey)
+        if vals is None:
+            img = ref["image"]
+            if mode == "color":
+                src = G.colour_key(img, a["color"], float(a.get("tol", 0.12)))
+            elif mode == "dark_lines":
+                src = G.dark_lines(img, float(a.get("width_px", 3)))
+            elif mode == "alpha" and img.ndim == 3 and img.shape[2] == 4:
+                src = img[..., 3].astype(np.float32) / 255.0
+            else:
+                im = img.astype(np.float32) / 255.0
+                src = im[..., :3] @ np.array([0.299, 0.587, 0.114], np.float32) if im.ndim == 3 else im
+            vals = self.shared[vkey] = G.warp_image(src, ref["A"], ref["depth"].shape)[..., 0]
+        return G.project_values(at, dom, ref["cam"], ref["depth"], vals, float(a.get("facing_min", 0.15)))
 
     def _product(self, op, terms, at, dom):
         n = len(dom)
