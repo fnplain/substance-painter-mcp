@@ -1836,13 +1836,13 @@ def surface_scene(params: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # refuse parameters an op does not read (worked out from this file's source)
 # ---------------------------------------------------------------------------
-from . import projectops, stackops  # noqa: E402,F401  (import registers their ops)
+from . import projectops, stackops, wearops  # noqa: E402,F401  (import registers their ops)
 
 try:
     from . import paramcheck, registry
 
     _known: dict = {}
-    for _mod in (__file__, stackops.__file__, projectops.__file__):
+    for _mod in (__file__, stackops.__file__, projectops.__file__, wearops.__file__):
         with open(_mod, encoding="utf-8") as _fh:
             _known.update(paramcheck.known_params(_fh.read()))
     registry.set_known_params(_known)

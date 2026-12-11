@@ -554,3 +554,82 @@ def painter_validate(rules_json: str | dict | None = None) -> str:
     if not isinstance(rules, dict):
         return _err(ValueError("rules_json must be an object"))
     return _call("project.validate", rules, timeout=120)
+
+
+# ---------------------------------------------------------------------------
+# wear: edge wear, dirt, dust, rust ... as editable, controllable layers
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+def painter_add_wear(kind: str, parts: str | list[str] | None = None,
+                     exclude_parts: str | list[str] | None = None, texture_sets: str | list[str] = "*",
+                     amount: float | None = None, sharpness: float | None = None,
+                     breakup: float | None = None, scale: float | None = None,
+                     width: float | None = None, seed: int | None = None,
+                     facing: str | list[float] | None = None, height_json: str | dict[str, Any] | None = None,
+                     material: str | None = None, color: str | None = None,
+                     roughness: float | None = None, metallic: float | None = None,
+                     opacity: float | None = None, name: str | None = None, group: str | None = "Wear",
+                     smart_mask: str | None = None, options_json: str | dict[str, Any] | None = None) -> str:
+    """ADD WEAR (edge wear, dirt, dust, rust ...) as a normal, editable Painter layer, with
+    every control a real slider. One layer per texture set, one undo step. Re-sending the
+    same name replaces that layer, so tuning is: call again with new numbers.
+
+    kind: edge_wear (paint chipped off edges, bare metal), edge_scuff (edges polished shiny,
+          roughness only), edge_primer (chipped down to primer), dirt (crevices + grunge),
+          grime (dark in cavities), dust (on up-facing surfaces), rust (spreads + drips),
+          water_stains (dark streaks down), sun_fade (bleached where the sky hits),
+          custom (only your facing / height / smart_mask / options), or "list".
+    Where:
+      parts / exclude_parts: mesh part names (substring or /regex/); texture sets without
+          a matching part are skipped. texture_sets: "*" or names.
+      facing: limit to faces pointing a way: up, down, front, back, left, right or [x, y, z].
+      height_json: {"from": "bottom"|"top", "amount": 0..1, "sharpness": 0..1} limits to the
+          lower / upper part, e.g. mud or rust splashing up from the ground.
+      smart_mask: add one of Painter's smart masks (e.g. "Edges Scratched", "Dust Soft",
+          "Rust Drips") into the mask, multiplied with the rest.
+    How much / what it looks like:
+      amount 0..1 coverage, sharpness 0..1 (soft fade .. crisp edge), breakup 0..1 (how
+      chipped / patchy), scale 1..16 (size of that breakup), width 0..16 (edge presets: how
+      far wear runs from the edge), seed (another random pattern).
+      material ("pbr:copper", "pbr:aluminium", or a substance material from the shelf),
+      color ('#rrggbb'), roughness, metallic, opacity (whole layer).
+    options_json: anything else, e.g. {"drips": 0.5} (rust), {"curvature": 0.8,
+      "cavity_mask": 0.2} (edge presets), {"parameters": {"Use_Triplanar": 1}} (exact
+      generator parameters), {"fill": {...painter_set_fill channels...}}, {"extra_mask":
+      [effect specs as painter_add_effect takes]}, {"facing_amount": 0.6}, {"replace": false}.
+
+    Returns per texture set: layer uid, the knobs as applied (with the real Painter
+    parameter each one set), any knob Painter could not place (never silently dropped), and
+    the generator's full parameter list for fine tuning with painter_set_source_params.
+    """
+    from . import wear
+
+    try:
+        if kind.strip().lower() == "list":
+            return json.dumps({"presets": wear.describe_presets(),
+                               "knobs": list(wear.KNOBS)}, indent=2)
+        o: dict[str, Any] = dict(_json_arg(options_json, "options_json") or {}) if options_json else {}
+        for key, value in (("parts", parts), ("exclude_parts", exclude_parts), ("amount", amount),
+                           ("sharpness", sharpness), ("breakup", breakup), ("scale", scale),
+                           ("width", width), ("seed", seed), ("facing", facing), ("material", material),
+                           ("color", color), ("roughness", roughness), ("metallic", metallic),
+                           ("opacity", opacity), ("name", name), ("smart_mask", smart_mask)):
+            if value is not None:
+                o[key] = value
+        if isinstance(o.get("parts"), str) and o["parts"].lstrip().startswith("["):
+            o["parts"] = _json_arg(o["parts"], "parts")
+        if isinstance(o.get("exclude_parts"), str) and o["exclude_parts"].lstrip().startswith("["):
+            o["exclude_parts"] = _json_arg(o["exclude_parts"], "exclude_parts")
+        if isinstance(o.get("facing"), str) and o["facing"].lstrip().startswith("["):
+            o["facing"] = _json_arg(o["facing"], "facing")
+        if height_json is not None:
+            o["height"] = height_json if isinstance(height_json, dict) or height_json in ("bottom", "top") \
+                else _json_arg(height_json, "height_json")
+        o["texture_sets"] = _names(texture_sets, "texture_sets")
+        o["group"] = group
+        plan = wear.plan(kind, o)
+    except Exception as exc:  # noqa: BLE001
+        return _err(exc)
+    return _call("wear.add", plan)

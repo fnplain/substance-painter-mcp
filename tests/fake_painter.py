@@ -903,7 +903,9 @@ def build() -> dict[str, types.ModuleType]:
     ls.insert_anchor_point_effect = insert_anchor_point_effect
 
     def insert_smart_mask(pos, rid):
-        return [_place(GeneratorEffectNode, pos), _place(FilterEffectNode, pos)]
+        g = _place(GeneratorEffectNode, pos)
+        g._src = SourceSubstance(rid)  # a smart mask's generators carry their own sliders
+        return [g, _place(FilterEffectNode, pos)]
 
     ls.insert_smart_mask = insert_smart_mask
 
