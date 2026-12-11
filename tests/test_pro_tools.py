@@ -51,8 +51,8 @@ def test_fill_channels_survive_the_active_channel_reset(P):
     # aliases resolved to the OpenPBR channels this texture set has
     assert out["active_channels"] == ["BaseColor", "BaseMetalness", "SpecularRoughness"]
     assert out["channels"]["BaseColor"] == {"color": "#7a5c3e"}
-    assert out["channels"]["SpecularRoughness"] == {"color": 0.65}
-    assert out["channels"]["BaseMetalness"] == {"color": 1.0}
+    assert out["channels"]["SpecularRoughness"] == {"value": 0.65}
+    assert out["channels"]["BaseMetalness"] == {"value": 1.0}
 
 
 def test_fill_rejects_missing_channel_with_the_list(P):
@@ -394,8 +394,8 @@ def test_pbr_metal_preset_with_override(P):
     uid = fill(P)
     out = P.call("fill.set", uid=uid, material="pbr:gold", channels={"Roughness": 0.15})
     assert out["channels"]["BaseColor"] == {"color": "#ffe39d"}
-    assert out["channels"]["SpecularRoughness"] == {"color": 0.15}
-    assert out["channels"]["BaseMetalness"] == {"color": 1.0}
+    assert out["channels"]["SpecularRoughness"] == {"value": 0.15}
+    assert out["channels"]["BaseMetalness"] == {"value": 1.0}
     with pytest.raises(P.OpError, match="pbr:iron"):
         P.call("fill.set", uid=uid, material="pbr:unobtainium")
 
@@ -420,3 +420,43 @@ def test_recipe_library_save_list_apply(tmp_path, monkeypatch):
     assert applied["op"] == "stack.apply" and applied["recipe"]["recipe"][0]["name"] == "Gold"
     assert "no saved recipe" in tools_pro.painter_stack_recipe("apply", recipe_json="nope")
     assert json.loads(tools_pro.painter_stack_recipe("delete", name="Gold_trim"))["deleted"]
+
+
+def test_move_keeps_references_to_anchors_inside_the_moved_layer(P):
+    a, b = fill(P, "Wear"), fill(P, "Dirt")
+    P.call("effects.insert", uid=a, kind="anchor", name="WearMask")
+    P.call("fill.set", uid=b, channels={"Height": {"anchor": "WearMask"}})
+    new = P.call("layers.edit", uid=a, move={"above": b})["edited"][0]["new_uid"]
+    assert P.names() == ["Wear", "Dirt"]
+    h = P.call("layers.inspect", uid=b)["fill"]["channels"]["Height"]
+    anchor_uid = P.call("layers.inspect", uid=new, deep=True)["mask_effects"][0]["uid"]
+    assert h == {"anchor": "WearMask", "anchor_uid": anchor_uid}
+
+
+def test_capture_reports_a_dangling_anchor_reference(P):
+    a, b = fill(P, "Wear"), fill(P, "Dirt")
+    anchor = P.call("effects.insert", uid=a, kind="anchor", name="WearMask")["inserted"][0]["uid"]
+    P.call("fill.set", uid=b, channels={"BaseColor": "#202020", "Height": {"anchor": "WearMask"}})
+    F.STATE["nodes"].pop(anchor)
+    P.node(a).mask.clear()
+    cap = P.call("stack.capture", uids=[b])
+    assert cap["recipe"][0]["channels"] == {"BaseColor": "#202020"}
+    assert "deleted anchor" in cap["warnings"][0]
+
+
+def test_reload_plugin_works_on_first_upgrade_and_again(P):
+    import sys
+
+    import substance_painter_mcp_bridge as pkg
+    from substance_painter_mcp_bridge import registry
+
+    for name in ("substance_painter_mcp_bridge.stackops", "substance_painter_mcp_bridge.projectops"):
+        sys.modules.pop(name, None)                 # an older plugin without these modules
+        if hasattr(pkg, name.rsplit(".", 1)[1]):
+            delattr(pkg, name.rsplit(".", 1)[1])
+    pkg.reload_plugin()
+    pkg.reload_plugin()
+    reg = sys.modules["substance_painter_mcp_bridge.registry"]
+    assert {"fill.set", "display.set", "layers.tree"} <= set(reg.op_names())
+    assert reg._KNOWN.get("fill.set") is not None
+    del registry

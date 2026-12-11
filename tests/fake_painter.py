@@ -342,7 +342,11 @@ def build() -> dict[str, types.ModuleType]:
 
     class SourceReference:
         def __init__(self, anchor):
-            self.anchor = anchor
+            self._anchor = anchor
+
+        @property
+        def anchor(self):                        # a deleted anchor reads as None
+            return self._anchor if self._anchor.uid() in STATE["nodes"] else None
 
     src = mod("source")
     src.SourceSubstance, src.SourceUniformColor = SourceSubstance, SourceUniformColor
@@ -630,8 +634,8 @@ def build() -> dict[str, types.ModuleType]:
             return src.SourceMode.Material if self.material is not None else src.SourceMode.Split
 
         def _wrap(self, s):
-            if isinstance(s, cm.Color):
-                return SourceUniformColor(s)
+            if isinstance(s, cm.Color):          # live: a colour without a space comes back as sRGB
+                return SourceUniformColor(cm.Color(*s.value_raw, s.color_space or cm.GenericColorSpace.sRGB))
             if isinstance(s, AnchorPointEffectNode):
                 return SourceReference(s)
             if s.name in STATE["substance_params"]:

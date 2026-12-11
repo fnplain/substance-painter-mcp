@@ -30,7 +30,8 @@ def op(name: str) -> Callable[[Op], Op]:
     """Register a function as the handler for ``name``."""
 
     def decorate(fn: Op) -> Op:
-        if name in _OPS:
+        prev = _OPS.get(name)
+        if prev is not None and (prev.__module__, prev.__qualname__) != (fn.__module__, fn.__qualname__):
             raise RuntimeError(f"Duplicate op registration: {name}")
         _OPS[name] = fn
         return fn

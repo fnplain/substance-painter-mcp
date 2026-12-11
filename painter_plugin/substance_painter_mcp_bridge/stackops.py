@@ -28,7 +28,15 @@ import substance_painter.resource as resource
 import substance_painter.textureset as textureset
 
 from . import marshal, scope
-from .ops import _enum_member, _node, _require_project, _resource_from_params, _texture_set, _try, _tsname
+from .ops import (
+    _enum_member,
+    _node,
+    _require_project,
+    _resource_from_params,
+    _texture_set,
+    _try,
+    _tsname,
+)
 from .registry import OpError, op, require
 
 # ---------------------------------------------------------------------------
@@ -824,7 +832,11 @@ def _plain(v: Any) -> Any:
     """JSON-safe value of a parameter field: enums by name, dataclasses as dicts."""
     if _fields(v):
         return {f: _plain(getattr(v, f, None)) for f in _fields(v)}
-    if v is not None and not isinstance(v, (bool, int, float, str, list, tuple, dict)) and hasattr(v, "name"):
+    if (
+        v is not None
+        and not isinstance(v, (bool, int, float, str, list, tuple, dict))
+        and hasattr(v, "name")
+    ):
         return _cname(v)
     if isinstance(v, (list, tuple)):
         return [_plain(x) for x in v]
@@ -940,11 +952,20 @@ def symmetry_out(node: Any) -> Any:
     return out
 
 
-def _source_out(src: Any) -> Any:
+def _scalar(c: Any) -> Any:
+    raw = _try(lambda: c.value_raw) or _try(lambda: c.value)
+    return round(float(raw[0]), 4) if raw else None
+
+
+def _source_out(src: Any, scalar: bool = False) -> Any:
+    """A channel source as JSON. Uniform values of greyscale channels (roughness, metallic,
+    height, mask values) are numbers; colours are '#rrggbb' sRGB."""
     if src is None:
         return None
     kind = type(src).__name__
     if kind == "SourceUniformColor":
+        if scalar:
+            return {"value": _scalar(_try(src.get_color))}
         return {"color": color_out(_try(src.get_color))}
     out: dict[str, Any] = {"type": kind.replace("Source", "").lower()}
     rid = _try(lambda: src.resource_id)
@@ -956,8 +977,10 @@ def _source_out(src: Any) -> Any:
         out["color_space"] = marshal.value(_try(src.get_color_space))
     if kind == "SourceReference":
         anchor = _try(lambda: src.anchor)
-        if anchor is not None:
+        if anchor is not None and _try(anchor.uid) is not None:
             out = {"anchor": _try(anchor.get_name), "anchor_uid": _try(anchor.uid)}
+        else:
+            out = {"anchor": None, "broken": True}
     return out
 
 
@@ -966,15 +989,19 @@ def fill_out(node: Any) -> dict[str, Any]:
     mode = _try(lambda: node.source_mode)
     out["source_mode"] = _cname(mode) if mode is not None else "mono"
     if mode is None:
-        out["value"] = _source_out(_try(lambda: node.get_source(None)))
+        out["value"] = _source_out(_try(lambda: node.get_source(None)), scalar=True)
     else:
         active = sorted(_try(lambda: node.active_channels) or [], key=_cname)
         out["active_channels"] = [_cname(c) for c in active]
         if _cname(mode) == "Material":
             out["material"] = _source_out(_try(node.get_material_source))
         else:
+            stack = node.get_stack()
             out["channels"] = {
-                _cname(c): _source_out(_try(lambda c=c: node.get_source(c))) for c in active
+                _cname(c): _source_out(
+                    _try(lambda c=c: node.get_source(c)), scalar=not _is_color_channel(stack, c)
+                )
+                for c in active
             }
     out["projection"] = projection_out(node)
     sym = symmetry_out(node)
@@ -1493,7 +1520,21 @@ _EFFECT_KINDS = {
 }
 
 
-def _fill_recipe(node: Any) -> dict[str, Any]:
+def _default_uv(proj: dict[str, Any]) -> bool:
+    """UV projection with Painter's default settings: nothing worth recording."""
+    t = proj.get("uv_transformation") or {}
+    return (
+        proj.get("mode") == "UV"
+        and proj.get("filtering_mode") in (None, "BilinearHQ")
+        and proj.get("uv_wrapping_mode") in (None, "Repeat")
+        and t.get("scale") in (None, [1.0, 1.0])
+        and t.get("rotation") in (None, 0.0)
+        and t.get("offset") in (None, [0.0, 0.0])
+        and t.get("scale_mode") in (None, "Factors")
+    )
+
+
+def _fill_recipe(node: Any, warnings: list[str] | None = None) -> dict[str, Any]:
     f = fill_out(node)
     out: dict[str, Any] = {}
     if f["source_mode"] == "mono":
@@ -1508,10 +1549,19 @@ def _fill_recipe(node: Any) -> dict[str, Any]:
                 out["parameters"] = m["parameters"]
         out["active_channels"] = f["active_channels"]
     else:
-        out["channels"] = {k: _recipe_source(v) for k, v in (f.get("channels") or {}).items()}
+        out["channels"] = {}
+        for k, v in (f.get("channels") or {}).items():
+            r = _recipe_source(v)
+            if r is None:
+                if warnings is not None:
+                    warnings.append(
+                        f"{f.get('name')!r} {k}: references a deleted anchor point; left out"
+                    )
+                continue
+            out["channels"][k] = r
         out["active_channels"] = f["active_channels"]
     proj = f.get("projection")
-    if proj and proj.get("mode") != "Fill":
+    if proj and proj.get("mode") != "Fill" and not _default_uv(proj):
         out["projection"] = _projection_recipe(proj)
     if f.get("symmetry"):
         out["symmetry"] = f["symmetry"]
@@ -1547,10 +1597,12 @@ def _projection_recipe(proj: dict[str, Any]) -> dict[str, Any]:
 
 
 def _recipe_source(s: Any) -> Any:
-    if not s:
+    if not s or s.get("broken"):
         return None
     if "color" in s and len(s) == 1:
         return s["color"]
+    if "value" in s and len(s) == 1:
+        return s["value"]
     if "anchor" in s:
         return {"anchor": s["anchor"]}
     out = {"resource": s.get("resource")}
@@ -1573,7 +1625,7 @@ def capture(node: Any, warnings: list[str]) -> dict[str, Any]:
     if b.get("blending_mode") not in (None, "Normal"):
         r["blending_mode"] = b["blending_mode"]
     if kind == "fill":
-        r.update(_fill_recipe(node))
+        r.update(_fill_recipe(node, warnings))
     elif kind in ("generator", "filter"):
         s = _source_out(_try(node.get_source)) or {}
         r["resource"] = s.get("resource")
@@ -1916,6 +1968,66 @@ def _placement(key: str, target: Any, uid: int):
     return [ref.get_texture_set()], near
 
 
+def _subtree(node: Any) -> list[Any]:
+    out = [node]
+    for _w, child in _children(node):
+        out += _subtree(child)
+    return out
+
+
+def _anchor_refs(anchor_uids: set[int], skip: set[int]) -> list[tuple[Any, str, Any, str]]:
+    """Every place outside ``skip`` that reads one of these anchors:
+    (node, "channel" | "material" | "input", channel or input name, anchor name)."""
+    found = []
+
+    def check(src, node, where, key):
+        if src is not None and type(src).__name__ == "SourceReference":
+            a = _try(lambda: src.anchor)
+            if a is not None and _try(a.uid) in anchor_uids:
+                found.append((node, where, key, _try(a.get_name)))
+
+    for node in _all_nodes():
+        if node.uid() in skip:
+            continue
+        if isinstance(node, (layerstack.FillLayerNode, layerstack.FillEffectNode)):
+            mode = _try(lambda node=node: node.source_mode)
+            if mode is None:
+                check(_try(lambda node=node: node.get_source(None)), node, "channel", None)
+            else:
+                check(_try(node.get_material_source), node, "material", None)
+                for c in _try(lambda node=node: node.active_channels) or []:
+                    check(_try(lambda node=node, c=c: node.get_source(c)), node, "channel", c)
+        sub = None
+        if isinstance(node, (layerstack.GeneratorEffectNode, layerstack.FilterEffectNode)):
+            sub = _try(node.get_source)
+        elif isinstance(node, (layerstack.FillLayerNode, layerstack.FillEffectNode)):
+            sub = _try(node.get_material_source)
+        for ident in (
+            (_try(lambda sub=sub: list(sub.image_inputs)) or []) if sub is not None else []
+        ):
+            check(_try(lambda sub=sub, ident=ident: sub.get_source(ident)), sub, "input", ident)
+    return found
+
+
+def _repoint(refs: list[tuple[Any, str, Any, str]], new_root: Any, warnings: list[str]) -> None:
+    by_name = {
+        _try(n.get_name): n
+        for n in _subtree(new_root)
+        if isinstance(n, layerstack.AnchorPointEffectNode)
+    }
+    for node, where, key, name in refs:
+        anchor = by_name.get(name)
+        if anchor is None:
+            warnings.append(
+                f"anchor {name!r} not found after the move; a reference was not restored"
+            )
+            continue
+        if where == "material":
+            node.set_material_source(anchor)
+        else:
+            node.set_source(key, anchor)
+
+
 def relocate(uids: list[int], where: Any, keep: bool) -> list[dict[str, Any]]:
     """Copy (keep=True) or move nodes by re-creating them from a captured recipe. Painter's
     API has no move or duplicate; paint strokes cannot be read, so paint layers (and groups
@@ -1951,8 +2063,18 @@ def relocate(uids: list[int], where: Any, keep: bool) -> list[dict[str, Any]]:
                     kind="has_instances",
                 )
             sets, pos_for_set = _placement(key, target, uid)
+            refs = []
+            if not keep:
+                inside = _subtree(node)
+                anchors = {
+                    n.uid() for n in inside if isinstance(n, layerstack.AnchorPointEffectNode)
+                }
+                if anchors:
+                    refs = _anchor_refs(anchors, {n.uid() for n in inside})
             res = apply_recipe([recipe], pos_for_set, sets, "")["applied"][0]
             if not keep:
+                if refs and res["created"]:
+                    _repoint(refs, _node(res["created"][0]), warnings)
                 layerstack.delete_node(node)
             out.append(
                 {
