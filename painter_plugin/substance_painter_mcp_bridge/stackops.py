@@ -721,6 +721,51 @@ def pbr_channels(name: str) -> dict[str, Any]:
     return {"BaseColor": _linear_to_srgb_hex(PBR_METALS[key]), "Metallic": 1.0, "Roughness": 0.3}
 
 
+def _material_candidates(name: str) -> list[Any]:
+    """Shelf substances usable as a fill material, best name match first."""
+    want = _norm(name)
+    seen, ranked = set(), []
+    for usage in ("basematerial", "material", "procedural"):
+        for res in _try(lambda usage=usage: resource.search(f"u:{usage}")) or []:
+            rid = res.identifier()
+            if rid.url() in seen:
+                continue
+            names = {_norm(rid.name), _norm(rid.name.split("/")[-1]), _norm(_try(res.gui_name) or "")}
+            if want in names:
+                rank = 0
+            elif any(want in n for n in names if n):
+                rank = 1
+            else:
+                continue
+            kind = _cname(_try(res.type)) or ""
+            if kind and kind.upper() not in ("SUBSTANCE", "SUBSTANCE_PACKAGE"):
+                continue
+            seen.add(rid.url())
+            ranked.append((rank, usage != "basematerial", rid))
+    return [rid for *_k, rid in sorted(ranked, key=lambda t: (t[0], t[1]))]
+
+
+def set_material(node: Any, m: Any) -> None:
+    """A substance material as the fill's material. Painter accepts only substance materials,
+    so name matches are tried in order until one is accepted."""
+    if isinstance(m, dict) or (isinstance(m, str) and "://" in m):
+        node.set_material_source(resource_id(m, ("BASE_MATERIAL",)))
+        return
+    tried = []
+    for rid in _material_candidates(str(m))[:6]:
+        try:
+            node.set_material_source(rid)
+            return
+        except ValueError as exc:
+            tried.append(f"{rid.name}: {exc}")
+    raise OpError(
+        f"No substance material matching {m!r} that Painter accepts as a fill material"
+        + (f" (refused: {'; '.join(tried)})" if tried else "")
+        + ". painter_search_resources(usage='base_material') lists them; or use 'pbr:<metal>'.",
+        kind="unknown_resource",
+    )
+
+
 def apply_fill(
     node: Any, spec: dict[str, Any], anchors: dict[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -757,7 +802,7 @@ def apply_fill(
         if isinstance(m, dict) and ("anchor" in m or "anchor_uid" in m):
             node.set_material_source(_anchor(m, anchors))
         else:
-            node.set_material_source(resource_id(m, ("BASE_MATERIAL", "PROCEDURAL", "MATERIAL")))
+            set_material(node, m)
     for name, value in channels.items():
         ct = channel_type(name, stack)
         node.set_source(ct, _source_value(node, ct, value, stack, anchors))
@@ -2074,7 +2119,18 @@ def relocate(uids: list[int], where: Any, keep: bool) -> list[dict[str, Any]]:
             res = apply_recipe([recipe], pos_for_set, sets, "")["applied"][0]
             if not keep:
                 if refs and res["created"]:
-                    _repoint(refs, _node(res["created"][0]), warnings)
+                    try:
+                        _repoint(refs, _node(res["created"][0]), warnings)
+                    except ValueError as exc:
+                        for made in res["created"]:
+                            layerstack.delete_node(_node(made))
+                        raise OpError(
+                            f"Not moved: layers that read anchor points inside {_try(node.get_name)!r} "
+                            "would end up below it, and Painter only reads anchors from layers "
+                            f"below the reader ({exc}). Move the reading layers first, or copy "
+                            "instead.",
+                            kind="anchor_order",
+                        ) from exc
                 layerstack.delete_node(node)
             out.append(
                 {

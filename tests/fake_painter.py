@@ -219,6 +219,13 @@ def build() -> dict[str, types.ModuleType]:
         def usages(self):
             return [self.usage]
 
+        def type(self):
+            return types.SimpleNamespace(name="SMART_MATERIAL" if self.usage == rs.Usage.SMART_MATERIAL
+                                         else "SUBSTANCE")
+
+        def gui_name(self):
+            return self.rid.name
+
     rs.ResourceID, rs.Resource = ResourceID, Resource
 
     def search(query):
@@ -643,6 +650,8 @@ def build() -> dict[str, types.ModuleType]:
             return SourceBitmap(s)
 
         def set_source(self, channel, s):
+            if isinstance(s, AnchorPointEffectNode) and _order(s) < _order(self):
+                raise ValueError(f"Cannot use {s.get_name()} as SourceReference because it will create a cycle")
             if channel is None and not self.in_mask:
                 raise ValueError("channel required")
             if channel is not None and channel not in self._active:
@@ -655,6 +664,9 @@ def build() -> dict[str, types.ModuleType]:
             return self.sources.get(channel) or SourceUniformColor(cm.Color(0.5, 0.5, 0.5))
 
         def set_material_source(self, s):
+            if not isinstance(s, AnchorPointEffectNode) and (s.name not in STATE["substance_params"]
+                                                             or s.context == "user"):
+                raise ValueError("Expected a substance material")
             self.material = SourceReference(s) if isinstance(s, AnchorPointEffectNode) else SourceSubstance(s)
             return self.material
 
@@ -802,6 +814,12 @@ def build() -> dict[str, types.ModuleType]:
               InstanceLayerNode, GeneratorEffectNode, FilterEffectNode, LevelsEffectNode, CompareMaskEffectNode,
               ColorSelectionEffectNode, AnchorPointEffectNode):
         setattr(ls, c.__name__, c)
+
+    def _order(n):
+        """Index of the node's root layer from the top of the stack (0 = topmost)."""
+        while n.parent is not None:
+            n = n.parent
+        return n._stack.roots.index(n)
 
     class InsertPosition:
         def __init__(self, stack, container, index, parent, in_mask):
@@ -1048,7 +1066,7 @@ def reset(sets=None) -> dict[str, Any]:
                                                            "Mode": (1, "Mode", {"Soft": 0, "Hard": 1})},
                                        "Grunge Map 003": {"Balance": (0.5, "Balance"),
                                                           "Contrast": (0.5, "Contrast")},
-                                       "Iron Raw": {"Roughness": (0.4, "Roughness")}},
+                                       "Iron Raw": {"Roughness": (0.4, "Roughness")}, "Copper": {"Roughness": (0.3, "Roughness")}},
                   "shaders": {0: {"label": "Main shader", "params": {"emissive_intensity": 1.0,
                                                                      "height_force": 1.0}}}})
     sRGB = ts.ChannelFormat.sRGB8
@@ -1062,7 +1080,8 @@ def reset(sets=None) -> dict[str, Any]:
     U = rs.Usage
     STATE["shelf"] = [rs.Resource(rs.ResourceID("starter_assets", n), u) for n, u in (
         ("Metal Edge Wear", U.GENERATOR), ("Grunge Map 003", U.PROCEDURAL), ("Blur", U.FILTER),
-        ("Iron Raw", U.BASE_MATERIAL), ("Dirt Mask", U.SMART_MASK), ("Studio White Soft", U.ENVIRONMENT))]
+        ("Iron Raw", U.BASE_MATERIAL), ("Copper", U.BASE_MATERIAL), ("Dirt Mask", U.SMART_MASK), ("Studio White Soft", U.ENVIRONMENT))]
+    STATE["shelf"].insert(0, rs.Resource(rs.ResourceID("user", "Copper"), U.SMART_MATERIAL))
     return STATE
 
 

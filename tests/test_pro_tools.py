@@ -426,8 +426,12 @@ def test_move_keeps_references_to_anchors_inside_the_moved_layer(P):
     a, b = fill(P, "Wear"), fill(P, "Dirt")
     P.call("effects.insert", uid=a, kind="anchor", name="WearMask")
     P.call("fill.set", uid=b, channels={"Height": {"anchor": "WearMask"}})
-    new = P.call("layers.edit", uid=a, move={"above": b})["edited"][0]["new_uid"]
-    assert P.names() == ["Wear", "Dirt"]
+    with pytest.raises(P.OpError, match="Not moved: layers that read anchor"):
+        P.call("layers.edit", uid=a, move={"above": b})          # Dirt would read from above
+    assert P.names() == ["Dirt", "Wear"] and a in F.STATE["nodes"]
+    fill(P, "Top")
+    new = P.call("layers.edit", uid=a, move={"below": b})["edited"][0]["new_uid"]
+    assert P.names() == ["Top", "Dirt", "Wear"]
     h = P.call("layers.inspect", uid=b)["fill"]["channels"]["Height"]
     anchor_uid = P.call("layers.inspect", uid=new, deep=True)["mask_effects"][0]["uid"]
     assert h == {"anchor": "WearMask", "anchor_uid": anchor_uid}
@@ -460,3 +464,11 @@ def test_reload_plugin_works_on_first_upgrade_and_again(P):
     assert {"fill.set", "display.set", "layers.tree"} <= set(reg.op_names())
     assert reg._KNOWN.get("fill.set") is not None
     del registry
+
+
+def test_material_by_name_skips_smart_materials_of_the_same_name(P):
+    uid = fill(P)
+    out = P.call("fill.set", uid=uid, material="copper")
+    assert out["material"]["resource"] == "resource://starter_assets/Copper"
+    with pytest.raises(P.OpError, match="No substance material matching 'Bronze'"):
+        P.call("fill.set", uid=uid, material="Bronze")
