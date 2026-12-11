@@ -146,8 +146,10 @@ def install() -> dict[str, Any]:
             if S.get("shelf_root"):     # Painter re-serialises it into the shelf folder
                 folder = Path(self.path()) / "export-presets"
                 (folder / ".alg_meta").mkdir(parents=True, exist_ok=True)
-                sp = _spexp()
-                (folder / f"{rid.name}.spexp").write_bytes(sp.encode(sp.decode(Path(path).read_bytes()), 0))
+                sp = _spexp()                                # as 12.2 does: header word 5
+                doc = sp.decode(Path(path).read_bytes())
+                doc.layout, doc.word = 1, 5
+                (folder / f"{rid.name}.spexp").write_bytes(sp.encode(doc))
                 (folder / ".alg_meta" / f"{rid.name}.spexp").write_text("{}")
         S["shelf"].append(res)
         return res

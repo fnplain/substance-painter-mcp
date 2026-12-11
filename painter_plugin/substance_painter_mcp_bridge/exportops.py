@@ -850,18 +850,23 @@ def export_preset_remove(params: dict[str, Any]) -> dict[str, Any]:
     """Take a preset saved with export.preset_save (``name``, optionally ``shelf``) off its
     shelf. Only presets this server saved are touched: the shelf file must still hold the maps
     that were saved (Painter re-serialises it on import, so the maps are compared, not the
-    bytes). The file and its metadata are moved to the server's data folder
+    bytes). ``force`` also takes a preset this server has no record of, by its exact name on
+    a writable shelf. The file and its metadata are moved to the server's data folder
     (``removed_presets``), not deleted, and the shelves are asked to refresh."""
     name = str(require(params, "name"))
     want_shelf = params.get("shelf")
     saved = _read_json(_saved_file())
+    shelves = {s.name(): s for s in resource.Shelves.all()}
     hits = {k: v for k, v in saved.items() if v.get("name") == name
             and (not want_shelf or v.get("shelf") == want_shelf)}
+    if not hits and params.get("force"):
+        hits = {f"unrecorded:{n}/{name}": {"name": name, "shelf": n, "unrecorded": True}
+                for n, sh in shelves.items() if (not want_shelf or n == want_shelf)
+                and _try(sh.can_import_resources)}
     if not hits:
-        raise OpError(f"No preset called {name!r} was saved by this server. Presets made in "
-                      "Painter are removed from its shelf there (right-click > Delete).",
-                      kind="not_found")
-    shelves = {s.name(): s for s in resource.Shelves.all()}
+        raise OpError(f"No preset called {name!r} was saved by this server. Pass force=true to "
+                      "take one off a writable shelf by its exact name anyway, or remove it in "
+                      "Painter's shelf (right-click > Delete).", kind="not_found")
     dest = os.path.join(_data_dir(), "removed_presets", time.strftime("%Y%m%d-%H%M%S"))
     moved: list[str] = []
     problems: dict[str, str] = {}
@@ -880,14 +885,18 @@ def export_preset_remove(params: dict[str, Any]) -> dict[str, Any]:
             try:
                 with open(p, "rb") as fh:
                     held = _fingerprint(spexp.decode(fh.read()))
-                # records from before maps were kept only prove the name: any valid preset
+                # records from before maps were kept, and force, go by name: any valid preset
                 same = held == rec["maps"] if "maps" in rec else True
             except (OSError, spexp.SpexpError):
                 same = False
             (found if same else changed).append(p)
         if not found:
-            problems[key] = ("changed since it was saved (edited in Painter?), left alone: "
-                             + ", ".join(changed)) if changed else "no file of that name on the shelf"
+            if changed:
+                why = ("changed since it was saved (edited in Painter?)" if "maps" in rec
+                       else "not a preset file this server can read")
+                problems[key] = f"{why}, left alone: {', '.join(changed)}"
+            elif not rec.get("unrecorded"):
+                problems[key] = "no file of that name on the shelf"
             continue
         try:
             for p in found:
@@ -912,6 +921,8 @@ def export_preset_remove(params: dict[str, Any]) -> dict[str, Any]:
         out["moved_to"] = dest
     if problems:
         out["not_removed"] = problems
+    elif not moved:
+        out["note"] = f"No preset file called {name!r} on a writable shelf."
     return out
 
 

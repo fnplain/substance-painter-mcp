@@ -513,3 +513,16 @@ def test_painter_122_ids_need_no_calibration(P, monkeypatch):
     out = P.call("export.preset_save", name="Wide", maps=maps)
     assert out["verified"] and P.state["session_imports"] == [n for n in P.state["session_imports"]
                                                               if n.startswith("mcp_save_")]
+
+
+def test_force_removes_a_preset_by_name_without_a_record(P):
+    P.state["shelf_root"] = str(P.tmp / "shelves")
+    P.call("export.preset_save", name="Lost", maps=ORM)
+    (P.tmp / "data" / "saved_presets.json").write_text("{}")      # the record is gone
+    with pytest.raises(P.OpError, match="force=true"):
+        P.call("export.preset_remove", name="Lost")
+    out = P.call("export.preset_remove", name="Lost", force=True)
+    assert [Path(m).name for m in out["moved"]] == ["Lost.spexp", "Lost.spexp"]   # file + meta
+    assert not (P.tmp / "shelves" / "user" / "export-presets" / "Lost.spexp").exists()
+    again = P.call("export.preset_remove", name="Lost", force=True)
+    assert again["moved"] == [] and "No preset file" in again["note"]

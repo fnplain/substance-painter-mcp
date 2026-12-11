@@ -94,6 +94,25 @@ def test_spexp_rejects_damaged_files():
         SP.decode(SP.MAGIC + struct.pack("<II", 7, 4))
 
 
+def test_spexp_reads_painter_122_rewrites_with_header_word_5():
+    # Painter 12.2 re-serialises an imported preset as layout 1 with header word 5:
+    # dd2f7c1b 01000000 05000000 12000000 03000000 <end> ffffffff 10000000 "DataExportPreset"
+    doc = SP.preset([SP.export_map("$textureSet_Mix", [SP.channel("R", 1 << 17, 1, SP.QV_UINT),
+                                                       SP.channel("G", 2, 3, SP.QV_UINT),
+                                                       SP.channel("B", 2, 1, SP.QV_UINT)])])
+    data = bytearray(SP.encode(doc, 1))
+    struct.pack_into("<I", data, 8, 5)
+    assert bytes(data[:20]).hex() == "dd2f7c1b" "01000000" "05000000" "12000000" "03000000"
+    assert bytes(data[24:32]).hex() == "ffffffff" "10000000" and data[32:48] == b"DataExportPreset"
+    got = SP.decode(bytes(data))
+    assert (got.layout, got.word) == (1, 5)
+    assert SP.encode(got) == bytes(data)                       # the word survives a round trip
+    assert [c["map_id"] for c in SP.describe(got)[0]["channels"]] == [1 << 17, 2, 2]
+    struct.pack_into("<I", data, 8, 6)
+    with pytest.raises(SP.SpexpError, match="header word 6"):
+        SP.decode(bytes(data))
+
+
 def test_qvariant_numbers_and_strings():
     for v in (0, 1, 1 << 24, 1 << 40):
         assert SP.from_qvariant(SP.qvariant(v)) == v

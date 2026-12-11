@@ -75,10 +75,16 @@ class Obj:
         return default
 
 
+#: header words this reader knows: 4 (written here, and by Painter up to at least 10.x) and 5
+#: (Painter 12.2 re-serialises imported presets with it; the layout-1 structure is the same)
+WORDS = (4, 5)
+
+
 @dataclass
 class Spexp:
     root: Obj
     layout: int = 0
+    word: int = 4
 
 
 # ---------------------------------------------------------------------------------------------
@@ -204,7 +210,7 @@ def decode(data: bytes) -> Spexp:
     r = _Reader(data)
     r.o = 4
     layout, word = r.take("I"), r.take("I")
-    if word != 4:
+    if word not in WORDS:
         raise SpexpError(f"unexpected header word {word}")
     if layout == 0:
         if r.take("B") != T_OBJ:
@@ -219,7 +225,7 @@ def decode(data: bytes) -> Spexp:
         raise SpexpError(f"layout {layout} is newer than this reader knows")
     if r.o != len(data):
         raise SpexpError(f"{len(data) - r.o} unread bytes at the end")
-    return Spexp(root, layout)
+    return Spexp(root, layout, word)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -352,7 +358,7 @@ def encode(doc: Spexp | Obj, layout: int | None = None) -> bytes:
         layout = doc.layout if isinstance(doc, Spexp) else 0
     w = _Writer()
     w.b += MAGIC
-    w.put("II", layout, 4)
+    w.put("II", layout, doc.word if isinstance(doc, Spexp) else 4)
     if layout == 0:
         w.put("B", T_OBJ)
         w.v0_obj(root)

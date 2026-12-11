@@ -142,9 +142,9 @@ def painter_export_presets(action: str = "list", name: str | None = None, maps_j
                  the rest after calibrate. Black / white can't be saved; use painter_export
                  maps_json for those.
       read       ``path``: what a .spexp file contains.
-      remove     ``name`` (``shelf``): take a preset saved here off its shelf. Only presets
-                 this server saved; the file is moved to the server's data folder, not
-                 deleted.
+      remove     ``name`` (``shelf``): take a preset saved here off its shelf (``force``: any
+                 preset of that exact name on a writable shelf). The file is moved to the
+                 server's data folder, not deleted.
       calibrate  OPT-IN. Finds the .spexp ids of the other channels and mesh maps by
                  feeding Painter one-map test presets (session only) and reading them back.
                  A malformed preset could crash Painter, so it refuses while the project has
@@ -176,6 +176,8 @@ def painter_export_presets(action: str = "list", name: str | None = None, maps_j
             params = {"name": name}
             if shelf:
                 params["shelf"] = shelf
+            if force:
+                params["force"] = True
             return _call("export.preset_remove", params)
         if action == "read":
             if not path:
