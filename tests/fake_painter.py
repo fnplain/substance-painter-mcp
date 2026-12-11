@@ -1061,22 +1061,6 @@ def build() -> dict[str, types.ModuleType]:
         cb("SUCCESS")
 
     pj.reload_mesh = reload_mesh
-    pj.AutoUnwrapUVIslandOrientation = _enum("AutoUnwrapUVIslandOrientation", "RotateFreely AlignVertically")
-
-    @dataclasses.dataclass
-    class AutoUnwrapSettings:
-        recompute_seams: bool = True
-        recompute_uv_islands: bool = True
-        recompute_packing: bool = True
-        margin_size: float = 2.0
-        island_orientation: Any = None
-        uv_tiles_settings: Any = None
-        avoid_elongated_uv_islands: bool = False
-        create_fewer_seams: bool = True
-
-    pj.AutoUnwrapSettings = AutoUnwrapSettings
-    pj.AutoUnwrapUVTilesSettingsUVTilesCount = lambda n=4: ("tiles", n)
-    pj.AutoUnwrapUVTilesSettingsTexelDensity = lambda d=1.0, r=1024: ("density", d, r)
 
     dp = mod("display")
     dp.ToneMappingFunction = _enum("ToneMappingFunction", "Linear ACES")

@@ -251,9 +251,8 @@ def project_file(params: dict[str, Any]) -> dict[str, Any]:
     """action: save_copy (path: a backup .spp, the open project stays where it is),
     save_template (path .spt, texture_set), export_mesh (path .obj/.fbx/.gltf/.usd/.dae/.ply,
     mesh: base | triangulated | tessellated | tessellated_recompute_normals),
-    reload_mesh (path, preserve_strokes default true, import_cameras, auto_unwrap: true or
-    settings to unwrap the new mesh; asynchronous: poll with action reload_status),
-    reload_status."""
+    reload_mesh (path, preserve_strokes default true, import_cameras; asynchronous: poll
+    with action reload_status), reload_status."""
     _require_project()
     action = _norm(require(params, "action"))
     path = params.get("path")
@@ -291,15 +290,9 @@ def project_file(params: dict[str, Any]) -> dict[str, Any]:
     if action == "reloadmesh":
         if _reload["running"]:
             raise OpError("A mesh reload is already running.", kind="busy")
-        extra = {}
-        if params.get("auto_unwrap"):
-            from .setops import auto_unwrap_settings
-
-            extra["auto_unwrap_settings"] = auto_unwrap_settings(params["auto_unwrap"])
         settings = project.MeshReloadingSettings(
             import_cameras=bool(params.get("import_cameras", False)),
             preserve_strokes=bool(params.get("preserve_strokes", True)),
-            **extra,
         )
         _reload.update(
             {

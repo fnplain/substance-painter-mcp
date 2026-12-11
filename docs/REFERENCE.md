@@ -275,7 +275,7 @@ The bridge binds to loopback only. It executes arbitrary Python inside Painter b
 | `painter_stack_recipe` | A layer stack as an editable JSON recipe; re-create it on any texture set or project |
 | `painter_id_map_colors` | The distinct colours of the baked ID map, and the mesh parts each covers, for colour-selection masks |
 | `painter_display` | Environment map, colour LUT, tone mapping, shader parameters, paint-tool symmetry |
-| `painter_project_file` | Backup copy, template, mesh export, mesh reload (optionally auto-unwrapping the new mesh), notes stored in the .spp |
+| `painter_project_file` | Backup copy, template, mesh export, mesh reload, notes stored in the .spp |
 | `painter_assets` | Shelves, outdated resources, save smart materials / masks, import to a shelf |
 | `painter_texture_set_tools` | Active texture set, baked mesh maps per set (and what still needs a bake, written out as images on request), UDIM tiles with names and per-tile resolution, external mesh maps, rename a texture set |
 | `painter_bake_sets` | Bake several texture sets in a row, only some maps (e.g. just AO) and at a size for this bake, each set's settings put back afterwards; link or unlink baking settings across sets |

@@ -598,43 +598,6 @@ def test_names_are_written_through_a_property_as_on_12_2(P):
         _set_text(t, "name", "")
 
 
-def test_mesh_reload_with_auto_unwrap(P, tmp_path, monkeypatch):
-    import substance_painter.project as pj
-    from substance_painter_mcp_bridge.setops import auto_unwrap_settings
-
-    s = auto_unwrap_settings(
-        {
-            "margin_size": 4,
-            "island_orientation": "RotateFreely",
-            "uv_tiles": 2,
-            "recompute_seams": False,
-        }
-    )
-    assert (
-        s.margin_size == 4.0 and s.uv_tiles_settings == ("tiles", 2) and s.recompute_seams is False
-    )
-    assert auto_unwrap_settings(True) == pj.AutoUnwrapSettings()
-    with pytest.raises(P.OpError, match="Unknown auto_unwrap"):
-        auto_unwrap_settings({"sparkle": 1})
-    seen = {}
-
-    def reload_mesh(path, settings, cb):
-        seen.update(settings)
-        cb("SUCCESS")
-
-    monkeypatch.setattr(pj, "reload_mesh", reload_mesh)
-    out = P.call(
-        "project.file",
-        action="reload_mesh",
-        path=str(tmp_path / "m.obj"),
-        auto_unwrap={"uv_tiles": 1},
-    )
-    assert out["status"] == "SUCCESS" and seen["auto_unwrap_settings"].uv_tiles_settings == (
-        "tiles",
-        1,
-    )
-
-
 def test_new_ops_refuse_unknown_parameters(P):
     from substance_painter_mcp_bridge import registry
 

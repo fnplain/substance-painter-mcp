@@ -38,7 +38,7 @@ masks from a description; they hand the model Painter's raw calls.
 | Baking, bake preflight | ✓ live | ✓ | ✓ |
 | Baking several sets with linked settings, bake queue | ✓ live | ✓ | ✗ |
 | Bake only some maps, at a size, for this bake only (each set's settings put back); list baked / missing mesh maps per set | ✓ live | ✓ (per-baker tools, list baked maps) | ✗ |
-| Mesh reload | ✓ live (same file, strokes kept); auto-unwrap settings offline | ✓ | ✓ (dcc-mcp) |
+| Mesh reload | ✓ live (same file, strokes kept) | ✓ | ✓ (dcc-mcp) |
 | Channels on several texture sets at once; channel usage and unused channels; removal dry run naming the layers that would lose content | ✓ live | ~ (one set per call) | ~ |
 | Hide / show / solo a layer's channels (blending Disable, previous mode remembered) | ✓ live | ✓ | ✗ |
 | Viewport single-channel and mesh-map view | ✓ live (Lighting cannot be set from outside the menu) | ? | ~ (MrReverso: per-channel capture) |
@@ -115,8 +115,8 @@ masks from a description; they hand the model Painter's raw calls.
   API answers; the API shapes were checked live in a browser.
 
 * Channels, bakes and texture sets: cancelling a running bake (the test bakes finished
-  before the cancel arrived; a cancel check is pending), UDIM tile names (no UDIM project)
-  and auto-unwrap on mesh reload (settings built, not applied). The queue, linking, mesh
+  before the cancel arrived; a cancel check is pending) and UDIM tile names (no UDIM
+  project). The queue, linking, mesh
   reload, the viewport view, batch resolution, renaming, hide / show / solo, the return
   from Baking mode and levels by curve were run live.
 * Offline previews of edge wear and dirt only approximate Painter's generators; use
@@ -137,7 +137,7 @@ parameters, so "a rough red-brown fill, triplanar, scale 2, only on the canopy" 
 | Channels & properties (13) | `painter_set_channel` (one, several or all sets, removal dry run), `painter_channels` (usage, hide / show / solo per layer, viewport channel view), `painter_add_effect(levels curve)`, `painter_inspect_layer`, `painter_get_parameters` / `painter_set_parameters` |
 | Baking & mesh maps (11) | `painter_bake`, `painter_bake_sets` (several sets, only some maps, size, linking), `painter_baking_status` (progress, cancel), `painter_bake_preflight`, `painter_texture_set_tools(mesh_maps, mesh_map)` |
 | Engine export (16) | `painter_export_engine`, `painter_export_textures` |
-| Texture sets & UV (10) | `painter_texture_sets`, `painter_set_resolution` (several sets, by size or scale), `painter_texture_set_tools` (uv_tiles, rename, tile resolution), `painter_project_file(reload_mesh, auto_unwrap_json)` |
+| Texture sets & UV (10) | `painter_texture_sets`, `painter_set_resolution` (several sets, by size or scale), `painter_texture_set_tools` (uv_tiles, rename, tile resolution), `painter_project_file(reload_mesh)` |
 | Project & search (14) | project tools, `painter_project_file`, `painter_find_layers` |
 | Colour, shader & display (15) | `painter_display` (no exposure, renderer, MSAA: see above) |
 | Symmetry & selection (7) | `painter_display(painting_symmetry)`, `painter_set_fill(symmetry_json)`, `painter_set_layer(select)` |

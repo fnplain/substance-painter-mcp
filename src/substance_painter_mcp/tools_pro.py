@@ -375,8 +375,7 @@ def painter_display(environment: str | None = None, color_lut: str | None = None
 @mcp.tool()
 def painter_project_file(action: str, path: str | None = None, texture_set: str | None = None,
                          mesh: str = "base", preserve_strokes: bool = True, import_cameras: bool = False,
-                         metadata_json: str | dict | None = None, wait: bool = True,
-                         auto_unwrap_json: str | dict | bool | None = None) -> str:
+                         metadata_json: str | dict | None = None, wait: bool = True) -> str:
     """Project file operations.
 
     action:
@@ -386,10 +385,7 @@ def painter_project_file(action: str, path: str | None = None, texture_set: str 
       export_mesh    ``path`` .obj / .fbx / .gltf / .usd / .dae / .ply; mesh: base,
                      triangulated, tessellated, tessellated_recompute_normals.
       reload_mesh    replace the mesh with ``path`` keeping layers (and strokes when
-                     preserve_strokes); waits for it unless wait=false. auto_unwrap_json: true
-                     (Painter's defaults) or {"margin_size": 4, "island_orientation":
-                     "RotateFreely", "uv_tiles": 1 | "texel_density": 10,
-                     "recompute_seams": false, ...} to unwrap the new mesh's UVs.
+                     preserve_strokes); waits for it unless wait=false.
       metadata       notes stored inside the .spp: metadata_json {key: value} to set; returns
                      all keys (survives save / reopen, e.g. the texturing brief).
     """
@@ -409,13 +405,6 @@ def painter_project_file(action: str, path: str | None = None, texture_set: str 
     if action == "reload_mesh":
         params["preserve_strokes"] = preserve_strokes
         params["import_cameras"] = import_cameras
-        if auto_unwrap_json not in (None, "", False):
-            try:
-                params["auto_unwrap"] = (True if auto_unwrap_json is True or
-                                         str(auto_unwrap_json).strip().lower() == "true"
-                                         else _json_arg(auto_unwrap_json, "auto_unwrap_json"))
-            except ValueError as exc:
-                return _err(exc)
     first = _call("project.file", params, timeout=600)
     if action != "reload_mesh" or not wait or '"error"' in first:
         return first

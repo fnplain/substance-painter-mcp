@@ -632,7 +632,7 @@ Scripts: `channels-bake/probe_channels_bake.py`, `channels-bake/live_channels_ba
 * `MeshReloadingSettings(import_cameras, preserve_strokes, mesh_settings,
   auto_unwrap_settings)`: reloading the same mesh with strokes kept took about 6 s and left
   the texture sets and every layer as they were. `AutoUnwrapSettings(...)` builds with
-  margin, island orientation and UV tile settings (not applied live).
+  margin, island orientation and UV tile settings (built live, not applied).
 * **Levels gamma is an exponent**: a uniform 0.25 under levels gamma 2 exports as 0.0627
   (0.25² = 0.0625); stacking a second levels with input_max 0.5 gives 0.1255 (0.0625 / 0.5).
   Gamma above 1 darkens, unlike Photoshop's levels. Levels fitted to a curve matched too:

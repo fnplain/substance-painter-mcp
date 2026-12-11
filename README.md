@@ -32,7 +32,7 @@ Where it is behind:
 * MCP Pro (paid) has many more tools (215 by its own count) and needs no plugin.
 * No sandbox: `painter_exec` runs any Python. Fine on your own machine, not for sharing.
 * Tested only on Windows with Painter 12.2, on one project. A few features (UDIM tile
-  names, auto-unwrap on mesh reload) are covered by tests but not yet checked in Painter.
+  names, cancelling a bake) are covered by tests but not yet checked in Painter.
 
 ## Results
 
