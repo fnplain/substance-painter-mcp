@@ -223,3 +223,40 @@ def test_checker_flags_width_set_in_texels(tmp_path):
             img[512 - yy - 2:512 - yy + 1, x0:x0 + int(s * 512) - 8] = 1.0
     r = A.inspect(mesh, {"M": a}, {"M": C.dilate(img, a, 8)}, seams=False)
     assert "uneven_width" in r["issues"], r["stats"]
+
+
+# -- cavity from Painter's 8-bit AO bake showed ~90 visible bands (steps x2.86 by contrast) ------
+def test_eight_bit_bake_is_dequantized_before_stretching(tmp_path):
+    from substance_painter_mcp.surface.service import dequantize
+
+    mesh, at = _quads(tmp_path)
+    a = at["M"]
+    ramp = np.where(a.inside_img, np.clip((a.pos[..., 2] + a.pos[..., 0]) / 40 + 0.4, 0, 1), 0)
+    q = np.round(ramp * 255) / 255                                   # what an 8-bit export holds
+    stretch = lambda v: np.clip((v - 0.4) / 0.35, 0, 1).astype(np.float32)
+    before = A.inspect(mesh, at, {"M": C.dilate(stretch(q), a, 8)}, kind="soft", seams=False)
+    assert "banding" in before["issues"]
+    d = dequantize(q, a.inside_img, 1 / 255)
+    assert np.array_equal(np.round(d * 255), np.round(q * 255))   # still what Painter exported
+    after = A.inspect(mesh, at, {"M": C.dilate(stretch(d), a, 8)}, kind="soft", seams=False)
+    assert "banding" not in after["issues"], after["issues"]
+
+
+# -- masks are disk-cached across sessions: a re-bake must never be served an older bake's mask -----
+def test_new_bake_is_not_served_a_cached_mask(tmp_path):
+    from PIL import Image
+
+    from substance_painter_mcp.surface.service import Session
+
+    mesh, _ = _quads(tmp_path)
+    doc = {"layers": [{"name": "Cav", "mask": {"cavity": {"balance": 0.5, "contrast": 0.3}}}]}
+    out = []
+    for i, level in enumerate((90, 170)):             # a fresh session each time, like a restart
+        S = Session()
+        S.load(str(tmp_path / "q.obj"), resolutions={"M": 256})
+        p = tmp_path / f"ao{i}.png"
+        Image.fromarray(np.full((256, 256), level, np.uint8)).save(p)
+        S.readback([{"map": "mesh:ambient_occlusion", "texture_set": "M", "files": {"": str(p)}}])
+        res = S.compile(doc, str(tmp_path / f"o{i}"))
+        out.append(np.asarray(Image.open(res["layers"][0]["masks"]["M"])).astype(float).mean())
+    assert abs(out[0] - out[1]) > 10, out

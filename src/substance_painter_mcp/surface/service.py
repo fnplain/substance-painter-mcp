@@ -21,6 +21,36 @@ from .atlas import Atlas, build_all
 from .mesh import load_obj
 
 
+
+_SCALAR_MAPS = ("ambient_occlusion", "curvature", "thickness", "height", "opacity")
+
+
+def _baked_digest(at) -> str:
+    import hashlib
+
+    h = hashlib.blake2b(digest_size=12)
+    for k in sorted(k for k in at.cache if isinstance(k, tuple) and k[0] == "baked"):
+        h.update(repr(k).encode())
+        h.update(np.ascontiguousarray(at.cache[k]).tobytes())
+    return h.hexdigest()
+
+
+def dequantize(img: np.ndarray, inside: np.ndarray, lsb: float, sigma: float = 3.0) -> np.ndarray:
+    """Undo the terraces of an 8-bit read-back without losing detail: a blur inside the UV
+    islands (gutters do not leak in), clipped to half a code step of the stored value, so the
+    result still rounds to exactly what Painter exported."""
+    from scipy.ndimage import gaussian_filter
+
+    img = np.asarray(img, np.float32)
+    if inside.shape != img.shape:                      # exported at another size than the atlas
+        iy = np.arange(img.shape[0]) * inside.shape[0] // img.shape[0]
+        ix = np.arange(img.shape[1]) * inside.shape[1] // img.shape[1]
+        inside = inside[iy][:, ix]
+    m = inside.astype(np.float32)
+    num, den = gaussian_filter(img * m, sigma), gaussian_filter(m, sigma)
+    smooth = np.where(den > 1e-3, num / np.maximum(den, 1e-3), img)
+    return np.where(inside, np.clip(smooth, img - 0.49 * lsb, img + 0.49 * lsb), img).astype(np.float32)
+
 class Session:
     def __init__(self):
         self.obj = None
@@ -110,13 +140,18 @@ class Session:
                 at = self.atlases.get(key)
                 if at is None or not os.path.exists(path):
                     continue
-                img = R._to_float_tex(np.asarray(Image.open(path)))
+                raw = np.asarray(Image.open(path))
+                img = R._to_float_tex(raw)
                 self.painter.setdefault(spec, {})[key] = img
                 got.setdefault(spec, []).append(key)
                 if spec.startswith("mesh:"):
-                    v = self._texels(at, img)
                     name = spec[5:]
-                    if name in ("ambient_occlusion", "curvature", "thickness", "height", "opacity") and v.ndim == 2:
+                    src = img
+                    if name in _SCALAR_MAPS and raw.dtype == np.uint8:
+                        # 8-bit steps become visible bands once cavity/dirt stretch the map
+                        src = dequantize(img[..., 0] if img.ndim == 3 else img, at.inside_img, 1 / 255)
+                    v = self._texels(at, src)
+                    if name in _SCALAR_MAPS and v.ndim == 2:
                         v = v[:, 0]
                     if name == "ambient_occlusion":
                         self.baked_health.setdefault("ambient_occlusion", {})[key] = self._seam_health(key, img)
@@ -126,9 +161,12 @@ class Session:
                         got.setdefault("_position_check", {})[key] = self._position_check(at, v)
                     if name == "ambient_occlusion" and not self.baked_health["ambient_occlusion"][key]["agrees"]:
                         at.cache.pop(("baked", name), None)   # do not feed a broken bake to the engine
+                        at.cache["baked_stamp"] = _baked_digest(at)
                         continue
                     at.cache[("baked", name)] = np.ascontiguousarray(v, np.float32)
-                    at.cache["baked_stamp"] = at.cache.get("baked_stamp", 0) + 1
+                    # what the bakes hold, not how many were read: masks are disk-cached across
+                    # sessions, so a counter served masks of an older bake (or an older read-back)
+                    at.cache["baked_stamp"] = _baked_digest(at)
                     baked = True
         check = got.pop("_position_check", None)
         out = {"maps": got}
