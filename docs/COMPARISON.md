@@ -41,6 +41,7 @@ masks from a description; they hand the model Painter's raw calls.
 | Display: environment map, LUT, tone mapping, shader parameters | ✓ live | ✓ | ~ |
 | Environment exposure and rotation | ✗ (no API in 12.2, checked live) | ✓ claimed | ✗ claimed by dcc-mcp, but the module it looks for does not exist in 12.2 |
 | Renderer and MSAA settings | ✗ (no API in 12.2) | ✓ claimed | ✗ |
+| Events (poll / wait for bake, export, save, shelf ...) and background jobs (bake, export, save, any op) | ✓ live | ✓ | ✗ |
 | Validation (naming, budgets, required channels) and project audit | ✓ live | ✓ | ✗ |
 | ID map colours named by mesh part | ✓ live | ✗ | ✗ |
 | Tool profiles to cut context | ✓ (`PAINTER_MCP_PROFILE`: core 27, texturing 61, full 80) | ✓ | ✗ |
@@ -131,7 +132,7 @@ parameters, so "a rough red-brown fill, triplanar, scale 2, only on the canopy" 
 | Symmetry & selection (7) | `painter_display(painting_symmetry)`, `painter_set_fill(symmetry_json)`, `painter_set_layer(select)` |
 | Validation / QA (6) | `painter_validate`, `painter_audit` |
 | Batch & workflow (12) | `painter_batch`, `painter_stack_recipe` |
-| Events (5) | `painter_wait_idle`; bake and reload status polled inside the tools |
+| Events (5) | `painter_events` (poll / wait for any of Painter's 23 event types, by name or substring, with field matching), `painter_wait_idle`. Live |
 | History (4) | `painter_undo`, `painter_history` |
 | Introspection (10) | `painter_status`, `painter_list_ops`, `painter_batch(dry_run)` |
 | Utility (6) | `painter_exec`, `painter_screenshot`, `painter_surface_readback` |

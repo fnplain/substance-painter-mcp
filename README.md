@@ -134,6 +134,7 @@ running with a project open.
 | `painter_status` | Check the connection |
 | `painter_layer_tree`, `painter_insert_layer`, `painter_set_fill`, `painter_add_effect` | Read and build layers |
 | `painter_add_wear` | Edge wear, dirt, rust, dust and similar, as editable layers |
+| `painter_events` / `painter_jobs` | Wait for bakes, exports and saves; run long work in the background |
 | `painter_screenshot` | See the result |
 | `painter_paint_stroke`, `painter_paint_path` | Real brush strokes and paths |
 | `painter_capture_views`, `painter_draw` | Draw on a view of the model and it lands on the model |

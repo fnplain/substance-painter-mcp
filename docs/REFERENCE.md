@@ -279,6 +279,7 @@ The bridge binds to loopback only. It executes arbitrary Python inside Painter b
 | `painter_texture_set_tools` | Active texture set, per-UDIM-tile resolution, external mesh maps |
 | `painter_bake_sets` | Bake several texture sets in a row, with linked settings |
 | `painter_wait_idle` | Wait until Painter has finished computing before a read-back or export |
+| `painter_events` / `painter_jobs` | What Painter did (bake, export, save, shelf, texture recompute) since a point, or wait for one; start bakes, exports, saves or any op in the background and check, wait for or cancel them |
 | `painter_validate` | Hand-off rules: naming, resolution, texture memory budget, required channels, layer count, nesting |
 | `painter_undo` | Undo / redo history steps |
 | `painter_history` | List recent history entries and the undo cursor |
