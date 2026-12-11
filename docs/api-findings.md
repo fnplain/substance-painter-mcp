@@ -564,3 +564,6 @@ Every step of both batches was undone through the undo stack afterwards with not
   nothing, so the bridge refuses it. `save_as_copy`, `export_mesh` (.obj), metadata, shelves,
   active texture set, idle state and validation run.
 * The Height channel of a new fill blends with LinearDodge, not Normal; recipes record it.
+* `alg.shaders.setParameters` writes a numeric shader parameter live: `ao_intensity`
+  0.75 → 0.375 read back, then restored to 0.75. Bool parameters (such as `alpha_dither`) are
+  refused by the bridge with a clear message rather than written.

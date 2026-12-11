@@ -124,4 +124,4 @@ person's history), `dump_painter_api` / `probe_api_path` (`painter_exec` does bo
 * The read-back, batch, undo and engine-profile ops, and the MCP Pro matching tools (fills,
   effects, layer edits, recipes, display, assets), are confirmed in a running Painter 12.2 on
   one project; `docs/api-findings.md` lists what was checked and the few names still
-  unconfirmed (bake queue, mesh reload and the shader-parameter write were not run live).
+  unconfirmed (bake queue, bake linking and mesh reload were not run live).
