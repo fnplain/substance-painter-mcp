@@ -695,6 +695,20 @@ def _frame(seg: list[dict], idx: mi.MeshIndex, margin: float):
 # ---------------------------------------------------------------------------
 
 
+def _drawn(fn):
+    """Painting projects the brush through the drawn viewport: a minimised Painter is
+    restored behind the person's windows for the call (capture.behind), then minimised."""
+    import functools
+
+    @functools.wraps(fn)
+    def run(*a, **k):
+        from . import capture
+
+        with capture.behind(viewer(), pump):
+            return fn(*a, **k)
+    return run
+
+
 def _select_target(params: dict[str, Any]) -> None:
     uid = params.get("layer_uid")
     if uid is None:
@@ -712,6 +726,7 @@ def _select_target(params: dict[str, Any]) -> None:
     pump(80)
 
 
+@_drawn
 def paint_stroke(params: dict[str, Any]) -> dict[str, Any]:
     """Paint one or more native brush strokes.
 
@@ -800,6 +815,7 @@ def paint_stroke(params: dict[str, Any]) -> dict[str, Any]:
     return {"strokes": report}
 
 
+@_drawn
 def paint_path(params: dict[str, Any]) -> dict[str, Any]:
     """Create an editable Path-tool path through surface points.
 

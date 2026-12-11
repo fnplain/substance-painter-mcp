@@ -374,3 +374,25 @@ def test_lines_hold_their_width_in_texels_on_stretched_uvs(tmp_path):
     right = at["M"].part == mesh.parts.index("Right")
     # 0.64 texels wide there before: it never reached full strength and beaded into dots
     assert v[right].max() > 0.99
+
+
+# -- background work: Painter covered or minimised while the person uses other apps -----------
+def test_capture_crop_box_maps_widget_into_printwindow_bitmap():
+    from smb.capture import crop_box
+
+    # window rect with an 8 px invisible frame, client at (108, 131), viewport at (40, 60)
+    # logical in the client area, 150 % scaling
+    assert crop_box((100, 100, 1900, 1100), (108, 131), (40, 60), (800, 600), 1.5) == (68, 121, 1200, 879)
+    assert crop_box((0, 0, 100, 100), (0, 0), (90, 90), (50, 50), 1.0) == (90, 90, 10, 10)   # clipped
+
+
+def test_no_capture_reads_the_screen_without_checking_for_covering_windows():
+    # a screen grab of a covered Painter returned another application's pixels
+    for name in ("views.py", "ops.py"):
+        src = (PLUGIN / name).read_text(encoding="utf-8")
+        for m in re.finditer(r"grabWindow\(", src):
+            before = src[max(0, m.start() - 1500):m.start()]
+            assert "_covered(" in before and ("widget_image(" in before or "window_image(" in before), \
+                f"{name}: screen grab without a PrintWindow attempt and a covered check"
+            assert "_covered(" in before, f"{name}: screen grab without a covered check"
+    assert "_set_topmost" not in (PLUGIN / "views.py").read_text(encoding="utf-8")  # no pop-to-front
