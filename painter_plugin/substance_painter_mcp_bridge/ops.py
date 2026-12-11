@@ -1521,27 +1521,40 @@ def history_redo(params: dict[str, Any]) -> dict[str, Any]:
 def ui_screenshot(params: dict[str, Any]) -> dict[str, Any]:
     """Capture Painter's window to a PNG so the caller can see the result.
 
-    There is no screenshot API, but ``ui.get_main_window()`` returns a real
-    QMainWindow. The 3D viewport is an OpenGL surface, which ``QWidget.grab()``
-    renders as black, so this grabs actual screen pixels via
-    ``QScreen.grabWindow`` instead and only falls back to ``grab()``.
-
-    Painter must be visible and not minimised for the capture to be meaningful.
+    Works with Painter covered by other windows or minimised (Windows): the window renders
+    itself into a bitmap (``capture.window_image``, PrintWindow), and a minimised window is
+    restored behind every other window for the capture. Screen pixels are read only when
+    no other window covers Painter, so another application is never captured.
     """
     from PySide6 import QtGui, QtWidgets
+
+    from . import capture, native
+    from .views import _covered, _minimised
 
     window = spui.get_main_window()
     path = params.get("file_path") or str(
         Path(tempfile.gettempdir()) / "substance_painter_mcp_screenshot.png"
     )
-
-    screen = window.screen() or QtGui.QGuiApplication.primaryScreen()
-    pixmap = screen.grabWindow(window.winId()) if screen else None
-    method = "grabWindow"
-
-    if pixmap is None or pixmap.isNull():
-        pixmap = window.grab()
-        method = "widget.grab"
+    pixmap, method = None, None
+    with capture.behind(window, native.pump):
+        native.pump(150)
+        img = capture.window_image(window)
+        if img is not None and not capture.looks_blank(img):
+            pixmap, method = QtGui.QPixmap.fromImage(img), "PrintWindow"
+        elif _minimised(window):
+            raise OpError("Painter's window is minimised and could not be drawn for the capture",
+                          kind="screenshot_failed")
+        else:
+            covered = _covered(window)
+            if covered:
+                raise OpError(f"another window covers {covered:.0%} of Painter; the screen is not "
+                              "read so no other application is captured", kind="screenshot_covered")
+            screen = window.screen() or QtGui.QGuiApplication.primaryScreen()
+            pixmap = screen.grabWindow(window.winId()) if screen else None
+            method = "grabWindow"
+            if pixmap is None or pixmap.isNull():
+                pixmap = window.grab()
+                method = "widget.grab"
 
     max_width = int(params.get("max_width", 1600))
     if max_width and pixmap.width() > max_width:

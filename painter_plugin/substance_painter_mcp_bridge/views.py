@@ -19,6 +19,7 @@ import zlib
 from typing import Any
 
 from . import meshindex as mi
+from . import capture as wincap
 from . import native, pixels
 from . import visibility as vis
 
@@ -351,25 +352,6 @@ def _visible_parts(view: dict, ids, idx, step: int = 3, min_px: int = 60) -> lis
 # ---------------------------------------------------------------------------
 
 
-def _set_topmost(widget, on: bool) -> bool:
-    """Keep Painter's window above others while grabbing (Windows only).
-    Does not activate it or take keyboard focus."""
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        u = ctypes.windll.user32
-        u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
-                                   ctypes.c_int, ctypes.c_int, ctypes.c_uint]
-        hwnd = u.GetAncestor(wintypes.HWND(int(widget.window().winId())), 2)
-        if on and u.IsIconic(hwnd):
-            return False
-        flags = 0x0001 | 0x0002 | 0x0010  # NOSIZE | NOMOVE | NOACTIVATE
-        return bool(u.SetWindowPos(hwnd, wintypes.HWND(-1 if on else -2), 0, 0, 0, 0, flags))
-    except Exception:  # noqa: BLE001 - non-Windows or no permission
-        return False
-
-
 def _top_hwnd(widget):
     import ctypes
     from ctypes import wintypes
@@ -467,25 +449,28 @@ def grab_viewport(view: dict, settle_ms: float = 700):
     cam.rotation = [view["pitch"], view["yaw"], 0.0]
     c, f = view["center"], view["fwd"]
     cam.position = [c[k] - f[k] * view["depth"] for k in range(3)]
-    if _minimised(v):
-        raise ViewError("Painter's window is minimised, so the viewport is not drawn")
-    _set_topmost(v, True)
-    try:
+    # Painter may be covered or minimised while the person works in other apps: the window
+    # renders itself into our bitmap (wincap.widget_image); a minimised one is restored
+    # behind every other window for the grab. The screen is read only when nothing covers
+    # the viewport, so another application's pixels are never returned.
+    with wincap.behind(v, native.pump):
         v.update()
         native.pump(settle_ms)
         _wait_idle()
         v.update()
         native.pump(120)
+        img = wincap.widget_image(v)
+        if img is not None:
+            return img.convertToFormat(QtGui.QImage.Format_RGB32)
+        if _minimised(v):
+            raise ViewError("Painter's window is minimised, so the viewport is not drawn")
+        covered = _covered(v)
+        if covered:
+            raise ViewError(f"another window covers {covered:.0%} of Painter's viewport")
         s = v.screen()
         g = v.mapToGlobal(v.rect().topLeft())
         sg = s.geometry()
-        covered = _covered(v)
-        if covered:
-            # the grab reads screen pixels: never return another application's window
-            raise ViewError(f"another window covers {covered:.0%} of Painter's viewport")
         pm = s.grabWindow(0, g.x() - sg.x(), g.y() - sg.y(), v.width(), v.height())
-    finally:
-        _set_topmost(v, False)
     return pm.toImage().convertToFormat(QtGui.QImage.Format_RGB32)
 
 

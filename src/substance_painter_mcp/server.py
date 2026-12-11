@@ -526,7 +526,8 @@ def painter_delete_layer(uid: int) -> str:
 def painter_screenshot(file_path: str | None = None, max_width: int = 1600) -> list:
     """Capture Substance Painter's whole window (UI + viewport) and return it
     as an image. For looking at the model itself prefer painter_capture_views
-    (labelled, pointable views). Painter must be visible and not minimised.
+    (labelled, pointable views). Painter may be covered by other windows or minimised
+    (Windows): it renders itself for the capture and never shows another application.
     """
     params: dict[str, Any] = {"max_width": max_width}
     if file_path:

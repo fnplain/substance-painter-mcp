@@ -449,13 +449,16 @@ the rest is deterministic and scriptable.
   size still adds a history entry. The baked position map agrees with the engine's atlas on
   the F.3 (median error 0.1 % of the model size, the 8-bit step).
 
-* Viewport captures read screen pixels (the 3D view is a native child window; `QWidget.grab()`
-  returns a flat colour). With Painter minimised or covered they would contain whatever else
-  is on screen, and the background-colour test cannot see that when the model fills the view.
-  `grab_viewport` now refuses when the window is minimised or when `WindowFromPoint` on a grid
-  finds another window over the viewport, and waits for `project.is_busy()` to clear so a
-  grab right after a build shows computed textures. Read-back plus the offline render
-  (`painter_surface_view(mode="painter")`) needs no visible window at all.
+* Viewport captures: the 3D view is a native child window, so `QWidget.grab()` returns a flat
+  colour, and a screen grab of a covered or minimised Painter contains whatever else is on
+  screen. Captures now use `PrintWindow(hwnd, PW_RENDERFULLCONTENT)` on the top-level window
+  (the window renders into our bitmap even when covered) and crop the viewport out; a
+  minimised window is restored without activation at the bottom of the z-order for the
+  call (`capture.behind`) and minimised again. Screen pixels are read only as a last
+  resort, and only when `WindowFromPoint` on a grid finds no other window over Painter.
+  Captures wait for `project.is_busy()` so a grab right after a build shows computed
+  textures. Read-back plus the offline render (`painter_surface_view(mode="painter")`)
+  needs no window at all.
 
 * Export bit depth: the global `exportParameters` entry overrides every map's own
   parameters. With `bitDepth: "8"` there, a height map asked for at 16 bit was written at 8.

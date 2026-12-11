@@ -46,7 +46,10 @@ Coordinates: UV (0,0) is the bottom-left of the texture and (1,1) the top-right.
 
 Notes and limits:
 
-* The 3D viewport must be visible (not minimised, not 2D-only view).
+* Painter must be running with a project open, but its window can sit behind other
+  windows or be minimised while you work (Windows): captures ask the window to draw
+  itself (PrintWindow), and a minimised Painter is restored behind your windows for a
+  capture or stroke and minimised again. The 3D view must be the active view (not 2D-only).
 * Geometry in front of the target along its normal can catch the stroke (deep
   cavities, overlapping shells).
 * The mesh is re-exported when the project changes; pass `refresh_mesh` to
