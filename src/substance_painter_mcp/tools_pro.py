@@ -572,37 +572,24 @@ def painter_add_wear(kind: str, parts: str | list[str] | None = None,
                      roughness: float | None = None, metallic: float | None = None,
                      opacity: float | None = None, name: str | None = None, group: str | None = "Wear",
                      smart_mask: str | None = None, options_json: str | dict[str, Any] | None = None) -> str:
-    """ADD WEAR (edge wear, dirt, dust, rust ...) as a normal, editable Painter layer, with
-    every control a real slider. One layer per texture set, one undo step. Re-sending the
-    same name replaces that layer, so tuning is: call again with new numbers.
+    """ADD WEAR as an editable layer (one per texture set, one undo step) whose mask is
+    Painter's own generators, so every control stays a slider. Re-sending a name replaces it.
 
-    kind: edge_wear (paint chipped off edges, bare metal), edge_scuff (edges polished shiny,
-          roughness only), edge_primer (chipped down to primer), dirt (crevices + grunge),
-          grime (dark in cavities), dust (on up-facing surfaces), rust (spreads + drips),
-          water_stains (dark streaks down), sun_fade (bleached where the sky hits),
-          custom (only your facing / height / smart_mask / options), or "list".
-    Where:
-      parts / exclude_parts: mesh part names (substring or /regex/); texture sets without
-          a matching part are skipped. texture_sets: "*" or names.
-      facing: limit to faces pointing a way: up, down, front, back, left, right or [x, y, z].
-      height_json: {"from": "bottom"|"top", "amount": 0..1, "sharpness": 0..1} limits to the
-          lower / upper part, e.g. mud or rust splashing up from the ground.
-      smart_mask: add one of Painter's smart masks (e.g. "Edges Scratched", "Dust Soft",
-          "Rust Drips") into the mask, multiplied with the rest.
-    How much / what it looks like:
-      amount 0..1 coverage, sharpness 0..1 (soft fade .. crisp edge), breakup 0..1 (how
-      chipped / patchy), scale 1..16 (size of that breakup), width 0..16 (edge presets: how
-      far wear runs from the edge), seed (another random pattern).
-      material ("pbr:copper", "pbr:aluminium", or a substance material from the shelf),
-      color ('#rrggbb'), roughness, metallic, opacity (whole layer).
-    options_json: anything else, e.g. {"drips": 0.5} (rust), {"curvature": 0.8,
-      "cavity_mask": 0.2} (edge presets), {"parameters": {"Use_Triplanar": 1}} (exact
-      generator parameters), {"fill": {...painter_set_fill channels...}}, {"extra_mask":
-      [effect specs as painter_add_effect takes]}, {"facing_amount": 0.6}, {"replace": false}.
-
-    Returns per texture set: layer uid, the knobs as applied (with the real Painter
-    parameter each one set), any knob Painter could not place (never silently dropped), and
-    the generator's full parameter list for fine tuning with painter_set_source_params.
+    kind: edge_wear (chipped paint, bare metal), edge_scuff (edges polished, roughness only),
+      edge_primer (chipped to primer), dirt (crevices), grime (dark cavities), dust (up-facing),
+      rust (spreads + drips), water_stains (streaks), sun_fade (bleached on top), custom, list.
+    Where: parts / exclude_parts (mesh names, substring or /regex/); facing (up, down,
+      front, back, left, right, [x,y,z]); height_json {"from": "bottom"|"top", "amount",
+      "sharpness"}; smart_mask (a shelf smart mask, e.g. "Edges Scratched"), multiplied in.
+    Knobs: amount 0..1 coverage, sharpness 0..1, breakup 0..1 (chipped / patchy), scale 1..16
+      (breakup size), width 0..16 (edge presets), seed. A knob a preset has no slider for
+      is refused, a slider Painter lacks is reported under "unresolved".
+    Look: material ("pbr:copper" or a shelf material), color, roughness, metallic, opacity.
+    options_json: {"drips": 0.5}, {"curvature": 0.8, "cavity_mask": 0.2}, {"parameters":
+      {exact generator params}}, {"fill": {painter_set_fill spec}}, {"extra_mask": [effects]},
+      {"facing_amount": 0.6}, {"replace": false}.
+    Returns per texture set the layer uid, each knob with the Painter slider it set, and the
+    generator's parameters for fine tuning with painter_set_parameters.
     """
     from . import wear
 
