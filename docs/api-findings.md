@@ -539,3 +539,28 @@ the rest is deterministic and scriptable.
   ("Enable symmetry"). Its axis settings sit in a popup (`symmetry_settings` button) with no API.
   Exposure, environment rotation and the renderer settings are only in the Display Settings
   panel; neither Python nor JavaScript exposes them.
+
+## Confirmed live on Painter 12.2 (MCP Pro matching tools, two batches on the F.3 scratch copy)
+
+Every step of both batches was undone through the undo stack afterwards with nothing left over.
+
+* `fill.set`: a colour given as `#808080` (sRGB) reads back `#808080`; a uniform colour without
+  a colour space comes back tagged sRGB, so greyscale channels are reported from `value_raw`
+  (roughness 0.35 reads 0.35). Triplanar with scale, rotation, hardness and filtering, and
+  mirror symmetry (`MirrorSymmetryParams`) round-trip.
+* `set_material_source` accepts only a substance material's `ResourceID`; a smart material of
+  the same name (`Copper.spsm`) raises "Expected a substance material".
+* Effects: generator (parameters by label), levels, compare mask, anchor point, fill effect
+  with a procedural, filter, and colour selection using the baked ID map
+  (`resource://project0/id <texture set>`) all insert and read back.
+* Anchors: a fill channel reads an anchor (`SourceReference.anchor`). Painter refuses a
+  reference to an anchor above the reader ("... because it will create a cycle"), so a move that
+  would do that is refused before anything changes.
+* Geometry masks by mesh name, selection with a selection type, instances in another texture
+  set, copy and move through recipes, `stack.apply` on every texture set.
+* The paint tools' symmetry QAction (`SYMMETRY`) is not a child of the main window; it is found
+  through `QApplication.allWidgets()` and toggles on and off.
+* `export_as_smart_material(group, name, path)` writes the .spsm at `path`; an empty group writes
+  nothing, so the bridge refuses it. `save_as_copy`, `export_mesh` (.obj), metadata, shelves,
+  active texture set, idle state and validation run.
+* The Height channel of a new fill blends with LinearDodge, not Normal; recipes record it.

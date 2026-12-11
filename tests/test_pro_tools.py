@@ -472,3 +472,13 @@ def test_material_by_name_skips_smart_materials_of_the_same_name(P):
     assert out["material"]["resource"] == "resource://starter_assets/Copper"
     with pytest.raises(P.OpError, match="No substance material matching 'Bronze'"):
         P.call("fill.set", uid=uid, material="Bronze")
+
+
+def test_material_error_points_to_smart_material_and_similar_names(P):
+    F.STATE["shelf"][:] = [r for r in F.STATE["shelf"] if r.rid.name != "Copper" or r.rid.context == "user"]
+    import substance_painter.resource as rs
+
+    F.STATE["shelf"].append(rs.Resource(rs.ResourceID("starter_assets", "Copper Worn"), rs.Usage.BASE_MATERIAL))
+    uid = fill(P)
+    with pytest.raises(P.OpError, match="smart material: apply it with painter_insert_smart_material.*Copper Worn"):
+        P.call("fill.set", uid=uid, material="Copper")

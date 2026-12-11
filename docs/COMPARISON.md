@@ -121,5 +121,7 @@ person's history), `dump_painter_api` / `probe_api_path` (`painter_exec` does bo
   Hand-traced or section-plane lines are still more accurate.
 * Offline generator previews (edge wear, dirt) approximate Painter's; exact only after
   `painter_surface_build` and a read-back.
-* The read-back, batch, undo and engine-profile ops are confirmed in a running Painter 12.x
-  on one project; `docs/api-findings.md` lists the few names still unconfirmed.
+* The read-back, batch, undo and engine-profile ops, and the MCP Pro matching tools (fills,
+  effects, layer edits, recipes, display, assets), are confirmed in a running Painter 12.2 on
+  one project; `docs/api-findings.md` lists what was checked and the few names still
+  unconfirmed (bake queue, mesh reload and the shader-parameter write were not run live).

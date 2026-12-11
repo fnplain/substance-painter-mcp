@@ -758,10 +758,23 @@ def set_material(node: Any, m: Any) -> None:
             return
         except ValueError as exc:
             tried.append(f"{rid.name}: {exc}")
+    hint = ""
+    smart = [r for r in (_try(lambda: resource.search("u:smartmaterial")) or [])
+             if _norm(str(m)) in _norm(r.identifier().name)]
+    if smart:
+        hint += (f" {smart[0].identifier().name!r} is a smart material: apply it with "
+                 "painter_insert_smart_material instead.")
+    words = [w for w in re.split(r"\W+", str(m).lower()) if len(w) > 2]
+    near = sorted({r.identifier().name.split("/")[-1]
+                   for r in (_try(lambda: resource.search("u:basematerial")) or [])
+                   if any(w in r.identifier().name.lower() for w in words)})[:12]
+    if near:
+        hint += f" Substance materials with a similar name: {', '.join(near)}."
     raise OpError(
         f"No substance material matching {m!r} that Painter accepts as a fill material"
         + (f" (refused: {'; '.join(tried)})" if tried else "")
-        + ". painter_search_resources(usage='base_material') lists them; or use 'pbr:<metal>'.",
+        + "." + hint + " painter_search_resources(usage='base_material') lists them all; or use "
+        "'pbr:<metal>'.",
         kind="unknown_resource",
     )
 
