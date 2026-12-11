@@ -141,17 +141,38 @@ running with a project open.
 | `painter_paint_stroke`, `painter_paint_path` | Real brush strokes and paths |
 | `painter_capture_views`, `painter_draw` | Draw on a view of the model and it lands on the model |
 | `painter_surface_paint` | Paint from a description ([docs/SURFACE.md](docs/SURFACE.md)) |
-| `painter_bake`, `painter_export_textures` | Bake and export |
+| `painter_bake`, `painter_export` | Bake, and export every texture set with a ready-made profile (metal-rough, spec-gloss, Unreal, Unity, glTF), any Painter preset, or your own maps |
+| `painter_export_presets` | List and read export presets, and save your own as a Painter preset (`.spexp`) on the shelf |
+| `painter_export_mesh` | Export the mesh as FBX, OBJ, glTF / GLB (textures wired into the materials), USD, DAE or PLY |
 | `asset_search`, `asset_apply` | Find a material for a described surface (your library, Poly Haven, ambientCG) and put it on the model |
 | `painter_store_search`, `painter_store_item`, `painter_store_download` | Adobe's Substance 3D Assets store inside Painter: search, read an item and its cost, download with your OK |
+| `painter_workflow_record`, `painter_workflow_run`, `painter_workflows` | Record what was done as a named workflow and replay it elsewhere, with variables, a dry run, a trial run that undoes itself, and rollback on error |
 
 ## Tool profiles
 
 Set `PAINTER_MCP_PROFILE` in the server's environment to send fewer tools to the model:
 
-* `core`: 28 tools (layers, wear, screenshots, export, finding materials, selection)
-* `texturing`: 69 tools (adds baking, channels, strokes, surface tools, Adobe's store, shaders, colour, display, symmetry)
-* `full` (default): all 88
+* `core`: 29 tools (layers, wear, screenshots, export, finding materials, selection)
+* `texturing`: 75 tools (adds baking, channels, strokes, surface tools, export presets, mesh export, Adobe's store, shaders, colour, display, symmetry, workflows)
+* `full` (default): all 94
+
+## Workflows and the command line
+
+Say "record this as *rusty trim*", work as usual, then "replay rusty trim on the Wings
+texture set". Layers made during the recording are linked step to step, existing layers are
+found by their path, and any recorded value can become a variable. A replay can be checked
+first (`dry_run`), or tried and undone (`trial`), and is rolled back if a step fails.
+Forgot to start a recording? "Save the last five calls as a workflow" works too.
+
+`painter-cli` runs any tool, bridge op or workflow from a terminal or script, without an
+MCP client:
+
+```bash
+painter-cli insert_layer name=Rust texture_set=Body
+painter-cli run "rusty trim" texture_set=Wings --dry-run
+```
+
+Details, the file format and every option: [docs/WORKFLOWS.md](docs/WORKFLOWS.md).
 
 ## More
 

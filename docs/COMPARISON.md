@@ -31,10 +31,16 @@ masks from a description; they hand the model Painter's raw calls.
 | Layers, fills, effects, masks, geometry masks, instances | ✓ live | ✓ | ~ |
 | Move / copy layers (Painter's API has no call for it) | ✓ live, via recipes | ? | ✗ |
 | Stack recipes: capture to JSON, rebuild anywhere, saved library | ✓ live | ~ record / replay | ✗ |
+| Record tool calls as a named workflow (or save the last few), replay with variables, dry run, trial run that undoes itself, rollback on error, nested workflows, per-texture-set loops | ✓ live | ✓ record / replay (`save_workflow`); dry run, trial and rollback not stated | ✗ |
+| Command-line client: any tool, op or workflow from a terminal or script, with exit codes | ✓ live (`painter-cli`) | ✓ (`painter-cli`) | ✗ |
 | Read back what Painter computed and compare with the plan | ✓ live | ✗ | ~ capture only |
 | Works with Painter minimised or behind other windows (Windows) | ✓ live | ✓ (no window needed) | ? |
 | One undo step per call, undo / redo, batch with dry run and rollback | ✓ live | ✓ | ~ (vvvssfffg) |
 | Engine export profiles with file check | ✓ live | ✓ | ✓ |
+| Export every texture set in one call: metal-rough and spec-gloss profiles, any Painter preset by name, or your own maps; size, format, bit depth, padding, dilation, UDIM tiles, dry run | ✓ live (profiles, a Painter preset, EXR 32-bit, dry run, as a background job) | ✓ (one tool per setting) | ~ |
+| Save your own export preset into Painter (a real `.spexp` on the shelf, read back to verify) | ✓ live (saved, read back by Painter, exported with; opt-in calibration found the remaining ids) | ✓ claimed ("tries known signatures") | ✗ |
+| Mesh export to FBX, OBJ, glTF, USD (also DAE, PLY; GLB packed here, with textures wired into glTF / GLB materials) | ✓ live (FBX, USD, glTF and GLB with textures; OBJ, DAE, PLY offline) | ✓ OBJ / FBX / glTF / USD | ? |
+| Project settings at creation and on mesh reload (auto-unwrap, normal format, tangent space, UDIM, USD / glTF options) | ✓ live (create with DirectX, per-fragment tangents and auto-unwrap; reload with auto-unwrap; UDIM and USD / glTF options offline) | ~ (create project, settings not listed) | ~ |
 | Baking, bake preflight | ✓ live | ✓ | ✓ |
 | Baking several sets with linked settings, bake queue | ✓ live | ✓ | ✗ |
 | Bake only some maps, at a size, for this bake only (each set's settings put back); list baked / missing mesh maps per set | ✓ live | ✓ (per-baker tools, list baked maps) | ✗ |
@@ -56,7 +62,7 @@ masks from a description; they hand the model Painter's raw calls.
 | Events (poll / wait for bake, export, save, shelf ...) and background jobs (bake, export, save, any op) | ✓ live | ✓ | ✗ |
 | Validation (naming, budgets, required channels) and project audit | ✓ live | ✓ | ✗ |
 | ID map colours named by mesh part | ✓ live | ✗ | ✗ |
-| Tool profiles to cut context | ✓ (`PAINTER_MCP_PROFILE`: core 28, texturing 69, full 88) | ✓ | ✗ |
+| Tool profiles to cut context | ✓ (`PAINTER_MCP_PROFILE`: core 29, texturing 75, full 94) | ✓ | ✗ |
 | Sandboxed code execution, filesystem allowlists | ✗ | ? | ✓ (Navelol, vvvssfffg) |
 | No plugin to install | ✗ | ✓ | ✓ (vvvssfffg) |
 | macOS / Linux | ✗ untested | ? | ✓ (MrReverso: macOS) |
@@ -105,9 +111,10 @@ masks from a description; they hand the model Painter's raw calls.
 4. **Only Windows and Painter 12.2 tested**, on one project.
 5. **Unused project resources cannot be deleted** by anyone: no API. `painter_audit` counts
    them; File > Clean removes them.
-6. **Context cost.** The full set is 88 tools (about 110k characters of descriptions and
-   parameters). Use `PAINTER_MCP_PROFILE=texturing` (69) or `core` (28) when the paint and surface tools are
-   not needed; everything else stays reachable through `painter_call`.
+6. **Context cost.** The full set is 94 tools (about 128k characters of descriptions and
+   parameters). Use `PAINTER_MCP_PROFILE=texturing` (75) or `core` (29) when the paint and
+   surface tools are not needed; everything else stays reachable through `painter_call`,
+   and `painter-cli` and workflows can run every tool whatever the profile.
 7. **Adobe Substance 3D Assets needs Painter running.** Adobe has no public API for the
    library and its terms (General Terms 6.6) allow access only through Adobe's own
    interfaces, so the store tools drive Painter's built-in Substance 3D Assets window, not
@@ -133,6 +140,12 @@ masks from a description; they hand the model Painter's raw calls.
   from Baking mode and levels by curve were run live.
 * Switching the renderer to Iray and its settings: the switch and the Renderer Settings
   panel were found live but not toggled (a switch starts an Iray render).
+* Project settings: the UDIM workflow and the USD / glTF import options have only run against
+  the fake Painter. Creating with normal format, tangent space and auto-unwrap, and reloading
+  with auto-unwrap, were run live; Painter's API cannot read normal format or tangent space
+  back, so only their acceptance is confirmed. Painter 12.2 rewrites a preset imported onto a
+  shelf in a newer file version (header word 5) that numbers document channels differently;
+  this server reads those files but does not name their document channels.
 * Offline previews of edge wear and dirt only approximate Painter's generators; use
   `painter_surface_build` and a read-back for the exact result.
 * Lines traced automatically from a reference are topologically clean but only as accurate
@@ -150,13 +163,13 @@ parameters, so "a rough red-brown fill, triplanar, scale 2, only on the canopy" 
 | Materials (15) | `painter_insert_smart_material`, `painter_set_fill`, `painter_assets(save_smart_material)`, `painter_stack_recipe` |
 | Channels & properties (13) | `painter_set_channel` (one, several or all sets, removal dry run), `painter_channels` (usage, hide / show / solo per layer, viewport channel view), `painter_add_effect(levels curve)`, `painter_inspect_layer`, `painter_get_parameters` / `painter_set_parameters` |
 | Baking & mesh maps (11) | `painter_bake`, `painter_bake_sets` (several sets, only some maps, size, linking), `painter_baking_status` (progress, cancel), `painter_bake_preflight`, `painter_texture_set_tools(mesh_maps, mesh_map)` |
-| Engine export (16) | `painter_export_engine`, `painter_export_textures` |
+| Engine export (16) | `painter_export` (metal-rough, spec-gloss, engine profiles, any Painter preset or inline maps for every texture set, with size, format, bit depth, padding, dilation), `painter_export_presets` (save custom presets as `.spexp`), `painter_export_mesh` (FBX, OBJ, glTF / GLB, USD), `painter_jobs(kind="export")` for async export, `painter_export_engine`, `painter_export_textures` |
 | Texture sets & UV (10) | `painter_texture_sets`, `painter_set_resolution` (several sets, by size or scale), `painter_texture_set_tools` (uv_tiles, rename, tile resolution), `painter_project_file(reload_mesh)` |
-| Project & search (14) | project tools, `painter_project_file`, `painter_find_layers` |
+| Project & search (14) | project tools (`painter_create_project` with auto-unwrap, normal format, tangent space, UDIM, USD / glTF options), `painter_project_file`, `painter_find_layers` |
 | Colour, shader & display (15) | `painter_display` (environment map, LUT, legacy tone mapping), `painter_shader` (switch per texture set, parameters, save / load), `painter_color_management` (ACES / sRGB / linear view, picking space, conversion), `painter_viewport_settings` (exposure, rotation, shadows, post effects, camera, TAA, Iray). Live, except the Iray switch |
 | Symmetry & selection (7) | `painter_symmetry` (on / off, axis, plane offset, radial, display; fill layers too), `painter_selection` (layers, content or mask, texture set, tool), `painter_set_fill(symmetry_json)`. Live |
 | Validation / QA (6) | `painter_validate`, `painter_audit` |
-| Batch & workflow (12) | `painter_batch`, `painter_stack_recipe` |
+| Batch & workflow (12) | `painter_batch`, `painter_stack_recipe`, `painter_workflow_record` / `painter_workflow_run` / `painter_workflows` (a step with `foreach: "*"` covers the batch-over-every-texture-set tools), `painter-cli` |
 | Events (5) | `painter_events` (poll / wait for any of Painter's 23 event types, by name or substring, with field matching), `painter_wait_idle`. Live |
 | History (4) | `painter_undo`, `painter_history` |
 | Introspection (10) | `painter_status`, `painter_list_ops`, `painter_batch(dry_run)` |

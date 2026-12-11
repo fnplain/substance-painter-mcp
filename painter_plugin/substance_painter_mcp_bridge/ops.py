@@ -24,7 +24,7 @@ import substance_painter.textureset as textureset
 import substance_painter.ui as spui
 
 from . import marshal
-from . import exportcfg, review, scope
+from . import exportcfg, projectsettings, review, scope
 from .registry import OpError, dispatch, op, op_names, require
 
 # ---------------------------------------------------------------------------
@@ -275,6 +275,11 @@ def project_status(params: dict[str, Any]) -> dict[str, Any]:
 
 @op("project.create")
 def project_create(params: dict[str, Any]) -> dict[str, Any]:
+    """Create a project from a mesh. Settings (all optional): normal_map_format (OpenGL |
+    DirectX), tangent_space_mode (PerVertex | PerFragment), project_workflow (Default | UVTile
+    for UDIMs | TextureSetPerUVTile), default_texture_resolution, import_cameras,
+    mesh_unit_scale, default_save_path, export_path, auto_unwrap (true or options), usd /
+    gltf import options, mesh_map_file_paths, template_file_path."""
     native.invalidate_mesh()
     if project.is_open():
         raise OpError(
@@ -283,34 +288,39 @@ def project_create(params: dict[str, Any]) -> dict[str, Any]:
         )
 
     mesh = require(params, "mesh_file_path")
-    settings = project.Settings()
-
-    if "normal_map_format" in params:
-        settings.normal_map_format = _enum_member(
-            project.NormalMapFormat, params["normal_map_format"], "normal map format"
+    try:
+        settings, applied, notes = projectsettings.create_settings(
+            project, mesh,
+            normal_map_format=params.get("normal_map_format"),
+            tangent_space_mode=params.get("tangent_space_mode"),
+            project_workflow=params.get("project_workflow"),
+            default_texture_resolution=params.get("default_texture_resolution"),
+            import_cameras=params.get("import_cameras"),
+            mesh_unit_scale=params.get("mesh_unit_scale"),
+            default_save_path=params.get("default_save_path"),
+            export_path=params.get("export_path"),
+            auto_unwrap=params.get("auto_unwrap"),
+            usd=params.get("usd"),
+            gltf=params.get("gltf"),
         )
-    if "tangent_space_mode" in params:
-        settings.tangent_space_mode = _enum_member(
-            project.TangentSpace, params["tangent_space_mode"], "tangent space mode"
-        )
-    if "default_texture_resolution" in params:
-        settings.default_texture_resolution = int(params["default_texture_resolution"])
-    if "import_cameras" in params:
-        settings.import_cameras = bool(params["import_cameras"])
-    if "project_workflow" in params:
-        # Default (no UDIM), UVTile (one texture set per material holding its tiles) or
-        # TextureSetPerUVTile (legacy). Only settable when the project is created.
-        settings.project_workflow = _enum_member(
-            project.ProjectWorkflow, params["project_workflow"], "project workflow"
-        )
+    except projectsettings.SettingsError as exc:
+        raise OpError(str(exc), kind="bad_params") from exc
+    maps = params.get("mesh_map_file_paths") or []
+    missing = [m for m in maps if not Path(m).is_file()]
+    if missing:
+        raise OpError(f"Mesh map files not found: {missing}", kind="bad_params")
 
     project.create(
         mesh_file_path=mesh,
-        mesh_map_file_paths=params.get("mesh_map_file_paths") or [],
+        mesh_map_file_paths=maps,
         template_file_path=params.get("template_file_path"),
         settings=settings,
     )
-    return project_info({})
+    out = project_info({})
+    out["settings"] = applied
+    if notes:
+        out["notes"] = notes
+    return out
 
 
 @op("project.open")
@@ -1859,7 +1869,8 @@ def surface_scene(params: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # refuse parameters an op does not read (worked out from this file's source)
 # ---------------------------------------------------------------------------
-from . import displayops, eventops, projectops, stackops, storeops, wearops  # noqa: E402,F401  (import registers their ops)
+# importing them registers their ops
+from . import displayops, eventops, exportops, projectops, stackops, storeops, wearops  # noqa: E402,F401
 from . import setops  # noqa: E402,F401  (channels, bake queue, texture sets)
 
 try:
@@ -1867,7 +1878,7 @@ try:
 
     _known: dict = {}
     for _mod in (__file__, stackops.__file__, projectops.__file__, wearops.__file__, storeops.__file__,
-                 eventops.__file__, displayops.__file__, setops.__file__):
+                 eventops.__file__, displayops.__file__, exportops.__file__, setops.__file__):
         with open(_mod, encoding="utf-8") as _fh:
             _known.update(paramcheck.known_params(_fh.read()))
     registry.set_known_params(_known)

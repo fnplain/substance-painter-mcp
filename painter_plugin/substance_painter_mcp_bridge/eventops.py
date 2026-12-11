@@ -193,6 +193,8 @@ KINDS = {
     "export_engine": "export.profile",
     "export_textures": "export.textures",
     "export_maps": "export.maps",
+    "export": "export.run",
+    "export_mesh": "export.mesh",
     "project_file": "project.file",
     "bake": "baking.queue",
     "op": None,
@@ -249,7 +251,7 @@ def _on_event_jobs(type_name: str, evt: Any) -> None:
 @op("jobs.start")
 def jobs_start(params: dict[str, Any]) -> dict[str, Any]:
     """Queue a job and return its id at once. ``kind``: export_engine, export_textures,
-    export_maps, project_file, bake (``params.texture_sets``), or op (with ``op``: any
+    export_maps, export, export_mesh, project_file, bake (``params.texture_sets``), or op (with ``op``: any
     bridge op name). ``params``: that op's parameters."""
     st = _state()
     if not st["handlers"]:
