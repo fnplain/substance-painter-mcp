@@ -1605,7 +1605,8 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
     document: {"layers": [{"name", "fill": {"basecolor": "#rrggbb", "roughness": 0.5,
     "metallic": 0, "height": ..}, "opacity": 1, "texture_sets": [optional filter],
     "mask": <expression>}, ...]}, bottom layer first. Re-sending a layer with the
-    same name updates it in place.
+    same name updates it in place. Optional document keys: "mask_bits": 8|16|"auto"
+    (soft masks are 16-bit by default), "expect_symmetry": true.
 
     Every call also self-checks each layer: parts it lands on (catch overspill), anomalies
     the result would show (breaks across UV seams, lines too thin for the texel grid,
@@ -1613,21 +1614,35 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
     gradients), and (with "expect_symmetry": true in the document) left/right symmetry.
 
     Mask expressions (world units, Painter axes; read coordinates from painter_surface_view):
-      "all" | {"parts": [names]} | {"not_parts": [names]}
+      Selection:  "all" | {"parts": [names]} | {"not_parts": [names]}
       {"box": {"lo": [x,y,z], "hi": [x,y,z], "feather": 0}}   (null = unbounded)
       {"halfspace": {"origin", "normal", "feather"}} | {"gradient": {"start", "end", "ease"}}
       {"facing": {"dir": [0,1,0], "lo": 0, "hi": 1}}           (upper surfaces, belly...)
+      {"sphere": {"center", "radius", "hardness": 0.5}}       (soft 3D spot: scorch, fade)
       {"noise": {"scale": 20, "octaves": 4, "seed": 0, "stretch": [1,1,1]}}  (seamless 3D)
-      {"curves": {"chains": [{"points": [[x,y,z],..], "closed": false}], "width": 1.5}}
+      Lines and details:
+      {"curves": {"chains": [{"points": [[x,y,z],..], "closed": false}] | "file.json", "width": 1.5}}
       {"curves": {"trace": [{"view_id": "s1", "points": [[px,py],..], "closed": false}], "width": 1.5}}
           (lines drawn on a painter_surface_view image, projected onto the surface;
            or {"ref_id": "r1", "points": ..} measured on a registered reference picture)
+      {"band": {...same as curves..., "radius": 4, "power": 1}}  (soft falloff around lines)
+      {"rivets": {"chains": .., "pitch": 4, "offset": 1.2, "radius": 0.25, "sides": "both|left|right|center"}}
+          (rivet rows beside panel lines, evenly spaced, never narrower than 2.5 texels)
+      {"disc": {"center", "radius", "normal"}}   (roundels, single rivets, bolt heads)
+      {"text": {"text", "center", "right", "up", "height", "font"}}  (serials, stencils)
+      {"decal": {"image": path, "center", "right", "up", "size": [w, h], "max_angle": 70}}
       {"reference": {"ref_id": "r1", "mode": "color|dark_lines|luma", "color": "#rrggbb", "tol": 0.15}}
           (values taken from a reference picture registered with painter_surface_reference)
-      {"band": {...same as curves..., "radius": 4, "power": 1}}  (soft falloff around lines)
-      {"edges": {"kind": "convex|concave", "min_angle": 40, "radius": 2, "power": 1.5}}  (wear, dirt)
-      {"disc": {"center", "radius", "normal"}}   {"text": {"text", "center", "right", "up", "height"}}
-      {"decal": {"image": path, "center", "right", "up", "size": [w, h]}}
+      Wear and grime (seam-free; painter_surface_build turns them into Painter's own generators):
+      {"edge_wear": {"level": 0.75, "contrast": 0.5, "grunge": 0.3, "seed": 0}}  (chipped convex edges)
+      {"dirt": {"level": 0.75, "contrast": 0.5, "grunge": 0.3, "seed": 0}}       (grime in occluded areas)
+      {"cavity": {"balance": 0.5, "contrast": 0}} | {"ao": {}}   (occlusion; cavity = 1 - ao)
+      {"curvature": {"balance": 0.5, "contrast": 0}}             (0.5 flat, >0.5 convex, <0.5 concave)
+      {"edges": {"kind": "convex|concave", "min_angle": 40, "radius": 2, "power": 1.5}}  (raw edge band)
+      {"baked": "ambient_occlusion" | {"map": .., "channel": 0}}  (a baked map read back from Painter)
+      {"anchor": "name"}  the mask of an earlier layer that set "anchor": "name" (e.g. dirt only
+          inside the panel lines)
+      Combining:
       {"union"|"intersect"|"mul"|"add": [..]}, {"sub": [a, b]}, {"invert": m},
       {"levels": [m, lo, hi]}, {"scale": [m, k]}, {"threshold": [m, t]}
     """
