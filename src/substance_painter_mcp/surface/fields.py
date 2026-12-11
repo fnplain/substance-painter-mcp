@@ -205,6 +205,18 @@ class Samples:
         return len(self.S)
 
 
+_GATE_SOFT = 0.3
+
+
+def _gated(dk, ok, ag, gate_cos, ub):
+    """Distances through the normal gate, made continuous: a sample that disagrees by less
+    than _GATE_SOFT counts as further away (by up to the whole reach) instead of not at all,
+    so texels whose normals sit at the gate (dot ~ gate_cos) do not flip one by one into
+    pinholes. Samples on an opposite skin (dot ~ -1) stay excluded."""
+    pen = np.where(ag > gate_cos, 0.0, ub * (gate_cos - ag) / _GATE_SOFT)
+    return np.where(ok & (ag > gate_cos - _GATE_SOFT), dk + pen, np.inf)
+
+
 def curve_distance_v(at: Atlas, dom, smp: Samples, reach: float, gate_cos: float = 0.0, k: int = 8):
     """World distance from each texel in dom to the nearest curve sample whose normal agrees
     with the texel normal (dot > gate_cos); inf beyond ``reach``. Returns (sub, d): the subset
@@ -241,7 +253,21 @@ def curve_distance_v(at: Atlas, dom, smp: Samples, reach: float, gate_cos: float
         snk = smp.SN[np.where(ok, jk, 0)]
         ag = np.einsum("mkc,mc->mk", np.nan_to_num(snk), nrm[bad])
         ag = np.where(np.isnan(snk[..., 0]), 1.0, ag)
-        d[bad] = np.where(ok & (ag > gate_cos), dk, np.inf).min(axis=1)
+        d[bad] = _gated(dk, ok, ag, gate_cos, ub).min(axis=1)
+        # dense samples of one wrong-facing edge can fill all k slots while an agreeing edge
+        # is only slightly further: look wider wherever a sample beyond the k-th could still
+        # beat the result, or those texels become pinholes
+        last = np.where(ok, dk, np.inf).max(axis=1)
+        still = bad[~(d[bad] <= last)]
+        if len(still):
+            K = min(64, len(smp))
+            dk, jk = tree.query(at.P[sub[still]], k=K, distance_upper_bound=ub, workers=-1)
+            dk, jk = dk.reshape(len(still), -1), jk.reshape(len(still), -1)
+            ok = np.isfinite(dk)
+            snk = smp.SN[np.where(ok, jk, 0)]
+            ag = np.einsum("mkc,mc->mk", np.nan_to_num(snk), nrm[still])
+            ag = np.where(np.isnan(snk[..., 0]), 1.0, ag)
+            d[still] = _gated(dk, ok, ag, gate_cos, ub).min(axis=1)
     # nearest sample can sit up to spacing/2 along the line from the true foot point
     d = np.sqrt(np.maximum(d * d - (sp * 0.5) ** 2, 0.0))
     keep = np.isfinite(d)
