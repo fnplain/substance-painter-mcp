@@ -820,7 +820,9 @@ def paint_stroke(params: dict[str, Any]) -> dict[str, Any]:
         if params.get("restore_camera", True):
             restore_camera(saved)
             pump(60)
-    return {"strokes": report}
+    # Painter records one "Add stroke" history entry per pen-down (seen live on 12.2: a stroke
+    # split into 3 segments is 3 entries); undoing the whole call takes this many undos
+    return {"strokes": report, "undo_steps": int(sum(r.get("segments", 1) for r in report))}
 
 
 @_drawn
