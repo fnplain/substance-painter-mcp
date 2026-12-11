@@ -43,8 +43,13 @@ masks from a description; they hand the model Painter's raw calls.
 | Renderer and MSAA settings | ✗ (no API in 12.2) | ✓ claimed | ✗ |
 | Validation (naming, budgets, required channels) and project audit | ✓ live | ✓ | ✗ |
 | ID map colours named by mesh part | ✓ live | ✗ | ✗ |
-| Tool profiles to cut context | ✓ (`PAINTER_MCP_PROFILE`: core 27, texturing 61, full 80) | ✓ | ✗ |
-| Sandboxed code execution, filesystem allowlists | ✗ | ? | ✓ (Navelol, vvvssfffg) |
+| Tool profiles to cut context | ✓ (`PAINTER_MCP_PROFILE`: core 27, texturing 62, full 84) | ✓ | ✗ |
+| Turn raw code execution off | ✓ offline (`PAINTER_MCP_EXEC=off` removes `painter_exec` and refuses `python.exec` everywhere) | ✓ (execute-arbitrary disabled) | ? |
+| Sandboxed code execution (on by default) | ✓ offline (restricted mode: Painter's API and a few standard modules; checked code, read-only modules, time limit) | ? | ✓ (Navelol) |
+| File path rules: always-refused places, optional read / write allowlists, enforced inside Painter for every op and batch call | ✓ offline | ? | ~ allowlists (vvvssfffg) |
+| Smoke test and undo check (non-destructive, undo verified) | ✓ offline (`painter_run_smoke_tests`, `painter_verify_undo`) | ✓ (`run_smoke_tests`, `verify_undo_works`) | ✗ |
+| Capabilities report, environment, API probe | ✓ offline (`painter_capabilities`, `painter_probe_api`) | ✓ (`get_painter_environment`, `probe_api_path`, `dump_painter_api`) | ✗ |
+| Explicit "unsupported" errors when the Painter build lacks an API | ✓ offline (every op) | ✓ (`UnsupportedError`) | ✗ |
 | No plugin to install | ✗ | ✓ | ✓ (vvvssfffg) |
 | macOS / Linux | ✗ untested | ? | ✓ (MrReverso: macOS) |
 | Find a material for a described surface across your own library and free CC0 libraries (Poly Haven, ambientCG), with a thumbnail sheet to choose from | ✓ offline (API answers checked live against both sites) | ✗ | ✗ |
@@ -81,15 +86,18 @@ masks from a description; they hand the model Painter's raw calls.
    JavaScript `alg.display` has only the environment map and LUT. dcc-mcp looks for
    `substance_painter.environnement.set_exposure`, which does not exist on 12.2, so its
    exposure and rotation tools would report "unsupported" there. MCP Pro's claim is unchecked.
-2. **No sandbox.** `painter_exec` runs any Python. Fine for one person on their own machine,
-   not for sharing.
+2. **The sandbox is not a proof.** `painter_exec` runs in a restricted sandbox by default,
+   and file arguments are checked inside Painter, but Python was not built to contain
+   hostile code. Work done entirely in C can still freeze Painter, memory is not limited,
+   and objects returned by Painter's API are real objects. `PAINTER_MCP_EXEC=off` is the
+   hard guarantee. Any program running as you can still connect to the plugin's port.
 3. **Plugin required.** Strokes and viewport work need code inside Painter's Qt loop.
 4. **Only Windows and Painter 12.2 tested**, on one project.
 5. **Unused project resources cannot be deleted** by anyone: no API. `painter_audit` counts
    them; File > Clean removes them.
-6. **Context cost.** The full set is 80 tools (about 90k characters of descriptions). Use
-   `PAINTER_MCP_PROFILE=texturing` (61) or `core` (27) when the paint and surface tools are
-   not needed; everything else stays reachable through `painter_call`.
+6. **Context cost.** The full set is 84 tools (about 95k characters of descriptions and
+   parameters). Use `PAINTER_MCP_PROFILE=texturing` (62) or `core` (27) when the paint and
+   surface tools are not needed; everything else stays reachable through `painter_call`.
 7. **Adobe Substance 3D Assets needs Painter running.** Adobe has no public API for the
    library and its terms (General Terms 6.6) allow access only through Adobe's own
    interfaces, so the store tools drive Painter's built-in Substance 3D Assets window, not
@@ -106,6 +114,11 @@ masks from a description; they hand the model Painter's raw calls.
   API answers; the API shapes were checked live in a browser.
 
 * Bake queue, bake linking across sets, mesh reload.
+* Safety and self-test: the restricted sandbox, the file rules, the settings handshake,
+  `painter_run_smoke_tests`, `painter_verify_undo`, `painter_capabilities`,
+  `painter_probe_api` and the "unsupported" errors are covered by offline tests only. A
+  live run in Painter 12.2 is queued; until then the undo check rests on the same history
+  handling that `painter_batch`'s dry run uses live.
 * Offline previews of edge wear and dirt only approximate Painter's generators; use
   `painter_surface_build` and a read-back for the exact result.
 * Lines traced automatically from a reference are topologically clean but only as accurate
@@ -131,9 +144,9 @@ parameters, so "a rough red-brown fill, triplanar, scale 2, only on the canopy" 
 | Validation / QA (6) | `painter_validate`, `painter_audit` |
 | Batch & workflow (12) | `painter_batch`, `painter_stack_recipe` |
 | Events (5) | `painter_wait_idle`; bake and reload status polled inside the tools |
-| History (4) | `painter_undo`, `painter_history` |
-| Introspection (10) | `painter_status`, `painter_list_ops`, `painter_batch(dry_run)` |
-| Utility (6) | `painter_exec`, `painter_screenshot`, `painter_surface_readback` |
+| History (4) | `painter_undo`, `painter_history`, `painter_verify_undo` |
+| Introspection (10) | `painter_status`, `painter_capabilities` (environment and features), `painter_probe_api` (probe and dump), `painter_run_smoke_tests`, `painter_verify_undo`, `painter_list_ops`, `painter_batch(dry_run, diff)`; snapshot / diff through the `layers.snapshot` op |
+| Utility (6) | `painter_exec` (restricted, full or off), `painter_screenshot`, `painter_surface_readback` |
 | v1.3 additions (36) | `painter_assets`, `painter_project_file`, `painter_bake_sets`, `painter_add_effect`, `painter_set_fill` |
 
 Left out on purpose: one tool per setting, per-engine export tools, `clear_undo_stack`
