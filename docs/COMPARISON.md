@@ -41,6 +41,7 @@ masks from a description; they hand the model Painter's raw calls.
 | Display: environment map, LUT, tone mapping, shader parameters | ✓ live | ✓ | ~ |
 | Environment exposure and rotation | ✗ (no API in 12.2, checked live) | ✓ claimed | ✗ claimed by dcc-mcp, but the module it looks for does not exist in 12.2 |
 | Renderer and MSAA settings | ✗ (no API in 12.2) | ✓ claimed | ✗ |
+| Events (poll / wait for bake, export, save, shelf ...) and background jobs (bake, export, save, any op) | ✓ live | ✓ | ✗ |
 | Validation (naming, budgets, required channels) and project audit | ✓ live | ✓ | ✗ |
 | ID map colours named by mesh part | ✓ live | ✗ | ✗ |
 | Tool profiles to cut context | ✓ (`PAINTER_MCP_PROFILE`: core 27, texturing 61, full 80) | ✓ | ✗ |
@@ -49,7 +50,7 @@ masks from a description; they hand the model Painter's raw calls.
 | macOS / Linux | ✗ untested | ? | ✓ (MrReverso: macOS) |
 | Find a material for a described surface across your own library and free CC0 libraries (Poly Haven, ambientCG), with a thumbnail sheet to choose from | ✓ offline (API answers checked live against both sites) | ✗ | ✗ |
 | Download, verify and stage materials with Painter closed | ✓ offline | ✗ | ✗ |
-| Apply a downloaded material as a fill (bitmaps or .sbsar), per texture set | ✓ offline, live run pending | ✗ | ✗ |
+| Apply a downloaded material as a fill (bitmaps or .sbsar), per texture set, tiled to the model's size | ✓ live (.sbsar from the store); bitmaps offline | ✗ | ✗ |
 | Search Painter's built-in Substance 3D Assets store and download with your OK per item | ✓ live (search, item reading, and one approved download that Painter put on its shelf) | ✗ | ✗ |
 | Spend Adobe credits on an asset | ~ only through Painter's own window, only when the item shows the cost and you explicitly agree to it (never seen on a plan with unmetered access) | ✗ | ✗ |
 
@@ -99,8 +100,9 @@ masks from a description; they hand the model Painter's raw calls.
 
 ## Not yet confirmed live
 
-* Asset tools: `asset_apply` in a running Painter (imports, fills, projection). The store
-  tools were run live in Painter 12.2: search, item reading, every refusal, and one approved
+* Asset tools: `asset_apply` with bitmap maps (Poly Haven, ambientCG) in a running Painter;
+  with a store `.sbsar` it was run live (tiling, bottom position, one undo step per texture
+  set). The store tools were run live in Painter 12.2: search, item reading, every refusal, and one approved
   download (198 MB .sbsar, imported by Painter into its "your_assets" shelf). Search,
   download and staging from Poly Haven and ambientCG were checked offline against recorded
   API answers; the API shapes were checked live in a browser.
@@ -130,7 +132,7 @@ parameters, so "a rough red-brown fill, triplanar, scale 2, only on the canopy" 
 | Symmetry & selection (7) | `painter_display(painting_symmetry)`, `painter_set_fill(symmetry_json)`, `painter_set_layer(select)` |
 | Validation / QA (6) | `painter_validate`, `painter_audit` |
 | Batch & workflow (12) | `painter_batch`, `painter_stack_recipe` |
-| Events (5) | `painter_wait_idle`; bake and reload status polled inside the tools |
+| Events (5) | `painter_events` (poll / wait for any of Painter's 23 event types, by name or substring, with field matching), `painter_wait_idle`. Live |
 | History (4) | `painter_undo`, `painter_history` |
 | Introspection (10) | `painter_status`, `painter_list_ops`, `painter_batch(dry_run)` |
 | Utility (6) | `painter_exec`, `painter_screenshot`, `painter_surface_readback` |

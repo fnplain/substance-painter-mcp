@@ -169,9 +169,10 @@ def _manifest_for(asset: str, resolution: str) -> dict[str, Any]:
 
 @mcp.tool()
 def asset_apply(asset: str, texture_set: str = "*", layer_name: str | None = None,
-                projection: str = "Triplanar", scale: float = 1.0, normal_format: str = "OpenGL",
+                projection: str = "Triplanar", scale: float | None = None, tile_m: float | None = None,
+                position: str = "top", normal_format: str = "OpenGL",
                 include_height: bool = False, include_ao: bool = False,
-                resolution: str = "2k") -> str:
+                resolution: str = "2k", wait: bool = True) -> str:
     """Put a found asset on the model as a fill layer (one per texture set), downloading it
     first if needed. Needs Painter running with a project open.
 
@@ -180,8 +181,14 @@ def asset_apply(asset: str, texture_set: str = "*", layer_name: str | None = Non
             painter:<resource url>), or a path to a .sbsar / .spsm / .hdr / .exr / asset.json.
         texture_set: "*" for every texture set, or one name.
         layer_name: defaults to the asset's name.
-        projection: Triplanar (no UV seams; default), UV, Planar, ...; scale tiles it
-            (2 = twice as many repeats).
+        projection: Triplanar (no UV seams; default), UV, Planar, ...
+        scale: repeats across the model (Painter: 1 = one tile over the whole mesh). Leave
+            empty to work it out from the model's size and the material's real tile size.
+        tile_m: the material's real-world tile size in metres (painter_store_item's
+            "Physical size", e.g. 1.2). Unknown: 2 m is assumed and the result says so.
+        position: "top" (default), "bottom" (under everything, so existing layers such as
+            markings stay visible), "above:<uid>" or "below:<uid>" (one texture set).
+        wait: wait until Painter has finished computing the material before returning.
         normal_format: the project's normal format, OpenGL (Painter's default) or DirectX;
             picks the matching normal map.
         include_height / include_ao: scanned height and AO maps are off by default (they
@@ -209,8 +216,13 @@ def asset_apply(asset: str, texture_set: str = "*", layer_name: str | None = Non
         return _err("No project is open in Painter.")
     name = layer_name or str(man.get("name") or "Material")
     proj: dict[str, Any] = {"mode": projection}
-    if scale and scale != 1.0:
-        proj["scale"] = scale
+    scale_basis = _auto_scale(scale, tile_m if tile_m else man.get("tile_m"))
+    if scale_basis["scale"] != 1.0:
+        proj["scale"] = scale_basis["scale"]
+    try:
+        where = _parse_position(position)
+    except ValueError as exc:
+        return _err(str(exc))
 
     kind = man.get("kind")
     if kind == "hdri":
@@ -232,6 +244,8 @@ def asset_apply(asset: str, texture_set: str = "*", layer_name: str | None = Non
         if texture_set not in sets:
             return _err(f"no texture set {texture_set!r}; have {sets}")
         sets = [texture_set]
+    if where.get("uid") is not None and len(sets) != 1:
+        return _err("position above:/below:<uid> needs texture_set set to that layer's texture set")
 
     fill: dict[str, Any] = {"projection": proj}
     notes: list[str] = []
@@ -275,20 +289,115 @@ def asset_apply(asset: str, texture_set: str = "*", layer_name: str | None = Non
 
     applied = []
     for ts in sets:
-        calls = [{"op": "layers.insert_fill", "params": {"at": "top", "texture_set": ts, "name": name}},
+        at = _insert_at(where, ts)
+        calls = [{"op": "layers.insert_fill", "params": {**at, "texture_set": ts, "name": name}},
                  {"op": "fill.set", "params": {"uid": "$0.uid", **fill}}]
         got, err = _call_raw("bridge.batch", {"calls": calls, "name": f"Claude: {name}"}, timeout=300)
         if got is None:
             return err
         if got.get("error") or got.get("failed_at") is not None:
             return json.dumps({"texture_set": ts, **got}, indent=2, default=str)
-        applied.append({"texture_set": ts, "uid": (got.get("results") or [{}])[0].get("uid")})
-    out = {"applied": applied, "asset": man.get("id"), "layer": name, "projection": proj}
+        applied.append({"texture_set": ts, "uid": (got.get("results") or [{}])[0].get("uid"),
+                        "position": at.get("at") if at.get("at") == "top" else f"{at['at']} layer {at['uid']}"})
+    out = {"applied": applied, "asset": man.get("id"), "layer": name, "projection": proj,
+           "scale_basis": scale_basis}
+    if any(a["position"] != "top" for a in applied):
+        notes.append("Layers above it still cover it where they are opaque (live: paint layers hid "
+                     "the material's colour and roughness, its normal detail showed through).")
+    missing = _missing_channels(sets, kind)
+    if missing:
+        notes.append("Not used, because the texture set has no such channel: "
+                     + "; ".join(f"{ts}: {', '.join(chs)}" for ts, chs in missing.items())
+                     + ". Add a channel with painter_set_channel to use the material's output there.")
+    if wait:
+        out["computed"] = _wait_computed()
+        if not out["computed"].get("idle"):
+            notes.append("Painter was still computing the material when this returned; a screenshot "
+                         "now may show the old look (painter_wait_idle).")
     if man.get("license"):
         out["license"] = man["license"]
     if notes:
         out["notes"] = notes
     return json.dumps(out, indent=2, default=str)
+
+
+DEFAULT_TILE_M = 2.0     # typical scanned-material tile when the real size is unknown
+MESH_UNIT_M = 0.01       # Painter meshes are usually in centimetres (a 1862-unit jet is 18.6 m)
+
+
+def _auto_scale(scale: float | None, tile_m: float | None) -> dict[str, Any]:
+    """Painter's triplanar scale 1 puts one tile over the whole mesh (seen live: a 1.2 m panel
+    material stretched over an 18 m jet). Repeats = model size / real tile size."""
+    if scale:
+        return {"scale": float(scale), "from": "given"}
+    scene, _ = _call_raw("surface.scene", {}, timeout=30)
+    dims = (scene or {}).get("dimensions") or []
+    if not dims:
+        return {"scale": 1.0, "from": "default", "note": "model size unknown; pass scale"}
+    size_m = max(dims) * MESH_UNIT_M
+    tile = float(tile_m) if tile_m else DEFAULT_TILE_M
+    reps = max(0.1, min(round(size_m / tile, 1), 200.0))
+    out: dict[str, Any] = {"scale": reps, "from": "model size / tile size",
+                           "model_size_m": round(size_m, 2), "tile_m": tile,
+                           "assumes": "mesh in centimetres"}
+    if not tile_m:
+        out["assumes"] += f"; tile size unknown, {DEFAULT_TILE_M} m assumed"
+    return out
+
+
+def _parse_position(position: str) -> dict[str, Any]:
+    p = (position or "top").strip().lower()
+    if p in ("top", "bottom"):
+        return {"at": p}
+    for at in ("above", "below"):
+        if p.startswith(at + ":"):
+            try:
+                return {"at": at, "uid": int(p.split(":", 1)[1])}
+            except ValueError:
+                break
+    raise ValueError('position: "top", "bottom", "above:<uid>" or "below:<uid>"')
+
+
+def _insert_at(where: dict[str, Any], ts: str) -> dict[str, Any]:
+    if where["at"] == "bottom":
+        tree, _ = _call_raw("layers.tree", {"texture_set": ts, "deep": False}, timeout=30)
+        roots = (tree or {}).get("layers") or []
+        # root layers come top first (stack recipes rely on it); an empty stack has no bottom
+        return {"at": "below", "uid": roots[-1]["uid"]} if roots else {"at": "top"}
+    return dict(where)
+
+
+def _missing_channels(sets: list[str], kind: Any) -> dict[str, list[str]]:
+    """Channels a material commonly outputs that these texture sets lack (seen live: an
+    .sbsar's height and AO were dropped without a word)."""
+    want = {"BaseColor", "Roughness", "Metallic", "Normal"} | ({"Height", "AO"} if kind == "substance" else set())
+    names = {"Metallic": {"Metallic", "BaseMetalness"}, "Roughness": {"Roughness", "SpecularRoughness"},
+             "AO": {"AO", "AmbientOcclusion"}}
+    got, _ = _call_raw("textureset.list", {}, timeout=30)
+    out: dict[str, list[str]] = {}
+    for t in (got or {}).get("texture_sets") or []:
+        if t.get("name") not in sets:
+            continue
+        have = {c.get("channel") for st in t.get("stacks") or [] for c in st.get("channels") or []}
+        lack = sorted(w for w in want if not (names.get(w, {w}) & have))
+        if lack:
+            out[t["name"]] = lack
+    return out
+
+
+def _wait_computed(quiet_s: float = 1.5, max_s: float = 180.0) -> dict[str, Any]:
+    import time
+
+    t0 = time.time()
+    state: dict[str, Any] = {}
+    while time.time() - t0 < max_s:
+        state, _ = _call_raw("project.idle", {}, timeout=15)
+        state = state or {}
+        since = state.get("since_texture_update")
+        if not state.get("busy") and (since is None or since >= quiet_s):
+            return {"idle": True, "waited_s": round(time.time() - t0, 1)}
+        time.sleep(0.5)
+    return {"idle": False, "waited_s": round(time.time() - t0, 1)}
 
 
 @mcp.tool()
@@ -474,10 +583,13 @@ async def painter_store_download(asset_id: str, quote: str, person_approved: boo
     if dl.get("finished") and dl.get("state") == "DownloadCompleted" and dl.get("file"):
         # live: Painter saves into a temp folder, then imports the file into its "your_assets"
         # shelf by itself; the shelf resource is the lasting location
-        shelf = _find_on_shelf(Path(dl["file"]).stem)
+        shelf = _find_on_shelf(Path(dl["file"]).stem, item.get("title"))
         got["status"] = "downloaded"
         got["shelf_resource"] = shelf
-        got["next"] = (f'asset_apply(asset="painter:{shelf}") puts it on the model.' if shelf else
+        tile = _tile_m((item.get("details") or {}).get("Physical size", ""))
+        got["tile_m"] = tile
+        tile_arg = f", tile_m={tile}" if tile else ""
+        got["next"] = (f'asset_apply(asset="painter:{shelf}"{tile_arg}) puts it on the model.' if shelf else
                        "Painter has not listed it on its shelf yet; painter_store_status shows the "
                        "download, and asset_search(sources_csv='local') finds it once indexed.")
     elif dl and not dl.get("finished"):
@@ -492,17 +604,31 @@ async def painter_store_download(asset_id: str, quote: str, person_approved: boo
     return json.dumps(got, indent=2, default=str)
 
 
-def _find_on_shelf(stem: str, wait_s: float = 15.0) -> str | None:
-    """The shelf URL Painter gave a just-downloaded store file (it imports it a few seconds later)."""
+def _find_on_shelf(stem: str, title: str | None = None, wait_s: float = 15.0) -> str | None:
+    """The shelf URL Painter gave a just-downloaded store file (it imports it a few seconds
+    later). Live: Painter's search matches display words, so "worn_painted_metal_panels"
+    finds nothing while "Worn Painted Metal Panels" finds it."""
     import time
 
+    queries = [q for q in (title, stem.replace("_", " "), stem) if q]
     end = time.time() + wait_s
     while True:
-        got, _ = _call_raw("resource.search", {"query": stem, "limit": 20}, timeout=15)
-        for r in (got or {}).get("resources") or []:
-            url = str(r.get("url") or "")
-            if f"/{stem}" in url or str(r.get("name", "")).split("/")[-1] == stem:
-                return url
+        for q in queries:
+            got, _ = _call_raw("resource.search", {"query": q, "limit": 20}, timeout=15)
+            for r in (got or {}).get("resources") or []:
+                url = str(r.get("url") or "")
+                if f"/{stem}" in url or str(r.get("name", "")).split("/")[-1] == stem:
+                    return url
         if time.time() >= end:
             return None
         time.sleep(1.5)
+
+
+def _tile_m(physical: str) -> float | None:
+    """'1.2 m x 1.2 m x 4.51 cm' -> 1.2 (the larger of the first two sizes, in metres)."""
+    import re
+
+    sizes = []
+    for num, unit in re.findall(r"([0-9]+(?:\.[0-9]+)?)\s*(mm|cm|m)\b", physical or "")[:2]:
+        sizes.append(float(num) * {"mm": 0.001, "cm": 0.01, "m": 1.0}[unit])
+    return round(max(sizes), 3) if sizes else None

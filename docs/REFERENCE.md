@@ -136,14 +136,14 @@ Ask for a surface in words and the model picks, downloads and applies a material
 ```
 asset_search("worn olive drab painted metal")   -> ranked candidates + a numbered thumbnail sheet
 asset_download("ambientcg:Metal027", "2k")       -> verified files in the cache (Painter can be closed)
-asset_apply("ambientcg:Metal027", scale=2)       -> one fill layer per texture set, triplanar
+asset_apply("ambientcg:Metal027")                -> one fill layer per texture set, triplanar, tiled to the model
 ```
 
 | Tool | What it does | Needs Painter |
 | -- | -- | -- |
 | `asset_search` | Ranks candidates from your own library (Painter's library folders, where its Substance 3D Assets window downloads to; earlier downloads; `.sbsar` / `.spsm` in Downloads; Painter's shelf when it is running), Poly Haven and ambientCG, and returns a contact sheet of thumbnails so the choice is made by looking. Adds a link to the same search in Adobe's catalogue. | no |
 | `asset_download` | Fetches a Poly Haven or ambientCG asset at a chosen resolution (jpg maps, 16-bit png height, `.sbsar` when ambientCG has one), checks size and md5, refuses oversized downloads and unknown hosts, writes an `asset.json` describing the maps. `to_painter_library=True` also copies it into Painter's `materials/`, `textures/` or `environments/` folder so it is on the shelf next start. | no |
-| `asset_apply` | Imports and applies: bitmap maps become a fill (base colour, roughness, metallic or 0, normal in the project's format; height and AO on request), an `.sbsar` becomes the fill's material, a smart material is inserted, an HDRI becomes the environment. | yes |
+| `asset_apply` | Imports and applies: bitmap maps become a fill (base colour, roughness, metallic or 0, normal in the project's format; height and AO on request), an `.sbsar` becomes the fill's material, a smart material is inserted, an HDRI becomes the environment. Tiling is worked out from the model's size and the material's real tile size (`tile_m`; 2 m assumed if unknown) unless `scale` is given; `position` puts it on top, at the bottom (under existing work) or above / below a layer. It waits until Painter has computed the result and notes texture-set channels (Height, AO) the material cannot use. | yes |
 | `asset_library` | The folders searched and the assets downloaded so far. | no |
 | `painter_store_search` | Searches Adobe's Substance 3D Assets store **inside Painter's own Assets window** (signed in as you), by relevance, optionally by type and category, and returns the result names with a picture of the results grid. A check mark flags items you already have. | yes (any window state) |
 | `painter_store_item` | Reads one store item: title, category, keywords, technique, format, size, what the Download button says and any price or credit wording, plus a preview picture and a `quote`. Clicks nothing. | yes |
@@ -280,6 +280,7 @@ The bridge binds to loopback only. It executes arbitrary Python inside Painter b
 | `painter_texture_set_tools` | Active texture set, baked mesh maps per set (and what still needs a bake, written out as images on request), UDIM tiles with names and per-tile resolution, external mesh maps, rename a texture set |
 | `painter_bake_sets` | Bake several texture sets in a row, only some maps (e.g. just AO) and at a size for this bake, each set's settings put back afterwards; link or unlink baking settings across sets |
 | `painter_wait_idle` | Wait until Painter has finished computing before a read-back or export |
+| `painter_events` / `painter_jobs` | What Painter did (bake, export, save, shelf, texture recompute) since a point, or wait for one; start bakes, exports, saves or any op in the background and check, wait for or cancel them |
 | `painter_validate` | Hand-off rules: naming, resolution, texture memory budget, required channels, layer count, nesting |
 | `painter_undo` | Undo / redo history steps |
 | `painter_history` | List recent history entries and the undo cursor |

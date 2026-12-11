@@ -225,13 +225,16 @@ def mcp_side(monkeypatch):
 
     calls = []
     state = {"item": {"asset_id": ASSET, "title": "Worn Painted Metal Panels", "download_button": "Download (SBSAR)",
-                      "spend_texts": [], "shows_cost": False, "quote": "q1"}}
+                      "spend_texts": [], "shows_cost": False, "quote": "q1",
+                      "details": {"Physical size": "1.2 m x 1.2 m x 4.51 cm"}}}
 
     def fake(op, params, timeout=None):
         calls.append((op, params))
         if op == "store.asset":
             return dict(state["item"]), None
-        if op == "resource.search":
+        if op == "resource.search":  # live: Painter matches display words, not file names
+            if params["query"] != "Worn Painted Metal Panels":
+                return {"resources": []}, None
             return {"resources": [{"name": "w", "url": "resource://your_assets/w/w?version=1.sbsar"}]}, None
         if op == "store.download":
             return {"asset_id": ASSET, "clicked": True, "download": {
@@ -267,7 +270,8 @@ def test_mcp_download_with_ok_reports_the_file(mcp_side):
     out = json.loads(_run(t.painter_store_download(ASSET, "q1", person_approved=True)))
     assert out["status"] == "downloaded"
     assert out["shelf_resource"] == "resource://your_assets/w/w?version=1.sbsar"
-    assert 'asset_apply(asset="painter:resource://your_assets/w/w' in out["next"]
+    assert 'asset_apply(asset="painter:resource://your_assets/w/w?version=1.sbsar", tile_m=1.2)' in out["next"]
+    assert out["tile_m"] == 1.2
     assert ("store.download", {"asset_id": ASSET, "quote": "q1", "allow_spend": False, "wait_s": 90}) in calls
 
 

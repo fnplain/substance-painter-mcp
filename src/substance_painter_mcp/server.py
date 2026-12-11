@@ -1876,7 +1876,7 @@ def painter_surface_build(document_json: str | dict[str, Any], group: str = "Cla
 # tools_assets: finding, downloading and applying materials (Painter may be closed, except
 # for apply); profiles: optional smaller tool set (PAINTER_MCP_PROFILE=core|texturing)
 from . import profiles as _profiles  # noqa: E402
-from . import tools_assets, tools_pro  # noqa: E402,F401
+from . import tools_assets, tools_events, tools_pro  # noqa: E402,F401
 from . import tools_channels  # noqa: E402,F401  (channels, bake maps, texture sets)
 
 _profiles.apply(mcp)

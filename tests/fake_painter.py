@@ -1153,6 +1153,7 @@ def build() -> dict[str, types.ModuleType]:
         if tset.name() in STATE.get("bake_refuse", ()):
             raise RuntimeError("Painter is busy")
         p = BakingParameters(tset)
+        STATE["log"].append(("bake", tset.name()))
         STATE["ui_mode"] = "Baking"  # live: bake_async switches to the Baking mode and stays
         STATE["bakes"].append({"texture_set": tset.name(), "enabled": [u.name for u in p.get_enabled_bakers()],
                                "size": p.common()["OutputSize"].value()})
@@ -1176,17 +1177,44 @@ def build() -> dict[str, types.ModuleType]:
     bk.unlink_all = lambda usage: links.pop(usage.name, None)
 
     ev = mod("event")
-    handlers: dict = {}
-    ev.HANDLERS = handlers
-    ev.DISPATCHER = types.SimpleNamespace(
-        connect_strong=lambda cls, cb: handlers.setdefault(cls, []).append(cb),
-        connect=lambda cls, cb: handlers.setdefault(cls, []).append(cb))
-    for name in ("BakingProcessEnded", "BakingProcessProgress", "BakingProcessAboutToStart", "TextureStateEvent",
-                 "LayerStacksModelDataChanged", "BusyStatusChanged"):
-        setattr(ev, name, type(name, (), {}))
+
+    class Dispatcher:
+        """connect / connect_strong / disconnect like Painter's; fire() is the test's hook."""
+
+        def __init__(self):
+            self.handlers: dict = {}
+
+        def connect_strong(self, cls, cb):
+            self.handlers.setdefault(cls, []).append(cb)
+
+        connect = connect_strong
+
+        def disconnect(self, cls, cb):
+            self.handlers.get(cls, []).remove(cb)
+
+        def fire(self, evt):
+            for cb in list(self.handlers.get(type(evt), [])):
+                cb(evt)
+
+    @dataclasses.dataclass
+    class Event:
+        pass
+
+    ev.Event = Event
+    ev.DISPATCHER = Dispatcher()
+    ev.HANDLERS = ev.DISPATCHER.handlers  # fire() below sends to them directly
+    for name, fields in (("BakingProcessEnded", ("status",)), ("BakingProcessProgress", ("progress",)),
+                         ("BakingProcessAboutToStart", ("stop_source",)), ("TextureStateEvent", ("action", "stack_id")),
+                         ("LayerStacksModelDataChanged", ()), ("BusyStatusChanged", ("busy",)),
+                         ("ProjectSaved", ()), ("ExportTexturesEnded", ("status", "message", "textures")),
+                         ("_TestEvent", ())):
+        cls = dataclasses.make_dataclass(name, [(f, Any, None) for f in fields], bases=(Event,))
+        setattr(ev, name, cls)
+
     app = mod("application")
     app.engine_computations_status = lambda: True
     app.version = lambda: "12.2.0"
+    app.version_info = lambda: (12, 2, 0)
     ui = mod("ui")
     ui.UIMode = _enum("UIMode", "Edition Visualisation Baking")
     ui.get_current_mode = lambda: getattr(ui.UIMode, STATE.get("ui_mode", "Edition"))
