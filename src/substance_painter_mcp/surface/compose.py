@@ -311,6 +311,28 @@ class Compiler:
                 self.linework[label] = rpt
         return out
 
+    def _sample_parts(self, smp):
+        """The mesh part under each sample (-1 where no surface with an agreeing normal is
+        within a few texels): lets a rivet paint only the part it sits on."""
+        surf = self._surface()
+        parts = self.shared.get("linework_surface_parts")
+        if parts is None:
+            parts = self.shared["linework_surface_parts"] = np.concatenate(
+                [a.PART for a in self.atlases.values()])
+        out = np.full(len(smp.S), -1, np.int32)
+        if not len(smp.S):
+            return out
+        d, j = surf.tree.query(smp.S, k=8, distance_upper_bound=4 * surf.texel, workers=-1)
+        ok = np.isfinite(d)
+        jj = np.where(ok, j, 0)
+        sn = np.nan_to_num(smp.SN)
+        ag = np.einsum("mkc,mc->mk", surf.N[jj], sn)
+        ok &= (ag > 0.3) | np.isnan(smp.SN[:, :1])
+        first = ok.argmax(axis=1)                  # neighbours come nearest first
+        has = ok.any(axis=1)
+        out[has] = parts[jj[np.nonzero(has)[0], first[has]]]
+        return out
+
     def _repair_cache_path(self, chains):
         """Repaired chains on disk, beside the atlas cache: keyed by the mesh (atlas cache
         names), the input chains and the repair code itself, so any change re-runs it."""
@@ -490,6 +512,7 @@ class Compiler:
             if smp is None:
                 pts = CH.rivets(src, key[2], key[3], key[4])
                 smp = self.shared[key] = F.Samples(pts, F.curve_spacing(2 * r, self.mesh.diag))
+                smp.part = self._sample_parts(smp)
             # a dot under ~2.5 texels across flickers, drops out at distance and breaks at UV
             # seams (measured on a real read-back): never paint one smaller than that
             d = max(2 * r, float(a.get("min_texels", 2.5)) * float(at.tex_med))

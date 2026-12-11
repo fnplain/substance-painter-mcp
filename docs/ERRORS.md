@@ -40,6 +40,7 @@ Painter's real textures. `scripts/anomaly_bench.py` runs a standard document on 
 | Q23 | A new bake could get an older bake's masks after a restart | `baked_stamp` was a read-back counter, part of the disk cache key | stamp is a digest of the baked data | `test_new_bake_is_not_served_a_cached_mask` | fixed |
 | Q24 | Cavity and dirt broke at seams (181 and 114 breaks) though bitmap terms were asked for | a bake breaking on 2–4 % of seam edges still "agreed" at 5 %, so the engine and Painter's generators used it | bake fails above 1 %; a failing bake is not fed to the engine; cavity, ao, dirt go to engine bitmaps unless `native_terms` keeps them | `test_bake_that_breaks_at_seams_routes_cavity_ao_dirt_to_engine`; jet native14: cavity 13, dirt 8 breaks | fixed |
 | Q25 | Cluster of rivet specks where two seams meet (-14,54,-466) | each seam's rivet rows run through the junction: rivets land on the other seam or nearly touch | `chains._declutter`: drop a rivet within 0.6 offset of another seam or within half a pitch of a kept rivet of another seam (501 of 19,654 on the jet) | `test_rivet_rows_are_thinned_where_seams_meet` | fixed offline, live rebuild pending |
+| Q26 | Rivets on a flap edge paint 1 to 2 texel dots on the wing beside it (463,1,-231) | rivet discs are a 3D distance gated only by normal; parallel skins of two parts pass | rivet samples carry the part under them (`Compiler._sample_parts`) and `curve_distance_v` paints only texels of that part | guard wanted (audit) | fixed offline, live rebuild pending |
 
 ## Painter integration
 

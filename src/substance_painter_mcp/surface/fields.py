@@ -233,6 +233,12 @@ def curve_distance_v(at: Atlas, dom, smp: Samples, reach: float, gate_cos: float
     nrm = at.NRM[sub].astype(np.float64)
     sn = smp.SN[j]
     agree = np.isnan(sn[:, 0]) | (np.einsum("mc,mc->m", np.nan_to_num(sn), nrm) > gate_cos)
+    # samples tagged with the part they sit on (rivets) paint that part only: two parallel
+    # skins a texel apart (a flap beside the wing) pass the normal gate
+    sp_part = getattr(smp, "part", None)
+    tp = at.PART[sub] if sp_part is not None else None
+    if sp_part is not None:
+        agree &= (sp_part[j] < 0) | (sp_part[j] == tp)
     bad = np.nonzero(~agree)[0]
     if len(bad):
         # nearest sample is on the wrong skin: look a little further for one that agrees
@@ -241,7 +247,11 @@ def curve_distance_v(at: Atlas, dom, smp: Samples, reach: float, gate_cos: float
         snk = smp.SN[np.where(ok, jk, 0)]
         ag = np.einsum("mkc,mc->mk", np.nan_to_num(snk), nrm[bad])
         ag = np.where(np.isnan(snk[..., 0]), 1.0, ag)
-        d[bad] = np.where(ok & (ag > gate_cos), dk, np.inf).min(axis=1)
+        okk = ok & (ag > gate_cos)
+        if sp_part is not None:
+            pk = sp_part[np.where(ok, jk, 0)]
+            okk &= (pk < 0) | (pk == tp[bad][:, None])
+        d[bad] = np.where(okk, dk, np.inf).min(axis=1)
     # nearest sample can sit up to spacing/2 along the line from the true foot point
     d = np.sqrt(np.maximum(d * d - (sp * 0.5) ** 2, 0.0))
     keep = np.isfinite(d)
