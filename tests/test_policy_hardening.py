@@ -515,3 +515,125 @@ def test_network_paths_are_never_looked_at(box, monkeypatch):
         refused(P.guard, "fill.set", {"channels": {"BaseColor": {"name": value}}}, Policy())
         P.looks_like_path(value)
     assert looked == []
+
+
+# ---------------------------------------------------------------------------
+# merged ops: background jobs, shader files
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def jobs(bridge, monkeypatch):
+    """jobs.start with its Qt timer replaced by a list the test runs by hand."""
+    from substance_painter_mcp_bridge import eventops
+
+    queue: list = []
+    monkeypatch.setattr(eventops, "_schedule", queue.append)
+    monkeypatch.setitem(bridge.registry._OPS, "test.where", lambda p: {
+        "exec": bridge.policy.effective().exec_mode,
+        "write_roots": bridge.policy.effective().write_roots})
+
+    def run():
+        while queue:
+            queue.pop(0)()
+
+    return eventops, run
+
+
+def start(bridge, **params):
+    return bridge.registry.dispatch("jobs.start", params)
+
+
+def test_a_job_runs_under_the_connection_that_queued_it(bridge, box, jobs):
+    """A job runs from a Qt timer after its request was answered, when no connection's
+    session is active: it must not fall back to the plugin's looser base policy."""
+    eventops, run = jobs
+    BP, work = bridge.policy, str(box / "work")
+    with BP.active(BP.Session(BP.base())):  # Painter's default base: full, no folder limits
+        bridge.call("bridge.restrict", exec="off", write_roots=[work])
+        job = start(bridge, kind="op", op="test.where")
+    assert BP.current_session() is None
+    run()
+    done = bridge.call("jobs.status", id=job["id"])
+    assert done["state"] == "done"
+    assert done["result"] == {"exec": "off", "write_roots": (work,)}
+    assert "_session" not in done
+
+
+def test_a_job_is_refused_when_queued_if_its_op_would_be(bridge, box, jobs):
+    BP, work = bridge.policy, str(box / "work")
+    with BP.active(BP.Session(BP.base())):
+        bridge.call("bridge.restrict", exec="off", write_roots=[work])
+        with pytest.raises(bridge.registry.OpError) as info:
+            start(bridge, kind="op", op="python.exec", params={"code": "result = 1"})
+        assert info.value.kind == "exec_disabled"
+        with pytest.raises(bridge.registry.OpError) as info:
+            start(bridge, kind="export_maps",
+                        params={"out_dir": str(box / "elsewhere")})
+        assert info.value.kind == "path_denied"
+        with pytest.raises(bridge.registry.OpError) as info:
+            start(bridge, kind="op", op="ui.screenshot", params={"bogus": 1})
+        assert info.value.kind == "bad_params"
+
+
+def test_a_job_cannot_reload_the_plugin(bridge, jobs):
+    with pytest.raises(bridge.registry.OpError) as info:
+        start(bridge, kind="op", op="bridge.reload")
+    assert info.value.kind == "bad_params"
+
+
+def test_shader_files_are_checked_by_action_and_as_the_op_opens_them(box):
+    """shader.file expands "~" itself (unlike Painter's file functions), so "~/x" is checked
+    as the file in the home folder that it really opens."""
+    work, elsewhere = box / "work", box / "elsewhere"
+    pol = Policy("full", None, (str(work),))
+    P.guard("shader.file", {"action": "save", "path": str(work / "s.json")}, pol)
+    refused(P.guard, "shader.file", {"action": "save", "path": str(elsewhere / "s.json")}, pol)
+    P.guard("shader.file", {"action": "load", "path": str(elsewhere / "s.json")}, pol)
+    refused(P.guard, "shader.file", {"action": "?", "path": str(elsewhere / "s.json")}, pol)
+    # home dot-files are never written: checked literally, "~/.x.json" would be a folder
+    # named "~" in the working folder and pass
+    assert "dot-files" in refused(P.guard, "shader.file",
+                                  {"action": "save", "path": "~/.x.json"}, Policy())
+    (box / "home" / ".ssh").mkdir()
+    refused(P.guard, "shader.file", {"action": "load", "path": "~/.ssh/s.json"}, Policy())
+
+
+def test_an_older_plugin_has_the_op_a_job_runs_checked_too(monkeypatch, tmp_path):
+    from test_bridge import FakeBridgeServer, ok
+
+    from substance_painter_mcp import policy as SP
+    from substance_painter_mcp import safety
+    from substance_painter_mcp.bridge import BridgeError, PainterBridge
+
+    def legacy(r):
+        if r["op"] == "bridge.restrict":
+            return {"id": r["id"], "ok": False, "error": {"kind": "unknown_op", "message": "?"}}
+        return ok(r, {"op": r["op"]})
+
+    import tempfile
+
+    (tmp_path / "systemp").mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "systemp"))  # tmp_path is outside
+    monkeypatch.setattr(safety, "POLICY", SP.Policy("restricted", None, (str(tmp_path / "w"),)))
+    with FakeBridgeServer(legacy) as fake:
+        bridge = PainterBridge(port=fake.port, timeout=5, restrictions=safety.restrict_params(),
+                               precheck=safety.precheck)
+        with pytest.raises(BridgeError) as e:
+            bridge.call("jobs.start", {"kind": "op", "op": "python.exec",
+                                       "params": {"code": "result = 1"}})
+        assert e.value.kind == "unsupported"
+        with pytest.raises(BridgeError) as e:
+            bridge.call("jobs.start", {"kind": "export", "params": {"out_dir": str(tmp_path)}})
+        assert e.value.kind == "path_denied"
+        bridge.close()
+    assert "jobs.start" not in [r["op"] for r in fake.requests]
+
+
+def test_the_server_knows_every_job_kind_of_the_plugin(bridge):
+    from substance_painter_mcp_bridge import eventops
+
+    from substance_painter_mcp import safety
+
+    for kind, op in eventops.KINDS.items():
+        assert safety.JOB_KINDS.get(kind, "missing") == op, kind

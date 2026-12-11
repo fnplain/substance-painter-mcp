@@ -562,9 +562,11 @@ NOT_PATHS = {
     ("export.profile", "profile"): "engine name (unreal, unity_urp, ...)",
     ("mask.lines", "image_only"): "flag",
     ("bridge.probe_api", "path"): "dotted Python name under substance_painter, not a file",
+    ("color.set", "profile"): "view transform or tone mapping name (ACES, sRGB, Raw)",
 }
 
-OP_SOURCES = ["ops.py", "projectops.py", "stackops.py", "storeops.py", "wearops.py", "selftest.py"]
+#: every module of the plugin, so a new ops module is checked without being listed here
+OP_SOURCES = sorted(p.name for p in BRIDGE.glob("*.py"))
 
 
 def test_every_path_like_op_parameter_is_declared():

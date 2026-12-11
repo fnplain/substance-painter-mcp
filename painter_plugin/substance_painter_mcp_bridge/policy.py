@@ -608,6 +608,11 @@ def _project_file_access(params: Mapping[str, Any]) -> str:
     return "both"
 
 
+def _shader_file_access(params: Mapping[str, Any]) -> str:
+    action = re.sub(r"[^a-z0-9]", "", str(params.get("action", "")).lower())
+    return {"save": "write", "load": "read"}.get(action, "both")
+
+
 Access = str | Callable[[Mapping[str, Any]], str]
 
 #: op -> {dotted parameter key: "read" | "write" | "both" | callable(params) -> access}.
@@ -617,7 +622,8 @@ Access = str | Callable[[Mapping[str, Any]], str]
 #: anything else that looks like a path is still checked by the fallback in guard().
 PATH_PARAMS: dict[str, dict[str, Access]] = {
     "project.create": {"mesh_file_path": "read", "template_file_path": "read",
-                       "mesh_map_file_paths": "read"},
+                       "mesh_map_file_paths": "read", "default_save_path": "write",
+                       "export_path": "write"},
     "project.open": {"file_path": "read"},
     "project.save": {"file_path": "write"},
     "project.file": {"path": _project_file_access},
@@ -635,7 +641,18 @@ PATH_PARAMS: dict[str, dict[str, Access]] = {
     "view.reference": {"image": "read"},
     "surface.apply": {"layers.masks.*": "read"},
     "surface.build_native": {"layers.effects.png.*": "read"},
+    "shader.file": {"path": _shader_file_access},
+    "bake.maps": {"export_dir": "write"},
+    "export.run": {"out_dir": "write"},
+    "export.preset_save": {"path": "write"},
+    "export.preset_read": {"path": "read"},
+    "export.mesh": {"path": "write"},
 }
+
+#: (op, parameter) pairs whose op expands a leading "~" itself (os.path.expanduser) before
+#: opening the file, unlike Painter's own APIs: these are checked as expanded, so "~/x" is
+#: checked as the file the op will really open.
+EXPANDS_USER = frozenset({("shader.file", "path")})
 
 #: Ops never checked: they carry no files, and a client must always be able to call them.
 UNGUARDED = frozenset({"bridge.ping", "bridge.restrict", "bridge.policy"})
@@ -794,8 +811,11 @@ def _guard_params(op: str, params: Mapping[str, Any], policy: Policy, project_di
     declared = PATH_PARAMS.get(op, {})
     for key, access in declared.items():
         mode = _resolve_access(access, params)
+        expands = (op, key) in EXPANDS_USER
         for value in _values_at(params, key.split(".")):
             for leaf in _leaves(value):
+                if expands and leaf.startswith("~"):
+                    leaf = os.path.expanduser(leaf)
                 check_path(leaf, mode, policy, project_dir=project_dir)
     patterns = [k.split(".") for k in declared]
     skip = NOT_PATH_KEYS.get(op, frozenset())

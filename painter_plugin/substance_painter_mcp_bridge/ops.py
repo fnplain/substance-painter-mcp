@@ -2008,7 +2008,7 @@ def surface_scene(params: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # refuse parameters an op does not read (worked out from this file's source)
 # ---------------------------------------------------------------------------
-from . import projectops, stackops, storeops, wearops  # noqa: E402,F401  (import registers their ops)
+from . import displayops, eventops, projectops, stackops, storeops, wearops  # noqa: E402,F401  (import registers their ops)
 
 try:  # smoke tests, capabilities report: optional, and never allowed to stop the bridge loading
     from . import selftest  # noqa: F401
@@ -2020,7 +2020,7 @@ try:
 
     _known: dict = {}
     _sources = [__file__, stackops.__file__, projectops.__file__, wearops.__file__,
-                storeops.__file__]
+                storeops.__file__, eventops.__file__, displayops.__file__]
     if selftest is not None:
         _sources.append(selftest.__file__)
     for _mod in _sources:

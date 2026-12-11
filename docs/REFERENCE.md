@@ -136,14 +136,14 @@ Ask for a surface in words and the model picks, downloads and applies a material
 ```
 asset_search("worn olive drab painted metal")   -> ranked candidates + a numbered thumbnail sheet
 asset_download("ambientcg:Metal027", "2k")       -> verified files in the cache (Painter can be closed)
-asset_apply("ambientcg:Metal027", scale=2)       -> one fill layer per texture set, triplanar
+asset_apply("ambientcg:Metal027")                -> one fill layer per texture set, triplanar, tiled to the model
 ```
 
 | Tool | What it does | Needs Painter |
 | -- | -- | -- |
 | `asset_search` | Ranks candidates from your own library (Painter's library folders, where its Substance 3D Assets window downloads to; earlier downloads; `.sbsar` / `.spsm` in Downloads; Painter's shelf when it is running), Poly Haven and ambientCG, and returns a contact sheet of thumbnails so the choice is made by looking. Adds a link to the same search in Adobe's catalogue. | no |
 | `asset_download` | Fetches a Poly Haven or ambientCG asset at a chosen resolution (jpg maps, 16-bit png height, `.sbsar` when ambientCG has one), checks size and md5, refuses oversized downloads and unknown hosts, writes an `asset.json` describing the maps. `to_painter_library=True` also copies it into Painter's `materials/`, `textures/` or `environments/` folder so it is on the shelf next start. | no |
-| `asset_apply` | Imports and applies: bitmap maps become a fill (base colour, roughness, metallic or 0, normal in the project's format; height and AO on request), an `.sbsar` becomes the fill's material, a smart material is inserted, an HDRI becomes the environment. | yes |
+| `asset_apply` | Imports and applies: bitmap maps become a fill (base colour, roughness, metallic or 0, normal in the project's format; height and AO on request), an `.sbsar` becomes the fill's material, a smart material is inserted, an HDRI becomes the environment. Tiling is worked out from the model's size and the material's real tile size (`tile_m`; 2 m assumed if unknown) unless `scale` is given; `position` puts it on top, at the bottom (under existing work) or above / below a layer. It waits until Painter has computed the result and notes texture-set channels (Height, AO) the material cannot use. | yes |
 | `asset_library` | The folders searched and the assets downloaded so far. | no |
 | `painter_store_search` | Searches Adobe's Substance 3D Assets store **inside Painter's own Assets window** (signed in as you), by relevance, optionally by type and category, and returns the result names with a picture of the results grid. A check mark flags items you already have. | yes (any window state) |
 | `painter_store_item` | Reads one store item: title, category, keywords, technique, format, size, what the Download button says and any price or credit wording, plus a preview picture and a `quote`. Clicks nothing. | yes |
@@ -235,7 +235,7 @@ operation was invalid", so it's the right first thing to try when something fail
 | `SP_MCP_BRIDGE_HOST` | `127.0.0.1` | Bind/connect address |
 | `SP_MCP_BRIDGE_PORT` | `60043` | Bridge port |
 | `SP_MCP_BRIDGE_TIMEOUT` | `600` | Client socket timeout, seconds |
-| `PAINTER_MCP_PROFILE` | `full` | Tool set the model sees: `core` (27 tools), `texturing` (62) or `full` (84). Smaller sets cost less context on every request; other ops stay reachable through `painter_call` |
+| `PAINTER_MCP_PROFILE` | `full` | Tool set the model sees: `core` (28 tools), `texturing` (69) or `full` (91). Smaller sets cost less context on every request; other ops stay reachable through `painter_call` |
 | `PAINTER_MCP_EXEC` | `restricted` | What `painter_exec` (and `python.exec` through `painter_call` / `painter_batch`) may run: `restricted` (sandbox), `full` (any Python) or `off` (refused; `painter_exec` is not offered). See [Safety settings](#safety-settings) |
 | `PAINTER_MCP_READ_ROOTS` | | Folders (os.pathsep-separated) that file arguments may be read from. Unset: any folder outside the always-refused places |
 | `PAINTER_MCP_WRITE_ROOTS` | | Folders (os.pathsep-separated) that file arguments may be written to. Unset: any folder outside the always-refused places |
@@ -379,11 +379,17 @@ build does not have (Painter 12.2.0)"), instead of a bare Python error.
 | `painter_stack_recipe` | A layer stack as an editable JSON recipe; re-create it on any texture set or project |
 | `painter_id_map_colors` | The distinct colours of the baked ID map, and the mesh parts each covers, for colour-selection masks |
 | `painter_display` | Environment map, colour LUT, tone mapping, shader parameters, paint-tool symmetry |
+| `painter_shader` | Shader instances and which texture set uses which; switch the shader for one texture set (it gets its own instance, the others keep theirs) or for all users of an instance; parameters by label or id, reset to defaults; save / load the whole setup as JSON |
+| `painter_color_management` | Whether the project is colour managed, its working space, each viewport's view transform and the colour picking space; `profile` ACES / sRGB / linear (or any listed view) for the 3D and 2D views; convert colours between the configuration's colour spaces (sRGB hex in and out). Non-managed projects: ACES / linear tone mapping |
+| `painter_viewport_settings` | Painter's Display Settings by the labels it shows: environment exposure, rotation, blur, opacity, shadows, camera, every post effect and its sliders, TAA, SSS; switch the renderer to Iray or back and set its samples and time. Effects are switched on before their sliders; values Painter clamps are reported |
+| `painter_symmetry` | Paint-tool symmetry: on / off, mirror or radial, axis, plane offset, radial count and angle span, flip U / V, display options (plane, intersection, ...); for a fill layer its own symmetry through the API. Without settings, reads them |
+| `painter_selection` | What is selected (texture set, layers and effects, content / mask / geometry mask / properties, active tool, painting symmetry) or select them |
 | `painter_project_file` | Backup copy, template, mesh export, mesh reload, notes stored in the .spp |
 | `painter_assets` | Shelves, outdated resources, save smart materials / masks, import to a shelf |
 | `painter_texture_set_tools` | Active texture set, per-UDIM-tile resolution, external mesh maps |
 | `painter_bake_sets` | Bake several texture sets in a row, with linked settings |
 | `painter_wait_idle` | Wait until Painter has finished computing before a read-back or export |
+| `painter_events` / `painter_jobs` | What Painter did (bake, export, save, shelf, texture recompute) since a point, or wait for one; start bakes, exports, saves or any op in the background and check, wait for or cancel them |
 | `painter_validate` | Hand-off rules: naming, resolution, texture memory budget, required channels, layer count, nesting |
 | `painter_undo` | Undo / redo history steps |
 | `painter_history` | List recent history entries and the undo cursor |

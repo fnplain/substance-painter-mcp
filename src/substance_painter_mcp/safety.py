@@ -85,6 +85,32 @@ def _batch_references(params: Any) -> bool:
     return False
 
 
+#: The op each jobs.start kind runs: the plugin's eventops.KINDS, and kinds newer plugins add
+#: (a test checks every plugin kind is here).
+#: Kind "op" runs the op named in the job's "op".
+JOB_KINDS = {
+    "export_engine": "export.profile",
+    "export_textures": "export.textures",
+    "export_maps": "export.maps",
+    "project_file": "project.file",
+    "bake": "baking.queue",
+    "export": "export.run",
+    "export_mesh": "export.mesh",
+    "op": None,
+}
+
+
+def job_op(params: Mapping[str, Any]) -> str | None:
+    """The op a jobs.start request would run, or None when it names none."""
+    if not isinstance(params, Mapping):
+        return None
+    kind = params.get("kind")
+    if not isinstance(kind, str) or kind not in JOB_KINDS:
+        return None
+    inner = JOB_KINDS[kind] or params.get("op")
+    return inner if isinstance(inner, str) else None
+
+
 def precheck(op: str, params: dict[str, Any]) -> None:
     """Checks for a plugin that cannot enforce the policy itself (installed before it existed).
     Raises BridgeError, so the refusal reaches the model like any bridge error."""
@@ -107,6 +133,11 @@ def precheck(op: str, params: dict[str, Any]) -> None:
                             "plugin (scripts/install_plugin.py) and reload it in Painter, or make "
                             "the calls one by one.", kind="unsupported")
                     precheck(call["op"], dict(call.get("params") or {}))
+        if op == "jobs.start":  # nor the op a job runs later
+            inner = job_op(params)
+            job_params = params.get("params")
+            if inner:
+                precheck(inner, dict(job_params) if isinstance(job_params, Mapping) else {})
     except P.PolicyError as exc:
         raise BridgeError(str(exc), kind=exc.kind) from exc
 

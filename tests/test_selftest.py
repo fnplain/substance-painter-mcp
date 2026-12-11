@@ -253,8 +253,10 @@ def test_capabilities_lists_features_and_what_the_api_lacks_without_changing_any
         "needs": "substance_painter.layerstack.GeometryMaskMeshParams",
         "gives": f["geometry_masks"]["gives"],
     }
+    assert f["async_bake"]["available"]  # the fake has bake_async
     assert (
-        not f["async_bake"]["available"] and "bake_async" in f["async_bake"]["why"]
+        not f["linked_bake_settings"]["available"]
+        and "set_linked_group" in f["linked_bake_settings"]["why"]
     )  # not in the fake
     assert set(caps["available"]) | set(caps["missing"]) == set(f)
     lacks = {x["name"] for x in caps["not_in_painter_api"]}

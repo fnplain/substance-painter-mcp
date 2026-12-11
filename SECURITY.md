@@ -32,7 +32,9 @@ Knowing this helps you judge a report, and run the tool safely.
   long computation, and objects returned by Painter's API are real objects. If you need a
   hard guarantee, turn exec off.
 * **File arguments are checked.** Every path a tool or op reads or writes goes through the
-  same rules, inside Painter, for every op and every call in a batch. Some places are
+  same rules, inside Painter, for every op, every call in a batch and every background
+  job (`painter_jobs`), which runs under the settings of the connection that started it
+  and is refused when queued if its op would be. Some places are
   always refused: writing scripts or programs (`.py`, `.exe`, `.bat`, `.js`, `.sh` and
   similar), writing into Painter's Python folders, the plugin's own folder, autostart
   folders, dot-files and dot-folders in your home folder, or system folders, and reading
@@ -81,7 +83,8 @@ request never finishes under a freshly loaded plugin's defaults; `bridge.reload`
 available through `painter_call` or `painter_batch`.
 
 A plugin installed before these settings existed cannot enforce them. The server then
-checks each request itself, refuses `python.exec` unless the exec mode is `full`, and
+checks each request itself (including each call in a batch and the op a job runs),
+refuses `python.exec` unless the exec mode is `full`, and
 refuses batches that fill a parameter from an earlier call (`"$0.name"`), since only
 Painter knows that value; `painter_status` says which case applies. Reinstall the plugin
 to get the full checks.

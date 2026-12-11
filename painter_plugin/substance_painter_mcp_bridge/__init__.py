@@ -45,7 +45,8 @@ def reload_plugin() -> None:
     # functions) right after policy; selftest registers ops, so it goes after.
     sandbox = sys.modules.get(f"{__name__}.sandbox")
     had = {name: sys.modules.get(f"{__name__}.{name}")
-           for name in ("stackops", "projectops", "wearops", "storeops", "selftest")}
+           for name in ("stackops", "projectops", "wearops", "storeops", "eventops", "uipanel",
+                        "displayops", "selftest")}
     first = [registry, marshal, framing, policy, sinks]
     first += [sandbox] if sandbox is not None else []
     for module in (*first, ops):

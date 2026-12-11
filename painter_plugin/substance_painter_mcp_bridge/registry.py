@@ -47,6 +47,21 @@ def dispatch(name: str, params: dict[str, Any]) -> Any:
     if handler is None:
         raise OpError(f"Unknown op {name!r}. Known ops: {', '.join(op_names())}", kind="unknown_op")
     params = params or {}
+    precheck(name, params)
+    try:
+        return handler(params)
+    except (AttributeError, ImportError) as exc:
+        missing = _missing_painter_api(exc)
+        if missing is None:
+            raise
+        raise unsupported(name, missing) from exc
+
+
+def precheck(name: str, params: dict[str, Any]) -> None:
+    """The checks dispatch runs before an op's handler (unknown parameters, then the guard),
+    without running it: for ops that run another op later, such as jobs.start."""
+    if name not in _OPS:
+        raise OpError(f"Unknown op {name!r}. Known ops: {', '.join(op_names())}", kind="unknown_op")
     known = _KNOWN.get(name)
     if known is not None and isinstance(params, dict):
         unknown = sorted(k for k in params if k not in known)
@@ -62,13 +77,6 @@ def dispatch(name: str, params: dict[str, Any]) -> Any:
             if hasattr(exc, "kind"):
                 raise OpError(str(exc), kind=exc.kind) from exc
             raise
-    try:
-        return handler(params)
-    except (AttributeError, ImportError) as exc:
-        missing = _missing_painter_api(exc)
-        if missing is None:
-            raise
-        raise unsupported(name, missing) from exc
 
 
 #: guard(op, params) run before every op; raises to refuse (see policy.guard). Kept across

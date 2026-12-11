@@ -557,7 +557,7 @@ def _bake_next() -> None:
         return
     name = _queue["pending"].pop(0)
     _queue["current"] = {"texture_set": name, "started": time.time()}
-    baking.bake_async(_texture_set(name))
+    _queue["stop"] = baking.bake_async(_texture_set(name))  # StopSource: cancels this set
 
 
 def _on_bake_end(evt: Any) -> None:

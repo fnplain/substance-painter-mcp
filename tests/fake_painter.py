@@ -61,6 +61,33 @@ def build() -> dict[str, types.ModuleType]:
         def value(self):
             return self.value_raw
 
+        @property
+        def working(self):
+            if self.color_space is None:
+                raise RuntimeError("no colour space")
+            return self.convert(cm.GenericColorSpace.Working)
+
+        def convert(self, space):
+            """Like Painter 12.2 with its default configuration: generic spaces, "Linear" and
+            "ACES - ACEScg" convert; any other name silently returns the input (seen live)."""
+            def lin(c):
+                return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+            src = self.value_raw if self.color_space in (cm.GenericColorSpace.Working, "Linear") \
+                else tuple(lin(c) for c in self.value_raw)
+            if self.color_space in (cm.GenericColorSpace.Raw, None) or (
+                    isinstance(self.color_space, str) and self.color_space not in ("Linear", "sRGB")):
+                return self.value_raw
+            if space in (cm.GenericColorSpace.Working, "Linear"):
+                return src
+            if space == cm.GenericColorSpace.sRGB or space == "sRGB":
+                return tuple(12.92 * c if c <= 0.0031308 else 1.055 * c ** (1 / 2.4) - 0.055 for c in src)
+            if space == "ACES - ACEScg":
+                m = ((0.6130974, 0.3395231, 0.0473795), (0.0701937, 0.9163539, 0.0134524),
+                     (0.0206156, 0.1095698, 0.8698151))
+                return tuple(sum(m[r][k] * src[k] for k in range(3)) for r in range(3))
+            return self.value_raw
+
     cm.Color = Color
 
     # ---- textureset
@@ -199,7 +226,7 @@ def build() -> dict[str, types.ModuleType]:
     # ---- resource
     rs = mod("resource")
     rs.Usage = _enum("Usage", "ALPHA BASE_MATERIAL BRUSH COLOR_LUT ENVIRONMENT EXPORT FILTER GENERATOR "
-                     "PROCEDURAL SMART_MASK SMART_MATERIAL TEXTURE MATERIAL")
+                     "PROCEDURAL SMART_MASK SMART_MATERIAL TEXTURE MATERIAL SHADER")
     rs.ResourceLocation = _enum("ResourceLocation", "SESSION PROJECT SHELF")
 
     @dataclasses.dataclass(frozen=True)
@@ -959,6 +986,7 @@ def build() -> dict[str, types.ModuleType]:
     ls.set_selected_nodes = set_selected_nodes
     ls.get_selected_nodes = lambda stack: [STATE["nodes"][u] for u in STATE["selected"]]
     ls.set_selection_type = lambda n, t: STATE.__setitem__("selection_type", t)
+    ls.get_selection_type = lambda n: STATE.get("selection_type", ls.SelectionType.Content)
 
     class ScopedModification:
         def __init__(self, name):
@@ -1086,10 +1114,51 @@ def build() -> dict[str, types.ModuleType]:
 
     bk.BakingParameters = BakingParameters
     ev = mod("event")
-    ev.DISPATCHER = types.SimpleNamespace(connect_strong=lambda cls, cb: None, connect=lambda cls, cb: None)
-    for name in ("BakingProcessEnded", "BakingProcessProgress", "BakingProcessAboutToStart", "TextureStateEvent",
-                 "LayerStacksModelDataChanged", "BusyStatusChanged"):
-        setattr(ev, name, type(name, (), {}))
+
+    class Dispatcher:
+        """connect / connect_strong / disconnect like Painter's; fire() is the test's hook."""
+
+        def __init__(self):
+            self.handlers: dict = {}
+
+        def connect_strong(self, cls, cb):
+            self.handlers.setdefault(cls, []).append(cb)
+
+        connect = connect_strong
+
+        def disconnect(self, cls, cb):
+            self.handlers.get(cls, []).remove(cb)
+
+        def fire(self, evt):
+            for cb in list(self.handlers.get(type(evt), [])):
+                cb(evt)
+
+    @dataclasses.dataclass
+    class Event:
+        pass
+
+    ev.Event = Event
+    ev.DISPATCHER = Dispatcher()
+    for name, fields in (("BakingProcessEnded", ("status",)), ("BakingProcessProgress", ("progress",)),
+                         ("BakingProcessAboutToStart", ("stop_source",)), ("TextureStateEvent", ("action", "stack_id")),
+                         ("LayerStacksModelDataChanged", ()), ("BusyStatusChanged", ("busy",)),
+                         ("ProjectSaved", ()), ("ExportTexturesEnded", ("status", "message", "textures")),
+                         ("_TestEvent", ())):
+        cls = dataclasses.make_dataclass(name, [(f, Any, None) for f in fields], bases=(Event,))
+        setattr(ev, name, cls)
+
+    class StopSource:
+        def __init__(self):
+            self.stopped = False
+
+        def request_stop(self):
+            self.stopped = True
+
+    def bake_async(texture_set):
+        STATE["log"].append(("bake", texture_set.name()))
+        return StopSource()
+
+    bk.bake_async = bake_async
     app = mod("application")
     app.engine_computations_status = lambda: True
     app.version = lambda: "12.2.0"
@@ -1102,11 +1171,46 @@ def build() -> dict[str, types.ModuleType]:
 
 
 def fake_js(code):
-    """alg.shaders.* in Painter's JavaScript API, enough for the display ops."""
+    """alg.shaders.* in Painter's JavaScript API, enough for the display and shader ops.
+    Shapes as seen live on 12.2 (instances(), shaderInstancesToObject(), parameters())."""
     sh = STATE["shaders"]
     if "alg.shaders.instances()" in code and "out.push" in code:
         return [{"instance": {"id": i, "label": s["label"]}, "parameters": dict(s["params"])}
                 for i, s in sh.items()]
+    if code == "alg.shaders.instances()":
+        return [{"id": i, "label": s["label"], "shader": s["shader"],
+                 "url": f"resource://starter_assets/{s['shader']}?version=1.shader"} for i, s in sh.items()]
+    if code == "alg.shaders.shaderInstancesToObject()":
+        return {"format": {"version": "1.0"},
+                "shaders": {s["label"]: {"shader": s["shader"], "shaderInstance": s["label"],
+                                         "parameters": {"Base Surface": dict(s["params"])},
+                                         "displacementTessellation": {"enable": True}} for s in sh.values()},
+                "texturesets": {t: {"shader": lab} for t, lab in STATE["shader_sets"].items()}}
+    if code.startswith("alg.shaders.shaderInstancesFromObject("):
+        obj = json.loads(code[len("alg.shaders.shaderInstancesFromObject("):-1])
+        STATE["shader_loads"].append(obj)
+        by_label = {s["label"]: i for i, s in sh.items()}
+        for label, spec in obj["shaders"].items():
+            if label not in by_label:
+                i = max(sh) + 1
+                sh[i] = {"label": label, "shader": spec["shader"], "params": {}}
+                by_label[label] = i
+            else:
+                sh[by_label[label]]["shader"] = spec.get("shader", sh[by_label[label]]["shader"])
+            for group in (spec.get("parameters") or {}).values():
+                sh[by_label[label]]["params"].update(group)
+        for t, v in (obj.get("texturesets") or {}).items():
+            STATE["shader_sets"][t] = v["shader"]
+        return None
+    if code.startswith("alg.shaders.updateShaderInstance("):
+        sid, url = json.loads("[" + code[len("alg.shaders.updateShaderInstance("):-1] + "]")
+        sh[sid]["shader"] = url.split("://", 1)[1].split("/", 1)[1].split("?")[0]
+        return None
+    if code.startswith("alg.shaders.parameters(") and STATE.get("rich_shader_params"):
+        sid = json.loads(code[len("alg.shaders.parameters("):-1])
+        return {k: {"identifier": k, "value": v, "description": {
+            "dataType": "Float", "label": k.replace("_", " ").title(), "group": "Base Surface", "min": 0, "max": 10,
+            "properties": {"default": 1.0}}} for k, v in sh[sid]["params"].items()}
     if "setParameters" in code:
         sid = json.loads(code.split("var id=")[1].split(";")[0])
         vals = json.loads(code.split("var v=")[1].split(";try")[0])
@@ -1135,8 +1239,9 @@ def reset(sets=None) -> dict[str, Any]:
                                        "Grunge Map 003": {"Balance": (0.5, "Balance"),
                                                           "Contrast": (0.5, "Contrast")},
                                        "Iron Raw": {"Roughness": (0.4, "Roughness")}, "Copper": {"Roughness": (0.3, "Roughness")}},
-                  "shaders": {0: {"label": "Main shader", "params": {"emissive_intensity": 1.0,
-                                                                     "height_force": 1.0}}}})
+                  "shaders": {0: {"label": "Main shader", "shader": "pbr-metal-rough",
+                                  "params": {"emissive_intensity": 1.0, "height_force": 1.0}}},
+                  "shader_sets": {"Body": "Main shader", "Wings": "Main shader"}, "shader_loads": []})
     sRGB = ts.ChannelFormat.sRGB8
     L8 = ts.ChannelFormat.L8
     base = {ts.ChannelType.BaseColor: sRGB, ts.ChannelType.Height: ts.ChannelFormat.L16F,
@@ -1148,7 +1253,8 @@ def reset(sets=None) -> dict[str, Any]:
     U = rs.Usage
     STATE["shelf"] = [rs.Resource(rs.ResourceID("starter_assets", n), u) for n, u in (
         ("Metal Edge Wear", U.GENERATOR), ("Grunge Map 003", U.PROCEDURAL), ("Blur", U.FILTER),
-        ("Iron Raw", U.BASE_MATERIAL), ("Copper", U.BASE_MATERIAL), ("Dirt Mask", U.SMART_MASK), ("Studio White Soft", U.ENVIRONMENT))]
+        ("Iron Raw", U.BASE_MATERIAL), ("Copper", U.BASE_MATERIAL), ("Dirt Mask", U.SMART_MASK), ("Studio White Soft", U.ENVIRONMENT),
+        ("pbr-metal-rough", U.SHADER), ("pbr-coated", U.SHADER), ("pbr-metal-rough-with-alpha-blending", U.SHADER))]
     STATE["shelf"].insert(0, rs.Resource(rs.ResourceID("user", "Copper"), U.SMART_MATERIAL))
     return STATE
 
