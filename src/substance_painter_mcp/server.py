@@ -831,10 +831,17 @@ def painter_set_brush(
     color: str | None = None,
     colors_json: str | dict[str, Any] | None = None,
     channels_json: str | dict[str, Any] | None = None,
+    layer_uid: int | None = None,
+    target: str | None = None,
 ) -> str:
     """Set the active painting tool's brush and material, like the toolbar/properties UI.
 
+    Painter has brush settings only while a paint layer or a mask is selected and a painting
+    tool is active; with a fill layer selected the call fails with kind "no_paint_target".
+    Pass layer_uid to select the paint layer first.
+
     Args:
+        layer_uid: paint layer (or masked layer) to select first; target "content" | "mask".
         tool: optionally switch tool first ("paint", "eraser", "path", "path_fill", ...).
         size, flow, opacity (stroke opacity), spacing: toolbar values (0-100).
         color: base colour as hex, e.g. "#C03020".
@@ -858,6 +865,8 @@ def painter_set_brush(
         ("color", color),
         ("colors", colors),
         ("channels", channels),
+        ("layer_uid", layer_uid),
+        ("target", target),
     ):
         if value is not None:
             params[key] = value

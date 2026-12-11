@@ -63,7 +63,7 @@ Painter's real textures. `scripts/anomaly_bench.py` runs a standard document on 
 | P13 | `junctions.connect` IndexError | grid indices stale after trims | collect trims/extensions, apply after the scan | `test_junctions.py` | fixed |
 | P14 | `HipolyMesh` silently ignored | needs a `file:///` URL | `ops._as_file_url`, bake preflight | `test_review::test_preflight_catches_silent_bake_failures` | fixed |
 | P15 | Dry run left layers behind when history was unreachable | applied before checking the stack | refuse up front | live | fixed |
-| P16 | `set_brush` size had no effect after relaunch | dead toolbar wrapper; read-back not compared | | | open |
+| P16 | `set_brush` size had no effect / "Tool toolbar not found" after relaunch | Painter builds the brush toolbar only while a paint layer or mask is selected and a painting tool is active; after a relaunch a fill layer was selected, so there was no toolbar to set | `paint.set_brush` takes `layer_uid`/`target` and selects it first; the error is now kind `no_paint_target` and says what to select. Live on 12.2, Painter minimised: size 6 and 14 set and read back | live check | fixed |
 | P17 | Captures include grid, axis and HUD | not hidden during grab | | | open |
 | P18 | Top/bottom view lines spill onto side-facing skin | no view ownership in engine tracing | bridge `own_dirs` (opt-in) | | open in the engine |
 | P19 | Side lines ~5 px off; perspective references | low-res, perspective drawing; affine registration only | | | open (needs pose solve) |

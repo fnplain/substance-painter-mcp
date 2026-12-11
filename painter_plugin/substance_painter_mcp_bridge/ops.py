@@ -1648,6 +1648,8 @@ def paint_select_tool(params: dict[str, Any]) -> dict[str, Any]:
 
 @op("paint.set_brush")
 def paint_set_brush(params: dict[str, Any]) -> dict[str, Any]:
+    if params.get("layer_uid") is not None:
+        _native(native._select_target, params)   # the brush toolbar needs a paintable target
     if params.get("tool"):
         _native(native.select_tool, params["tool"])
     return _native(native.set_brush, params)
