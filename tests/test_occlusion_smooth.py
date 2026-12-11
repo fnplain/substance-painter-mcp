@@ -1,8 +1,12 @@
+import os
+import sys
 from types import SimpleNamespace
 
 import numpy as np
 
-from substance_painter_mcp.surface.occlusion import smooth_surface
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from substance_painter_mcp.surface.occlusion import smooth_surface  # noqa: E402
 
 
 def _sheet(z, nz, x0, x1, val, step=0.1):
