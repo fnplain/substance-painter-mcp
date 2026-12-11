@@ -10,6 +10,10 @@ directions:
 Newline framing keeps the client trivial and is safe because ``json.dumps``
 escapes newlines inside strings, so a serialised response never contains a raw
 newline of its own.
+
+A line that is not a JSON object closes the connection (see ``framing.py``): a web
+page can reach this loopback port with an HTTP request, and its body must never be
+read as a request.
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ import substance_painter.logging as splog
 from PySide6 import QtCore, QtNetwork
 
 from . import ops  # noqa: F401  (import registers the ops)
+from .framing import FramingError, parse_request
 from .registry import OpError, dispatch, op_names
 
 DEFAULT_HOST = "127.0.0.1"
@@ -105,15 +110,26 @@ class BridgeServer(QtCore.QObject):
                 break
             line = bytes(buffer[:newline])
             del buffer[: newline + 1]
-            if line.strip():
-                self._handle_line(socket, line)
+            if not line.strip():
+                continue
+            try:
+                request = parse_request(line)
+            except FramingError as exc:
+                # Not one of our clients (likely an HTTP request from a web page): answer,
+                # then drop it before any later line, such as a request body, is read.
+                _log_error(f"dropping client: {exc}")
+                self._send(socket, {"id": None, "ok": False,
+                                    "error": {"kind": "bad_request", "message": str(exc)}})
+                buffer.clear()
+                socket.disconnectFromHost()
+                break
+            self._handle_request(socket, request)
 
     # -- dispatch ----------------------------------------------------------
 
-    def _handle_line(self, socket: QtNetwork.QTcpSocket, line: bytes) -> None:
+    def _handle_request(self, socket: QtNetwork.QTcpSocket, request: dict[str, Any]) -> None:
         request_id: Any = None
         try:
-            request = json.loads(line.decode("utf-8"))
             request_id = request.get("id")
             name = request.get("op")
             if not isinstance(name, str):
@@ -132,15 +148,6 @@ class BridgeServer(QtCore.QObject):
                     "id": request_id,
                     "ok": False,
                     "error": {"kind": exc.kind, "message": str(exc)},
-                },
-            )
-        except json.JSONDecodeError as exc:
-            self._send(
-                socket,
-                {
-                    "id": request_id,
-                    "ok": False,
-                    "error": {"kind": "bad_json", "message": str(exc)},
                 },
             )
         except Exception as exc:  # noqa: BLE001 - a bad op must not kill the bridge
