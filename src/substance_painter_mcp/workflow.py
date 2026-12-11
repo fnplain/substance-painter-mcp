@@ -75,6 +75,9 @@ OUTSIDE_HISTORY = {
     "painter_create_project": "creates a project",
     "painter_export_textures": "writes texture files",
     "painter_export_engine": "writes texture files",
+    "painter_export": "writes texture files",
+    "painter_export_mesh": "writes mesh files",
+    "painter_export_presets": "writes or removes export presets",
     "painter_bake": "bakes mesh maps",
     "painter_bake_sets": "bakes mesh maps",
     "painter_set_baking_parameters": "changes bake settings",
@@ -740,6 +743,8 @@ def is_read_only(tool: str, args: dict[str, Any] | None) -> bool:
         return (action or "poll") != "wait"
     if tool == "painter_jobs":
         return (action or "list") in ("status", "list")
+    if tool == "painter_export_presets":
+        return (action or "list") in ("list", "show", "read")
     if tool == "painter_shader":
         return (action or "list") == "list" or (
             action in ("parameters", "params") and args.get("values_json") is None and not args.get("reset"))
@@ -766,7 +771,7 @@ def outside_history(step: dict[str, Any], args: dict[str, Any] | None = None) ->
             return _op_outside(str(args.get("op") or ""), _json_or(args.get("params_json")))
         if tool == "painter_batch":
             return _batch_outside(_json_or(args.get("calls_json")))
-        if tool in ("painter_export_engine", "painter_line_mask") and args.get("dry_run") is True:
+        if tool in ("painter_export_engine", "painter_export", "painter_line_mask") and args.get("dry_run") is True:
             return None
         if tool == "painter_jobs":
             if (args.get("action") or "list") != "start":

@@ -121,6 +121,9 @@ def painter_jobs(action: str = "list", kind: str | None = None,
                 export_engine   painter_export_engine's settings {"profile", "out_dir", ...}
                 export_textures {"config": {...export config...}}
                 export_maps     {"maps": [...], "size": 512}
+                export          painter_export's settings {"preset", "out_dir", "texture_sets",
+                                "size", "format", "bit_depth", "padding", "maps": [...], ...}
+                export_mesh     {"path": ".../mesh.fbx", "mesh": "base", "textures": false}
                 project_file    {"action": "save_copy", "path": ...}
                 op              any bridge op: op="<name>", params_json its parameters
               {"dry_run": true} in params runs ops that support it straight away instead.
@@ -136,8 +139,8 @@ def painter_jobs(action: str = "list", kind: str | None = None,
     try:
         if action == "start":
             if not kind:
-                return _err("start needs kind (bake, export_engine, export_textures, export_maps, "
-                            "project_file, op)")
+                return _err("start needs kind (bake, export, export_mesh, export_engine, "
+                            "export_textures, export_maps, project_file, op)")
             p: dict[str, Any] = {"kind": kind,
                                  "params": _json_arg(params_json, "params_json") or {}}
             if op:

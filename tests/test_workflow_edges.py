@@ -218,6 +218,16 @@ def test_display_tools_read_or_change():
     assert W.arg_ids({"uids_json": "[12, 13]"}) == [("i", 12), ("i", 13)]
 
 
+def test_export_tools_read_or_change():
+    ro, out = W.is_read_only, W.outside_history
+    assert ro("painter_export_presets", {}) and ro("painter_export_presets", {"action": "show", "name": "x"})
+    assert not ro("painter_export_presets", {"action": "save", "name": "x", "maps_json": []})
+    assert out({"tool": "painter_export_presets"}, {"action": "save"})
+    assert ro("painter_export", {"dry_run": True}) and out({"tool": "painter_export"}, {"dry_run": True}) is None
+    assert not ro("painter_export", {}) and out({"tool": "painter_export"}, {}) == "writes texture files"
+    assert out({"tool": "painter_export_mesh"}, {"path": "a.fbx"}) == "writes mesh files"
+
+
 # ---------------------------------------------------------------------------
 # library and parameterize
 # ---------------------------------------------------------------------------
