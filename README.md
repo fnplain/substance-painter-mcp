@@ -22,6 +22,10 @@ What it does that the others don't:
   normal Painter layer with its real sliders, instead of raw generator calls.
 * **It checks its own work.** It can read back what Painter actually computed and say which
   layers don't look as planned.
+* **It finds materials.** Describe a surface and it searches your own library, free CC0
+  libraries (Poly Haven, ambientCG) and Adobe's Substance 3D Assets store inside Painter,
+  shows you pictures to choose from, and puts the pick on the model. Store downloads happen
+  only after you OK that item.
 
 Where it is behind:
 
@@ -135,14 +139,16 @@ running with a project open.
 | `painter_capture_views`, `painter_draw` | Draw on a view of the model and it lands on the model |
 | `painter_surface_paint` | Paint from a description ([docs/SURFACE.md](docs/SURFACE.md)) |
 | `painter_bake`, `painter_export_textures` | Bake and export |
+| `asset_search`, `asset_apply` | Find a material for a described surface (your library, Poly Haven, ambientCG) and put it on the model |
+| `painter_store_search`, `painter_store_item`, `painter_store_download` | Adobe's Substance 3D Assets store inside Painter: search, read an item and its cost, download with your OK |
 
 ## Tool profiles
 
 Set `PAINTER_MCP_PROFILE` in the server's environment to send fewer tools to the model:
 
-* `core`: 25 tools (layers, wear, screenshots, export)
-* `texturing`: 53 tools (adds baking, strokes, surface tools)
-* `full` (default): all 72
+* `core`: 27 tools (layers, wear, screenshots, export, finding materials)
+* `texturing`: 61 tools (adds baking, strokes, surface tools, Adobe's store)
+* `full` (default): all 80
 
 ## More
 

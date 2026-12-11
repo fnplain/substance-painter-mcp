@@ -18,7 +18,7 @@ CORE = [
     "painter_search_resources", "painter_insert_smart_material",
     "painter_get_parameters", "painter_set_parameters",
     "painter_screenshot", "painter_undo", "painter_history", "painter_batch",
-    "painter_export_textures",
+    "painter_export_textures", "asset_search", "asset_apply",
 ]
 
 TEXTURING = CORE + [
@@ -34,6 +34,8 @@ TEXTURING = CORE + [
     "painter_surface_document",
     "painter_stack_recipe", "painter_id_map_colors", "painter_display", "painter_assets",
     "painter_validate", "painter_wait_idle", "painter_project_file",
+    "asset_download", "asset_library", "painter_store_status", "painter_store_search",
+    "painter_store_item", "painter_store_download",
 ]
 
 PROFILES = {"core": CORE, "texturing": TEXTURING}

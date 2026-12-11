@@ -43,11 +43,15 @@ masks from a description; they hand the model Painter's raw calls.
 | Renderer and MSAA settings | ✗ (no API in 12.2) | ✓ claimed | ✗ |
 | Validation (naming, budgets, required channels) and project audit | ✓ live | ✓ | ✗ |
 | ID map colours named by mesh part | ✓ live | ✗ | ✗ |
-| Tool profiles to cut context | ✓ (`PAINTER_MCP_PROFILE`: core 25, texturing 53, full 72) | ✓ | ✗ |
+| Tool profiles to cut context | ✓ (`PAINTER_MCP_PROFILE`: core 27, texturing 61, full 80) | ✓ | ✗ |
 | Sandboxed code execution, filesystem allowlists | ✗ | ? | ✓ (Navelol, vvvssfffg) |
 | No plugin to install | ✗ | ✓ | ✓ (vvvssfffg) |
 | macOS / Linux | ✗ untested | ? | ✓ (MrReverso: macOS) |
-| Browse / buy Substance 3D Assets | ✗ | ✗ | ✗ |
+| Find a material for a described surface across your own library and free CC0 libraries (Poly Haven, ambientCG), with a thumbnail sheet to choose from | ✓ offline (API answers checked live against both sites) | ✗ | ✗ |
+| Download, verify and stage materials with Painter closed | ✓ offline | ✗ | ✗ |
+| Apply a downloaded material as a fill (bitmaps or .sbsar), per texture set | ✓ offline, live run pending | ✗ | ✗ |
+| Search Painter's built-in Substance 3D Assets store and download with your OK per item | ✓ live (search, item reading, and one approved download that Painter put on its shelf) | ✗ | ✗ |
+| Spend Adobe credits on an asset | ~ only through Painter's own window, only when the item shows the cost and you explicitly agree to it (never seen on a plan with unmetered access) | ✗ | ✗ |
 
 ## What we have that nobody else does
 
@@ -83,11 +87,23 @@ masks from a description; they hand the model Painter's raw calls.
 4. **Only Windows and Painter 12.2 tested**, on one project.
 5. **Unused project resources cannot be deleted** by anyone: no API. `painter_audit` counts
    them; File > Clean removes them.
-6. **Context cost.** The full set is 71 tools (about 80k characters of descriptions). Use
-   `PAINTER_MCP_PROFILE=texturing` (52) or `core` (25) when the paint and surface tools are
+6. **Context cost.** The full set is 80 tools (about 90k characters of descriptions). Use
+   `PAINTER_MCP_PROFILE=texturing` (61) or `core` (27) when the paint and surface tools are
    not needed; everything else stays reachable through `painter_call`.
+7. **Adobe Substance 3D Assets needs Painter running.** Adobe has no public API for the
+   library and its terms (General Terms 6.6) allow access only through Adobe's own
+   interfaces, so the store tools drive Painter's built-in Substance 3D Assets window, not
+   Adobe's servers. Painter can stay in the background; with Painter closed only the free
+   libraries and a link to Adobe's site are available. If Adobe redesigns the store page,
+   the page readers need updating (they fail loudly rather than guess).
 
 ## Not yet confirmed live
+
+* Asset tools: `asset_apply` in a running Painter (imports, fills, projection). The store
+  tools were run live in Painter 12.2: search, item reading, every refusal, and one approved
+  download (198 MB .sbsar, imported by Painter into its "your_assets" shelf). Search,
+  download and staging from Poly Haven and ambientCG were checked offline against recorded
+  API answers; the API shapes were checked live in a browser.
 
 * Bake queue, bake linking across sets, mesh reload.
 * Offline previews of edge wear and dirt only approximate Painter's generators; use

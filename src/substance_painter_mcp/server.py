@@ -26,7 +26,9 @@ mcp = FastMCP(
         "Look before changing: painter_project_info / painter_layer_tree / painter_find_layers. "
         "Build with painter_insert_layer + painter_set_fill + painter_add_effect, wear with "
         "painter_add_wear, region masks and decals with painter_surface_build / "
-        "painter_surface_paint. Every tool call is one undo step (painter_undo). Check the "
+        "painter_surface_paint. Materials for a described surface: asset_search (look at "
+        "its contact sheet), then asset_apply; Adobe's store inside Painter: painter_store_search, "
+        "painter_store_item, and painter_store_download only after the person agrees to that item. Every tool call is one undo step (painter_undo). Check the "
         "result with painter_screenshot or painter_surface_readback before saying it is done. "
         "Anything without a tool: painter_list_ops then painter_call."
     ),
@@ -1816,10 +1818,10 @@ def painter_surface_build(document_json: str | dict[str, Any], group: str = "Cla
     return json.dumps(out, indent=2, default=str)
 
 
-# texturing tools beyond plain wrappers (fills, effects, recipes, display, assets, ...)
-from . import tools_pro  # noqa: E402,F401
-
-# optional smaller tool set (PAINTER_MCP_PROFILE=core|texturing)
+# tools_pro: texturing tools beyond plain wrappers (fills, effects, recipes, display, ...);
+# tools_assets: finding, downloading and applying materials (Painter may be closed, except
+# for apply); profiles: optional smaller tool set (PAINTER_MCP_PROFILE=core|texturing)
 from . import profiles as _profiles  # noqa: E402
+from . import tools_assets, tools_pro  # noqa: E402,F401
 
 _profiles.apply(mcp)

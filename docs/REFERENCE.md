@@ -129,6 +129,47 @@ Note: Painter's `Camera.orthographic_height` is in units of the scene's
 bounding radius, not world units. `painter_get_camera` reports `world_height`
 and `painter_set_camera` accepts it.
 
+## Finding materials: your library, free CC0 libraries, Adobe's store (private fork addition)
+
+Ask for a surface in words and the model picks, downloads and applies a material:
+
+```
+asset_search("worn olive drab painted metal")   -> ranked candidates + a numbered thumbnail sheet
+asset_download("ambientcg:Metal027", "2k")       -> verified files in the cache (Painter can be closed)
+asset_apply("ambientcg:Metal027", scale=2)       -> one fill layer per texture set, triplanar
+```
+
+| Tool | What it does | Needs Painter |
+| -- | -- | -- |
+| `asset_search` | Ranks candidates from your own library (Painter's library folders, where its Substance 3D Assets window downloads to; earlier downloads; `.sbsar` / `.spsm` in Downloads; Painter's shelf when it is running), Poly Haven and ambientCG, and returns a contact sheet of thumbnails so the choice is made by looking. Adds a link to the same search in Adobe's catalogue. | no |
+| `asset_download` | Fetches a Poly Haven or ambientCG asset at a chosen resolution (jpg maps, 16-bit png height, `.sbsar` when ambientCG has one), checks size and md5, refuses oversized downloads and unknown hosts, writes an `asset.json` describing the maps. `to_painter_library=True` also copies it into Painter's `materials/`, `textures/` or `environments/` folder so it is on the shelf next start. | no |
+| `asset_apply` | Imports and applies: bitmap maps become a fill (base colour, roughness, metallic or 0, normal in the project's format; height and AO on request), an `.sbsar` becomes the fill's material, a smart material is inserted, an HDRI becomes the environment. | yes |
+| `asset_library` | The folders searched and the assets downloaded so far. | no |
+| `painter_store_search` | Searches Adobe's Substance 3D Assets store **inside Painter's own Assets window** (signed in as you), by relevance, optionally by type and category, and returns the result names with a picture of the results grid. A check mark flags items you already have. | yes (any window state) |
+| `painter_store_item` | Reads one store item: title, category, keywords, technique, format, size, what the Download button says and any price or credit wording, plus a preview picture and a `quote`. Clicks nothing. | yes |
+| `painter_store_download` | Presses that item's Download button once, through Painter's own downloader (Painter then puts it on its "your_assets" shelf), and reports the shelf resource for `asset_apply`. Refuses unless the person approved this item (asked directly in a confirmation prompt when the MCP client supports it), the page still matches the `quote` they saw, and any shown cost was explicitly allowed. | yes |
+| `painter_store_status` | Whether the Assets window is there, loaded and signed in, plus the downloads it started. | yes |
+
+Sources and rules:
+
+* **Poly Haven and ambientCG** are CC0 and have public APIs that allow this use; Poly Haven
+  asks for a credit line, which results carry (`"credit"`).
+* **Adobe Substance 3D Assets** has no public API, and Adobe's General Terms (6.6) allow
+  access only through interfaces Adobe provides. So the `painter_store_*` tools never call
+  Adobe's servers themselves: they drive the store page in Painter's own Substance 3D Assets
+  window, the way you would. They search with the window's own search box, read the page
+  and press its Download button. They never read cookies, tokens or account details.
+  Collection and Texturing plans have had unmetered access since January 2025 (no credits).
+  Other plans may show a cost on the item, and the tools report it and refuse to proceed
+  without your explicit OK to that cost. With Painter closed, `asset_search` gives a link to
+  the same search on Adobe's site instead.
+* Painter must be running for the store tools, but it can stay behind other windows. The
+  Assets window is opened for the action and closed again unless `keep_window_open` is set.
+* Nothing here buys anything.
+
+`scripts/e2e_assets.py` runs search, download and (with `--apply`) apply against the real
+services and a running Painter.
+
 ## Install
 
 ### 1. Install the bridge plugin into Painter
@@ -194,7 +235,10 @@ operation was invalid", so it's the right first thing to try when something fail
 | `SP_MCP_BRIDGE_HOST` | `127.0.0.1` | Bind/connect address |
 | `SP_MCP_BRIDGE_PORT` | `60043` | Bridge port |
 | `SP_MCP_BRIDGE_TIMEOUT` | `600` | Client socket timeout, seconds |
-| `PAINTER_MCP_PROFILE` | `full` | Tool set the model sees: `core` (25 tools), `texturing` (53) or `full` (72). Smaller sets cost less context on every request; other ops stay reachable through `painter_call` |
+| `PAINTER_MCP_PROFILE` | `full` | Tool set the model sees: `core` (27 tools), `texturing` (61) or `full` (80). Smaller sets cost less context on every request; other ops stay reachable through `painter_call` |
+| `SP_MCP_ASSET_DIR` | `~/.substance-painter-mcp/assets` | Download cache for asset tools |
+| `SP_MCP_LIBRARY_DIRS` | | Extra folders (os.pathsep-separated) searched as your own library |
+| `SP_MCP_PAINTER_LIBRARY` | `<Documents>/Adobe/Adobe Substance 3D Painter/assets` | Painter's user library, if it is somewhere else |
 | `PAINTER_MCP_TOOLS` | | Extra tool names (comma-separated) kept on top of a profile |
 
 The bridge binds to loopback only. It executes arbitrary Python inside Painter by design
