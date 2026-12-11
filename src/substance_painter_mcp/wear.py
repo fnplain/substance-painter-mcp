@@ -171,9 +171,15 @@ def height_effect(spec: Any, scene: dict[str, Any] | None = None) -> dict[str, A
     cut = y0 + a * (y1 - y0) if side == "bottom" else y1 - a * (y1 - y0)
     if scene:
         amount = (cut - float(scene["center"][1])) / (2 * float(scene["radius"])) + 0.5
+        span = (y1 - y0) / (2 * float(scene["radius"]))
     else:
-        amount = cut + 0.5
+        amount, span = cut + 0.5, 1.0
     amount = float(np.clip(amount, 0, 1))
+    # contrast narrows the ramp to (1 - contrast) of the 0..1 range; the model only spans
+    # ``span`` of it, so the ramp is sized to the model (measured: contrast 0.6 on a jet
+    # 0.16 tall left 98 % of it in the soft ramp)
+    sharp = float(np.clip(spec.get("sharpness", 0.6), 0, 1))
+    contrast = float(np.clip(1.0 - max(0.002, (1.0 - sharp) * 0.5 * span), 0, 1))
     return {
         "kind": "generator", "resource": "mg_position", "name": f"height from {side}",
         "parameters": {
@@ -182,7 +188,7 @@ def height_effect(spec: Any, scene: dict[str, Any] | None = None) -> dict[str, A
             "position_direction_frontback_opacity": 0.0,
             "position_invert": 1 if side == "bottom" else 0,
             "position_balance": amount,
-            "position_contrast": float(np.clip(spec.get("sharpness", 0.6), 0, 1)),
+            "position_contrast": contrast,
         },
     }
 

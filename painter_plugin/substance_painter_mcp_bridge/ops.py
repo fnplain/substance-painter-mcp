@@ -1831,10 +1831,12 @@ def surface_scene(params: dict[str, Any]) -> dict[str, Any]:
     bb = project.get_scene_bounding_box()
     out = {"center": list(bb.center), "radius": bb.radius,
            "meshes": {s.name(): list(s.all_mesh_names()) for s in ts.all_texture_sets()}}
-    for key in ("minimum", "maximum"):
-        v = _try(lambda k=key: list(getattr(bb, k)))
-        if v is not None:
-            out[key] = v
+    # BoundingBox has dimensions, center and radius (no minimum / maximum on 12.2)
+    dims = _try(lambda: list(bb.dimensions))
+    if dims is not None:
+        out["dimensions"] = dims
+        out["minimum"] = [c - d / 2 for c, d in zip(out["center"], dims)]
+        out["maximum"] = [c + d / 2 for c, d in zip(out["center"], dims)]
     return out
 
 
