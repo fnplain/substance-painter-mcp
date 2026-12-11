@@ -32,11 +32,28 @@ def _grunge(comp, at, dom, seed, scale):
     return comp._noise({"scale": float(scale), "octaves": 4, "seed": int(seed)}, at, dom)
 
 
+_MIN_BAND_TEXELS = 2.5
+
+
 def _edge_band(comp, at, dom, kind, min_angle, radius, min_chain=0.0):
+    """1 on the edge falling linearly to 0 at ``radius`` (world units, set from the median
+    texel), but never narrower than 2.5 of the texels actually under it: where the UVs are
+    sparser than the median (a helmet's back at a tenth of the density), a median-sized band
+    is under one texel wide and paints isolated one-texel dots that alias and flicker."""
     a = {"kind": kind, "min_angle": float(min_angle)}
     if min_chain > 0:
         a["min_chain"] = float(min_chain)
-    return F.band_v(at, dom, comp._edges(a, F.band_spacing(radius, comp.mesh.diag)), radius, 1.0)
+    smp = comp._edges(a, F.band_spacing(radius, comp.mesh.diag))
+    dom = np.asarray(dom)
+    tex_local = np.minimum(at.TEX, 20.0 * at.tex_med)
+    reach = max(float(radius), _MIN_BAND_TEXELS * float(np.max(tex_local[dom]) if len(dom) else 0.0))
+    sub, d = F.curve_distance_v(at, dom, smp, reach)
+    out = np.zeros(len(dom), np.float32)
+    if len(sub):
+        r = np.maximum(float(radius), _MIN_BAND_TEXELS * tex_local[sub])
+        pos = np.searchsorted(dom, sub) if dom is not at.ALL else sub
+        out[pos] = np.clip(1.0 - d / r, 0, 1)
+    return out
 
 
 def _name(comp, at):
