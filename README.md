@@ -5,7 +5,7 @@ Substance 3D Painter**: read and build layer stacks, add wear, paint real brush 
 draw on the model from a picture of it, bake and export.
 
 <p align="center">
-  <img src="docs/img/thanks-claude.gif" alt="A little paint blob waving a brush: thank you, Claude!" width="380">
+  <img src="docs/img/thanks-claude.gif" alt="Claude's little orange pixel mascot hopping: thank you, Claude!" width="380">
 </p>
 
 ## Who made this
@@ -179,5 +179,6 @@ Tests run without Painter: `.venv/Scripts/python -m pytest`.
 MIT, see [LICENSE](LICENSE). The original copyright notice from the upstream project is
 kept.
 
-The animation above is original art, drawn with a short Pillow script
-([docs/img/make_thanks.py](docs/img/make_thanks.py)).
+The animation above is fan art of Claude's little orange mascot, drawn pixel by pixel with
+a short Pillow script ([docs/img/make_thanks.py](docs/img/make_thanks.py)). It isn't an
+official Anthropic asset, and Claude and Anthropic are Anthropic's trademarks.
