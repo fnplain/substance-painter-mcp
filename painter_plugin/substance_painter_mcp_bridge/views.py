@@ -434,6 +434,9 @@ def occlusion(img, ids, step: int = 4) -> float:
     return off / len(empty)
 
 
+LAST_GRAB: dict = {}
+
+
 def grab_viewport(view: dict, settle_ms: float = 700):
     """Put Painter's camera on the view and grab the viewport pixels."""
     from PySide6 import QtGui
@@ -453,7 +456,8 @@ def grab_viewport(view: dict, settle_ms: float = 700):
     # renders itself into our bitmap (wincap.widget_image); a minimised one is restored
     # behind every other window for the grab. The screen is read only when nothing covers
     # the viewport, so another application's pixels are never returned.
-    with wincap.behind(v, native.pump):
+    with wincap.behind(v, native.pump), wincap.hud_hidden(v) as hud:
+        LAST_GRAB["hud_hidden"] = hud            # Painter's overlay dropdowns are not the model (P17)
         v.update()
         native.pump(settle_ms)
         _wait_idle()
@@ -625,6 +629,7 @@ def capture(params: dict[str, Any]) -> dict[str, Any]:
             meta.append({
                 "view_id": view["id"], "name": view["name"], "source": got, "image": path,
                 **({"warning": warn} if warn else {}),
+                **({"hud_hidden": LAST_GRAB.get("hud_hidden")} if got == "viewport" else {}),
                 "pixel_size_world": round(view["world_height"] / H, 5),
                 "screen_right": [round(c, 4) for c in view["right"]],
                 "screen_up": [round(c, 4) for c in view["up"]],

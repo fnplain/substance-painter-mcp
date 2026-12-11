@@ -396,3 +396,51 @@ def test_no_capture_reads_the_screen_without_checking_for_covering_windows():
                 f"{name}: screen grab without a PrintWindow attempt and a covered check"
             assert "_covered(" in before, f"{name}: screen grab without a covered check"
     assert "_set_topmost" not in (PLUGIN / "views.py").read_text(encoding="utf-8")  # no pop-to-front
+
+
+# -- P10: a resource re-imported under a name the project holds left its layer on a spinner -----
+def test_imports_get_fresh_names():
+    src = (PLUGIN / "ops.py").read_text(encoding="utf-8")
+    calls = re.findall(r"(?:importer|import_project_resource)\(\s*[^)]*\)", src)
+    named = [c for c in calls if 'params.get("name")' in c]
+    assert not named, f"import with the caller's name as is: {named}"
+    assert "_fresh_name(params)" in src
+
+
+def _smooth_octagon(tmp_path):
+    """An open octagonal tube (r 5, h 10) with smooth vertex normals: shaded round, faceted."""
+    n = 8
+    L, vt, vn = [], [], []
+    for k in range(n + 1):
+        a = 2 * np.pi * k / n
+        c, s = np.cos(a), np.sin(a)
+        L += [f"v {5 * c} 0 {5 * s}", f"v {5 * c} 10 {5 * s}"]
+        vt += [f"vt {0.05 + 0.9 * k / n} 0.05", f"vt {0.05 + 0.9 * k / n} 0.95"]
+        vn += [f"vn {c} 0 {s}"]
+    F_ = []
+    for k in range(n):
+        a0, a1, b0, b1 = 2 * k + 1, 2 * k + 2, 2 * k + 3, 2 * k + 4
+        F_ += [f"f {a0}/{a0}/{k + 1} {a1}/{a1}/{k + 1} {b1}/{b1}/{k + 2}",
+               f"f {a0}/{a0}/{k + 1} {b1}/{b1}/{k + 2} {b0}/{b0}/{k + 2}"]
+    p = tmp_path / "oct.obj"
+    p.write_text("\n".join(L + vt + vn + ["g Tube", "usemtl M"] + F_) + "\n")
+    m = load_obj(str(p))
+    return m, {"M": Atlas(m, "M", 256, pad=6)}
+
+
+# -- Q11: edge wear painted white dashes along the facets of smoothly shaded curves --------------
+def test_edge_wear_ignores_facets_of_smooth_curves(tmp_path):
+    from substance_painter_mcp.surface import edges as E
+
+    mesh, _ = _smooth_octagon(tmp_path)
+    assert E.feature_edges(mesh, 35.0, "convex", respect_smoothing=False)      # the facets are 45°
+    assert not E.feature_edges(mesh, 35.0, "convex", respect_smoothing=True)
+
+
+
+def test_capture_guards_minimised_stub_and_gives_focus_back():
+    src = (PLUGIN / "capture.py").read_text(encoding="utf-8")
+    body = src[src.index("def window_image"):src.index("def widget_image")]
+    assert "IsIconic" in body                  # live: a minimised window rendered a 160x28 stub
+    beh = src[src.index("def behind"):]
+    assert "SetForegroundWindow" in beh and "GetForegroundWindow" in beh

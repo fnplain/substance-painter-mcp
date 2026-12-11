@@ -11,7 +11,11 @@ import json
 import time
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP, Image
+try:                                    # mcp 1.x
+    from mcp.server.fastmcp import FastMCP, Image
+except ModuleNotFoundError:             # mcp 2.x renamed FastMCP to MCPServer
+    from mcp.server.mcpserver import Image
+    from mcp.server.mcpserver import MCPServer as FastMCP
 
 from .bridge import BridgeError, PainterBridge
 
@@ -486,7 +490,9 @@ def painter_import_resource(
     Args:
         file_path: File to import.
         usage: e.g. TEXTURE, ALPHA, ENVIRONMENT, SMART_MATERIAL.
-        name: Override the resource name (defaults to the file name).
+        name: Override the resource name (defaults to the file name). A millisecond suffix
+            is added, since re-importing under a name the project holds leaves layers
+            that use it on a spinner; the result carries the final name and URL.
     """
     params: dict[str, Any] = {"file_path": file_path, "usage": usage}
     if name:
