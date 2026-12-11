@@ -38,10 +38,10 @@ masks from a description; they hand the model Painter's raw calls.
 | Export every texture set in one call: metal-rough and spec-gloss profiles, any Painter preset by name, or your own maps; size, format, bit depth, padding, dilation, UDIM tiles, dry run | ✓ live (profiles, a Painter preset, EXR 32-bit, dry run, as a background job) | ✓ (one tool per setting) | ~ |
 | Save your own export preset into Painter (a real `.spexp` on the shelf, read back to verify) | ✓ live (saved, read back by Painter, exported with; opt-in calibration found the remaining ids) | ✓ claimed ("tries known signatures") | ✗ |
 | Mesh export to FBX, OBJ, glTF, USD (also DAE, PLY; GLB packed here, with textures wired into glTF / GLB materials) | ✓ live (FBX, USD, glTF and GLB with textures; OBJ, DAE, PLY offline) | ✓ OBJ / FBX / glTF / USD | ? |
-| Project settings at creation and on mesh reload (auto-unwrap, normal format, tangent space, UDIM, USD / glTF options) | ~ offline only | ~ (create project, settings not listed) | ~ |
+| Project settings at creation and on mesh reload (auto-unwrap, normal format, tangent space, UDIM, USD / glTF options) | ✓ live (create with DirectX, per-fragment tangents and auto-unwrap; reload with auto-unwrap; UDIM and USD / glTF options offline) | ~ (create project, settings not listed) | ~ |
 | Baking, bake preflight | ✓ live | ✓ | ✓ |
 | Baking several sets with linked settings, bake queue | ~ offline only | ✓ | ✗ |
-| Mesh reload | ~ offline only | ✓ | ✓ (dcc-mcp) |
+| Mesh reload | ✓ live | ✓ | ✓ (dcc-mcp) |
 | Display: environment map, LUT, tone mapping, shader parameters | ✓ live | ✓ | ~ |
 | Environment exposure and rotation | ✗ (no API in 12.2, checked live) | ✓ claimed | ✗ claimed by dcc-mcp, but the module it looks for does not exist in 12.2 |
 | Renderer and MSAA settings | ✗ (no API in 12.2) | ✓ claimed | ✗ |
@@ -111,14 +111,13 @@ masks from a description; they hand the model Painter's raw calls.
   download and staging from Poly Haven and ambientCG were checked offline against recorded
   API answers; the API shapes were checked live in a browser.
 
-* Bake queue, bake linking across sets, mesh reload.
-* Project settings at creation and reload. Painter 12.2's API was read for every call they
-  make, but they have only run against the fake Painter so far. Export (including as a
-  background job), mesh export and saving presets were checked live. A first live run of
-  the old preset calibration fed Painter 12.2 about 110 test presets in one call, including
-  values Painter never writes, and crashed it. The current one only writes values seen in
-  Painter-written presets, one journalled probe per call. It ran live through all 37 probes
-  without a crash.
+* Bake queue, bake linking across sets.
+* Project settings: the UDIM workflow and the USD / glTF import options have only run against
+  the fake Painter. Creating with normal format, tangent space and auto-unwrap, and reloading
+  with auto-unwrap, were run live; Painter's API cannot read normal format or tangent space
+  back, so only their acceptance is confirmed. Painter 12.2 rewrites a preset imported onto a
+  shelf in a newer file version (header word 5) that numbers document channels differently;
+  this server reads those files but does not name their document channels.
 * Offline previews of edge wear and dirt only approximate Painter's generators; use
   `painter_surface_build` and a read-back for the exact result.
 * Lines traced automatically from a reference are topologically clean but only as accurate

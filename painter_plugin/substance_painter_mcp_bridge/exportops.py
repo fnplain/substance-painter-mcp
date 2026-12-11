@@ -835,14 +835,25 @@ def _saved_file() -> str:
     return os.path.join(_data_dir(), "saved_presets.json")
 
 
-def _fingerprint(doc: Any) -> list:
-    """What a preset holds, ignoring how Painter re-serialises it (uids, layout, number types)."""
+def _fingerprint(doc: Any, doc_ids: bool = True) -> list:
+    """What a preset holds, ignoring how Painter re-serialises it (uids, layout, number types).
+    ``doc_ids`` false leaves out document-channel ids: Painter 12.2's word-5 rewrite numbers
+    them with another scheme (a plain enum, not the bit flags written here)."""
     out = []
     for m in spexp.describe(doc if isinstance(doc, spexp.Spexp) else spexp.Spexp(doc)):
         out.append([m["path"], m["fileformat"],
-                    [[c["dest"], c["component"], c["map_id_type"], c["map_id"]]
+                    [[c["dest"], c["component"], c["map_id_type"],
+                      c["map_id"] if doc_ids or c["map_id_type"] != 1 else None]
                      for c in m["channels"]]])
     return out
+
+
+def _same_preset(on_shelf: spexp.Spexp, recorded: list) -> bool:
+    if on_shelf.word == 4:
+        return _fingerprint(on_shelf) == recorded
+    loose = [[p, f, [[d, c, t, i if t != 1 else None] for d, c, t, i in chans]]
+             for p, f, chans in recorded]
+    return _fingerprint(on_shelf, doc_ids=False) == loose
 
 
 @op("export.preset_remove")
@@ -884,9 +895,9 @@ def export_preset_remove(params: dict[str, Any]) -> dict[str, Any]:
         for p in candidates:
             try:
                 with open(p, "rb") as fh:
-                    held = _fingerprint(spexp.decode(fh.read()))
+                    held = spexp.decode(fh.read())
                 # records from before maps were kept, and force, go by name: any valid preset
-                same = held == rec["maps"] if "maps" in rec else True
+                same = _same_preset(held, rec["maps"]) if "maps" in rec else True
             except (OSError, spexp.SpexpError):
                 same = False
             (found if same else changed).append(p)
@@ -919,6 +930,8 @@ def export_preset_remove(params: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {"name": name, "moved": moved}
     if moved:
         out["moved_to"] = dest
+        out["note"] = ("Painter's shelf refresh runs in the background; it may keep listing the "
+                       "preset until that finishes or Painter restarts.")
     if problems:
         out["not_removed"] = problems
     elif not moved:
@@ -945,9 +958,16 @@ def export_preset_read(params: dict[str, Any]) -> dict[str, Any]:
     for m in maps:
         for c in m["channels"]:
             kind = type_kind.get(c["map_id_type"])
-            c["source"] = c["map_id"] if kind == "virtualMap" else back.get(kind, {}).get(c["map_id"])
+            if kind == "documentMap" and doc.word != 4:
+                c["source"] = None           # word 5 numbers channels differently: not named here
+            else:
+                c["source"] = (c["map_id"] if kind == "virtualMap"
+                               else back.get(kind, {}).get(c["map_id"]))
             c["kind"] = kind
-    out: dict[str, Any] = {"path": path, "layout": doc.layout, "maps": maps}
+    out: dict[str, Any] = {"path": path, "layout": doc.layout, "word": doc.word, "maps": maps}
+    if doc.word != 4:
+        out["note"] = ("Painter 12.2 numbers document channels in this file version with another "
+                       "scheme, so they are not named here; painter=true gives Painter's names.")
     if params.get("painter"):
         key = "read:" + hashlib.sha1(raw).hexdigest()[:16]
         j = _journal()

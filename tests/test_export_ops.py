@@ -526,3 +526,13 @@ def test_force_removes_a_preset_by_name_without_a_record(P):
     assert not (P.tmp / "shelves" / "user" / "export-presets" / "Lost.spexp").exists()
     again = P.call("export.preset_remove", name="Lost", force=True)
     assert again["moved"] == [] and "No preset file" in again["note"]
+
+
+def test_reading_a_word_5_file_does_not_guess_channel_names(P):
+    P.state["shelf_root"] = str(P.tmp / "shelves")
+    P.call("export.preset_save", name="Rewritten", maps=ORM)
+    out = P.call("export.preset_read", path=str(P.tmp / "shelves" / "user" / "export-presets"
+                                                / "Rewritten.spexp"))
+    assert out["word"] == 5 and "another scheme" in out["note"]
+    orm = next(m for m in out["maps"] if m["path"] == "$textureSet_ORM")
+    assert [c["source"] for c in orm["channels"]] == ["ambient_occlusion", None, None]

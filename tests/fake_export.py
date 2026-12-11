@@ -146,9 +146,16 @@ def install() -> dict[str, Any]:
             if S.get("shelf_root"):     # Painter re-serialises it into the shelf folder
                 folder = Path(self.path()) / "export-presets"
                 (folder / ".alg_meta").mkdir(parents=True, exist_ok=True)
-                sp = _spexp()                                # as 12.2 does: header word 5
-                doc = sp.decode(Path(path).read_bytes())
+                sp = _spexp()                                # as 12.2 does: header word 5,
+                doc = sp.decode(Path(path).read_bytes())    # document ids as a plain enum
                 doc.layout, doc.word = 1, 5
+                for m in doc.root.get("maps"):
+                    for i, c in enumerate(m.get("channels")):
+                        if c.get("mapIdType") == 1:
+                            bit = sp.from_qvariant(c.get("mapId")).bit_length() - 1
+                            enum_id = 64 + bit - 14 if 14 <= bit <= 21 else bit   # user0 = 64
+                            m.get("channels")[i] = sp.channel(sp.COMPONENT_NAME[c.get("channelSrc")],
+                                                              enum_id, 1, sp.QV_UINT)
                 (folder / f"{rid.name}.spexp").write_bytes(sp.encode(doc))
                 (folder / ".alg_meta" / f"{rid.name}.spexp").write_text("{}")
         S["shelf"].append(res)
