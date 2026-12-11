@@ -1,4 +1,4 @@
-# painter-mcp-strokes
+# substance-painter-mcp
 
 An MCP server that lets Claude (or any MCP client) work in **Adobe Substance 3D Painter**:
 build layer stacks, add wear, paint brush strokes, draw on the model, bake and export.
@@ -30,6 +30,52 @@ Where it is behind:
 * Tested only on Windows with Painter 12.2, on one project. A few features (bake queue,
   mesh reload) are covered by tests but not yet checked in Painter.
 
+## Results
+
+Real outputs from Painter 12.2 on Windows, not mock-ups. Claude drove Painter through this
+server; nothing was painted by hand. Most pictures are Painter's viewport; the livery and
+line-repair pictures are the server's own render of the mesh. The test models were a jet
+(two 2K texture sets) and a steel drum.
+
+**Steel drum, nine editable layers.** Bare steel, blue paint on the body and lids, sun fade
+on top, chipped edges, rust at the bottom, grime on the lid, a hazard label and a lot number.
+The wear layers use Painter's own generators (edge wear, dirt, gradients), so their sliders
+still work; the label and stencil are bitmap masks. Painter's viewport, captured by
+`painter_capture_views`.
+
+<img src="docs/img/results/drum.jpg" width="700" alt="Blue steel drum with chipped paint, rust and a hazard label, in Painter's viewport">
+
+**Drawing on a view.** Left: a view of the nose. Right: the same view after drawing shapes on
+the picture with `painter_draw` (outlines, a filled shape, a line with rivets and a brush
+trace); each lands on the surface where it was drawn.
+
+<img src="docs/img/results/draw-on-view.jpg" width="700" alt="Before and after drawing outlines and filled shapes on the jet's nose">
+
+**Panel lines and rivets on the whole jet in one call** (`painter_line_mask`, about 16 s). The
+lines come from plane sections and part boundaries, so they are tidy but are not the real
+aircraft's panel layout.
+
+<img src="docs/img/results/panel-lines.jpg" width="800" alt="Panel lines and rivet rows on the jet in Painter">
+
+**A full livery from a layer document**: two-tone grey, radome, mottle, sun-faded patches,
+panel lines, rivets, edge wear, dirt, exhaust soot, roundels and a serial number (18
+layers). This is Painter's own computed base colour, exported with
+`painter_surface_readback` and shown on the mesh. It is a plausible scheme, not a match for
+any real aircraft.
+
+<img src="docs/img/results/jet-livery.jpg" width="800" alt="The jet from top, side and bottom with a grey livery, panel lines and roundels">
+
+**Line repair.** Panel lines traced from several views arrive in pieces. Top: before, with
+loose ends circled (134 loose ends, 13 doubled runs). Bottom: after the automatic repair
+(0 and 0).
+
+<img src="docs/img/results/line-repair.jpg" width="600" alt="Tail panel lines before and after repair, loose ends circled in the before image">
+
+**A native brush stroke** with pen pressure, sent to Painter's viewport as tablet input
+(an early test on Painter's material ball).
+
+<img src="docs/img/results/stroke.jpg" width="300" alt="A soft white pressure stroke on Painter's copper material ball">
+
 ## Requirements
 
 * Substance 3D Painter 12
@@ -39,8 +85,8 @@ Where it is behind:
 ## Install
 
 ```bash
-git clone https://github.com/fnplain/painter-mcp-strokes
-cd painter-mcp-strokes
+git clone https://github.com/fnplain/substance-painter-mcp
+cd substance-painter-mcp
 python -m venv .venv
 .venv/Scripts/python -m pip install -e ".[surface]"   # macOS/Linux: .venv/bin/python
 .venv/Scripts/python scripts/install_plugin.py
@@ -55,7 +101,7 @@ Add the server to your MCP client. For Claude Desktop, in `claude_desktop_config
 {
   "mcpServers": {
     "substance-painter": {
-      "command": "C:/path/to/painter-mcp-strokes/.venv/Scripts/python.exe",
+      "command": "C:/path/to/substance-painter-mcp/.venv/Scripts/python.exe",
       "args": ["-m", "substance_painter_mcp"]
     }
   }
@@ -63,7 +109,7 @@ Add the server to your MCP client. For Claude Desktop, in `claude_desktop_config
 ```
 
 For Claude Code:
-`claude mcp add substance-painter -- C:/path/to/painter-mcp-strokes/.venv/Scripts/python.exe -m substance_painter_mcp`
+`claude mcp add substance-painter -- C:/path/to/substance-painter-mcp/.venv/Scripts/python.exe -m substance_painter_mcp`
 
 ## First run
 
