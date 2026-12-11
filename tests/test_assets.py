@@ -362,6 +362,14 @@ def painter(monkeypatch):
         if op == "project.info":  # the fake project has no file path; the sets are what matter
             sets = [{"name": t.name(), "resolution": 2048} for t in F.STATE["sets"]]
             return {"open": True, "texture_sets": sets}, ""
+        if op == "textureset.list":  # like the live jet: no Height / AO channel
+            chans = [{"channel": c} for c in ("BaseColor", "Metallic", "Roughness", "Normal")]
+            return {"texture_sets": [{"name": t.name(), "stacks": [{"channels": chans}]}
+                                     for t in F.STATE["sets"]]}, ""
+        if op == "surface.scene":  # an 18.62 m model in centimetres
+            return {"dimensions": [1862.0, 1200.0, 400.0]}, ""
+        if op == "project.idle":
+            return {"busy": False, "since_texture_update": 5.0}, ""
         try:
             if op == "bridge.batch":  # the fake has no undo history; run the calls in order
                 from substance_painter_mcp_bridge import exportcfg
@@ -487,3 +495,53 @@ def test_assets_panel_probe_reads_widgets_without_touching_them():
     assert [c["name"] for c in panel["children"]] == ["search", "download"]
     assert {d["title"] for d in got["docks"]} == {"Substance 3D Assets", "Layers"}
     assert not button.clicked
+
+
+def _sbsar_layer(isolated):
+    p = isolated / "Metal Edge Wear.sbsar"  # a substance the fake Painter knows
+    p.write_bytes(b"x")
+    return str(p)
+
+
+def test_asset_apply_scales_to_the_model_and_says_how(painter, isolated):
+    tools, calls, F = painter
+    got = json.loads(tools.asset_apply(_sbsar_layer(isolated), tile_m=1.2))
+    basis = got["scale_basis"]
+    assert basis["scale"] == 15.5 and basis["model_size_m"] == 18.62 and basis["tile_m"] == 1.2
+    assert got["projection"]["scale"] == 15.5
+    unknown = json.loads(tools.asset_apply(_sbsar_layer(isolated)))["scale_basis"]
+    assert unknown["tile_m"] == 2.0 and "assumed" in unknown["assumes"]
+    given = json.loads(tools.asset_apply(_sbsar_layer(isolated), scale=3))["scale_basis"]
+    assert given == {"scale": 3.0, "from": "given"}
+
+
+def test_asset_apply_reports_unused_outputs_and_waits(painter, isolated):
+    tools, calls, F = painter
+    got = json.loads(tools.asset_apply(_sbsar_layer(isolated), scale=1))
+    assert any("no such channel" in n and "Height" in n and "AO" in n for n in got["notes"])
+    assert got["computed"]["idle"] is True
+    assert "project.idle" in [op for op, _ in calls]
+
+
+def test_asset_apply_bottom_goes_under_existing_layers(painter, isolated):
+    tools, calls, F = painter
+    first = json.loads(tools.asset_apply(_sbsar_layer(isolated), scale=1, layer_name="first"))
+    calls.clear()
+    second = json.loads(tools.asset_apply(_sbsar_layer(isolated), scale=1, layer_name="under",
+                                          position="bottom"))
+    batch = next(p for op, p in calls if op == "bridge.batch")
+    ins = batch["calls"][0]["params"]
+    assert ins["at"] == "below" and ins["uid"] == first["applied"][0]["uid"]
+    assert second["applied"][0]["position"].startswith("below layer")
+    assert any("cover it where they are opaque" in n for n in second["notes"])
+    assert "error" in json.loads(tools.asset_apply(_sbsar_layer(isolated), position="middle"))
+    assert "needs texture_set" in json.loads(tools.asset_apply(_sbsar_layer(isolated), position="above:1"))["error"] \
+        or len(F.STATE["sets"]) == 1
+
+
+def test_store_physical_size_becomes_tile_m():
+    from substance_painter_mcp import tools_assets as t
+
+    assert t._tile_m("1.2 m x 1.2 m x 4.51 cm") == 1.2
+    assert t._tile_m("50 cm x 2 m") == 2.0
+    assert t._tile_m("") is None
