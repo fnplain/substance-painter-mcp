@@ -135,6 +135,8 @@ running with a project open.
 | `painter_layer_tree`, `painter_insert_layer`, `painter_set_fill`, `painter_add_effect` | Read and build layers |
 | `painter_add_wear` | Edge wear, dirt, rust, dust and similar, as editable layers |
 | `painter_events` / `painter_jobs` | Wait for bakes, exports and saves; run long work in the background |
+| `painter_shader`, `painter_color_management`, `painter_viewport_settings` | Shader per texture set; ACES / sRGB view and colour conversion; exposure, environment rotation, post effects |
+| `painter_symmetry`, `painter_selection` | Paint symmetry axis, plane offset and radial; what is selected, and select |
 | `painter_screenshot` | See the result |
 | `painter_paint_stroke`, `painter_paint_path` | Real brush strokes and paths |
 | `painter_capture_views`, `painter_draw` | Draw on a view of the model and it lands on the model |
@@ -149,9 +151,9 @@ running with a project open.
 
 Set `PAINTER_MCP_PROFILE` in the server's environment to send fewer tools to the model:
 
-* `core`: 28 tools (layers, wear, screenshots, export, finding materials)
-* `texturing`: 66 tools (adds baking, strokes, surface tools, export presets, mesh export, Adobe's store)
-* `full` (default): all 85
+* `core`: 29 tools (layers, wear, screenshots, export, finding materials, selection)
+* `texturing`: 71 tools (adds baking, strokes, surface tools, export presets, mesh export, Adobe's store, shaders, colour, display, symmetry)
+* `full` (default): all 90
 
 ## More
 

@@ -292,7 +292,7 @@ operation was invalid", so it's the right first thing to try when something fail
 | `SP_MCP_BRIDGE_HOST` | `127.0.0.1` | Bind/connect address |
 | `SP_MCP_BRIDGE_PORT` | `60043` | Bridge port |
 | `SP_MCP_BRIDGE_TIMEOUT` | `600` | Client socket timeout, seconds |
-| `PAINTER_MCP_PROFILE` | `full` | Tool set the model sees: `core` (28 tools), `texturing` (66) or `full` (85). Smaller sets cost less context on every request; other ops stay reachable through `painter_call` |
+| `PAINTER_MCP_PROFILE` | `full` | Tool set the model sees: `core` (29 tools), `texturing` (71) or `full` (90). Smaller sets cost less context on every request; other ops stay reachable through `painter_call` |
 | `SP_MCP_ASSET_DIR` | `~/.substance-painter-mcp/assets` | Download cache for asset tools |
 | `SP_MCP_LIBRARY_DIRS` | | Extra folders (os.pathsep-separated) searched as your own library |
 | `SP_MCP_PAINTER_LIBRARY` | `<Documents>/Adobe/Adobe Substance 3D Painter/assets` | Painter's user library, if it is somewhere else |
@@ -334,6 +334,11 @@ The bridge binds to loopback only. It executes arbitrary Python inside Painter b
 | `painter_stack_recipe` | A layer stack as an editable JSON recipe; re-create it on any texture set or project |
 | `painter_id_map_colors` | The distinct colours of the baked ID map, and the mesh parts each covers, for colour-selection masks |
 | `painter_display` | Environment map, colour LUT, tone mapping, shader parameters, paint-tool symmetry |
+| `painter_shader` | Shader instances and which texture set uses which; switch the shader for one texture set (it gets its own instance, the others keep theirs) or for all users of an instance; parameters by label or id, reset to defaults; save / load the whole setup as JSON |
+| `painter_color_management` | Whether the project is colour managed, its working space, each viewport's view transform and the colour picking space; `profile` ACES / sRGB / linear (or any listed view) for the 3D and 2D views; convert colours between the configuration's colour spaces (sRGB hex in and out). Non-managed projects: ACES / linear tone mapping |
+| `painter_viewport_settings` | Painter's Display Settings by the labels it shows: environment exposure, rotation, blur, opacity, shadows, camera, every post effect and its sliders, TAA, SSS; switch the renderer to Iray or back and set its samples and time. Effects are switched on before their sliders; values Painter clamps are reported |
+| `painter_symmetry` | Paint-tool symmetry: on / off, mirror or radial, axis, plane offset, radial count and angle span, flip U / V, display options (plane, intersection, ...); for a fill layer its own symmetry through the API. Without settings, reads them |
+| `painter_selection` | What is selected (texture set, layers and effects, content / mask / geometry mask / properties, active tool, painting symmetry) or select them |
 | `painter_project_file` | Backup copy, template, mesh export, mesh reload (with auto-unwrap and USD options), notes stored in the .spp |
 | `painter_assets` | Shelves, outdated resources, save smart materials / masks, import to a shelf |
 | `painter_texture_set_tools` | Active texture set, per-UDIM-tile resolution, external mesh maps |

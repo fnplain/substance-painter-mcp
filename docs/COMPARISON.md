@@ -43,12 +43,17 @@ masks from a description; they hand the model Painter's raw calls.
 | Baking several sets with linked settings, bake queue | ~ offline only | ✓ | ✗ |
 | Mesh reload | ✓ live | ✓ | ✓ (dcc-mcp) |
 | Display: environment map, LUT, tone mapping, shader parameters | ✓ live | ✓ | ~ |
-| Environment exposure and rotation | ✗ (no API in 12.2, checked live) | ✓ claimed | ✗ claimed by dcc-mcp, but the module it looks for does not exist in 12.2 |
-| Renderer and MSAA settings | ✗ (no API in 12.2) | ✓ claimed | ✗ |
+| Environment exposure, rotation, blur, shadows, post effects, camera, anti-aliasing (TAA) | ✓ live, through Painter's Display Settings panel by label (no API in 12.2) | ✓ claimed | ✗ claimed by dcc-mcp, but the module it looks for does not exist in 12.2 |
+| Renderer switch (real-time / Iray) and Iray settings | ~ offline (switch and panel found live, not toggled) | ✓ claimed | ✗ |
+| MSAA | ✗ Painter 12.2 has no MSAA setting; anti-aliasing is TAA accumulations (row above) | ✓ claimed | ✗ |
+| Shader per texture set: switch, own instance for one set, parameters by label, save / load the setup | ✓ live | ✓ | ✗ |
+| Colour management: working space, ACES / sRGB / linear view per viewport, picking space, conversion between the configuration's spaces | ✓ live (viewport brightness measured before and after) | ✓ | ✗ |
+| Paint symmetry: on / off, mirror axis, plane offset, radial count and angle, display options; fill-layer symmetry | ✓ live | ✓ | ✗ |
+| Selection: selected layers, content or mask, texture set, active tool; select them | ✓ live | ✓ | ? |
 | Events (poll / wait for bake, export, save, shelf ...) and background jobs (bake, export, save, any op) | ✓ live | ✓ | ✗ |
 | Validation (naming, budgets, required channels) and project audit | ✓ live | ✓ | ✗ |
 | ID map colours named by mesh part | ✓ live | ✗ | ✗ |
-| Tool profiles to cut context | ✓ (`PAINTER_MCP_PROFILE`: core 28, texturing 66, full 85) | ✓ | ✗ |
+| Tool profiles to cut context | ✓ (`PAINTER_MCP_PROFILE`: core 29, texturing 71, full 90) | ✓ | ✗ |
 | Sandboxed code execution, filesystem allowlists | ✗ | ? | ✓ (Navelol, vvvssfffg) |
 | No plugin to install | ✗ | ✓ | ✓ (vvvssfffg) |
 | macOS / Linux | ✗ untested | ? | ✓ (MrReverso: macOS) |
@@ -81,9 +86,14 @@ masks from a description; they hand the model Painter's raw calls.
 
 ## What we lack
 
-1. **Exposure, environment rotation, renderer, MSAA.** Painter 12.2 has no API for them,
-   checked live: no `environnement` / `environment` / `lighting` Python module, and the
-   JavaScript `alg.display` has only the environment map and LUT. dcc-mcp looks for
+1. **Exposure, environment rotation, post effects and the renderer go through Painter's
+   panels.** Painter 12.2 has no API for them, checked live: no `environnement` /
+   `environment` / `lighting` Python module, and the JavaScript `alg.display` has only the
+   environment map and LUT. `painter_viewport_settings` sets them in the Display Settings and
+   Renderer Settings panels by the labels a person sees, as a click would (live: +2 EV
+   brightened the viewport and went back exactly). It works with Painter in the background
+   but depends on the panel layout: a label that is not there is refused with the list of
+   current ones, never guessed. There is no MSAA setting in 12.2. dcc-mcp looks for
    `substance_painter.environnement.set_exposure`, which does not exist on 12.2, so its
    exposure and rotation tools would report "unsupported" there. MCP Pro's claim is unchecked.
 2. **No sandbox.** `painter_exec` runs any Python. Fine for one person on their own machine,
@@ -92,8 +102,8 @@ masks from a description; they hand the model Painter's raw calls.
 4. **Only Windows and Painter 12.2 tested**, on one project.
 5. **Unused project resources cannot be deleted** by anyone: no API. `painter_audit` counts
    them; File > Clean removes them.
-6. **Context cost.** The full set is 85 tools (about 105k characters of descriptions and
-   parameters). Use `PAINTER_MCP_PROFILE=texturing` (66) or `core` (28) when the paint and surface tools are
+6. **Context cost.** The full set is 90 tools (about 115k characters of descriptions and
+   parameters). Use `PAINTER_MCP_PROFILE=texturing` (71) or `core` (29) when the paint and surface tools are
    not needed; everything else stays reachable through `painter_call`.
 7. **Adobe Substance 3D Assets needs Painter running.** Adobe has no public API for the
    library and its terms (General Terms 6.6) allow access only through Adobe's own
@@ -112,6 +122,8 @@ masks from a description; they hand the model Painter's raw calls.
   API answers; the API shapes were checked live in a browser.
 
 * Bake queue, bake linking across sets.
+* Switching the renderer to Iray and its settings: the switch and the Renderer Settings
+  panel were found live but not toggled (a switch starts an Iray render).
 * Project settings: the UDIM workflow and the USD / glTF import options have only run against
   the fake Painter. Creating with normal format, tangent space and auto-unwrap, and reloading
   with auto-unwrap, were run live; Painter's API cannot read normal format or tangent space
@@ -138,8 +150,8 @@ parameters, so "a rough red-brown fill, triplanar, scale 2, only on the canopy" 
 | Engine export (16) | `painter_export` (metal-rough, spec-gloss, engine profiles, any Painter preset or inline maps for every texture set, with size, format, bit depth, padding, dilation), `painter_export_presets` (save custom presets as `.spexp`), `painter_export_mesh` (FBX, OBJ, glTF / GLB, USD), `painter_jobs(kind="export")` for async export, `painter_export_engine`, `painter_export_textures` |
 | Texture sets & UV (10) | `painter_texture_sets`, `painter_set_resolution`, `painter_texture_set_tools` |
 | Project & search (14) | project tools (`painter_create_project` with auto-unwrap, normal format, tangent space, UDIM, USD / glTF options), `painter_project_file`, `painter_find_layers` |
-| Colour, shader & display (15) | `painter_display` (no exposure, renderer, MSAA: see above) |
-| Symmetry & selection (7) | `painter_display(painting_symmetry)`, `painter_set_fill(symmetry_json)`, `painter_set_layer(select)` |
+| Colour, shader & display (15) | `painter_display` (environment map, LUT, legacy tone mapping), `painter_shader` (switch per texture set, parameters, save / load), `painter_color_management` (ACES / sRGB / linear view, picking space, conversion), `painter_viewport_settings` (exposure, rotation, shadows, post effects, camera, TAA, Iray). Live, except the Iray switch |
+| Symmetry & selection (7) | `painter_symmetry` (on / off, axis, plane offset, radial, display; fill layers too), `painter_selection` (layers, content or mask, texture set, tool), `painter_set_fill(symmetry_json)`. Live |
 | Validation / QA (6) | `painter_validate`, `painter_audit` |
 | Batch & workflow (12) | `painter_batch`, `painter_stack_recipe` |
 | Events (5) | `painter_events` (poll / wait for any of Painter's 23 event types, by name or substring, with field matching), `painter_wait_idle`. Live |
