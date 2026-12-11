@@ -68,13 +68,30 @@ def edge_wear(comp, a, at, dom):
     return _levels(x, 0.5, float(a.get("contrast", 0.5)))
 
 
+def _dirt_grunge(comp, at, dom, seed):
+    """Two-scale grunge, contrast-stretched (plain fBm sits near 0.5 and reads as flat):
+    blotches of ~25 texels plus a fine grain of ~5 texels, in world space (seam-free)."""
+    tex = at.tex_med
+    coarse = comp._noise({"scale": tex * 25, "octaves": 3, "seed": int(seed)}, at, dom)
+    fine = comp._noise({"scale": tex * 5, "octaves": 2, "seed": int(seed) + 101}, at, dom)
+    g = 0.6 * np.clip((coarse - 0.5) * 2.5 + 0.5, 0, 1) + 0.4 * np.clip((fine - 0.5) * 3.0 + 0.5, 0, 1)
+    return g.astype(np.float32)
+
+
 def dirt(comp, a, at, dom):
     tex = at.tex_med
+    dom = np.asarray(dom)
     crease = _edge_band(comp, at, dom, "concave", 25, tex * 12)
     occ = np.clip((1 - _ao(comp, at, dom)) * 1.4 + 0.6 * crease, 0, 1)
-    g = _grunge(comp, at, dom, a.get("seed", 0), tex * 60)
-    x = occ * (1 - float(a.get("grunge", 0.3)) * (1 - g))
-    return _levels(x, float(a.get("level", 0.75)), float(a.get("contrast", 0.5)))
+    amount = float(a.get("grunge", 0.3))
+    x = occ
+    if amount > 0:
+        on = np.nonzero(occ > 0.02)[0]          # grunge only where there is dirt to break up
+        x = occ.copy()
+        if len(on):
+            g = _dirt_grunge(comp, at, dom[on], a.get("seed", 0))
+            x[on] = occ[on] * (1 - 1.6 * amount * (1 - g)) - 0.5 * amount * (1 - g)
+    return _levels(np.clip(x, 0, 1), float(a.get("level", 0.75)), float(a.get("contrast", 0.5)))
 
 
 def curvature(comp, a, at, dom):

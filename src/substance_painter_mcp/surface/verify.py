@@ -79,7 +79,8 @@ def seams(mesh: Mesh, masks: dict, samples: int = 5, inset: float = 0.25, res: i
 
     With ``atlases``, samples whose texel shows a different 3D point than the seam point
     (UV islands thinner than a texel, very dense meshes) are not judged: the texture cannot
-    resolve that spot at this resolution. They are counted as ``unresolved_seam_edges``."""
+    resolve that spot at this resolution, or thin shells where the sample lands on the other
+    skin) are not judged. They are counted as ``unresolved_seam_edges``."""
     from .atlas import face_tiles
 
     imgs = {k: (_load(v) if isinstance(v, str) else np.asarray(v, np.float32)) for k, v in masks.items()}
@@ -131,7 +132,10 @@ def seams(mesh: Mesh, masks: dict, samples: int = 5, inset: float = 0.25, res: i
                 pos = at.pos[y, x]
                 tex = at.texel[y, x]
                 far = ~(np.linalg.norm(pos - P3[sel], axis=-1) <= 2.0 * np.minimum(tex, 1e30))
-                ok[sel] &= ~far
+                # on thin shells the sample can land on the other skin (within 2 texels but
+                # facing the other way): that texel is not this side of the seam
+                flip = np.einsum("esc,ec->es", np.nan_to_num(at.nrm[y, x]), mesh.F_normal[f[sel]]) < 0.3
+                ok[sel] &= ~(far | flip)
         vals.append(v)
         slope.append(g)
         edge.append(v0)
