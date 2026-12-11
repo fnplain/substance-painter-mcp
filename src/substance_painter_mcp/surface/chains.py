@@ -35,13 +35,54 @@ def prune(polylines, min_length: float, join_tol: float = 4.0):
     return keep, len(polylines) - len(keep)
 
 
-def rivets(polylines, pitch: float, offset: float = 0.0, sides: str = "both", skip_ends: float | None = None):
+def _declutter(out, owner, polylines, pitch, offset):
+    """Where two seams meet, the rows of both crowd together: a rivet of one row lands on the
+    other seam, or two rivets nearly touch. Painted, that is a cluster of specks. Drop a rivet
+    that sits closer than 0.6 offset to another seam, or closer than half a pitch to a rivet
+    already kept from another seam."""
+    from scipy.spatial import cKDTree
+
+    if len(out) < 2:
+        return out
+    C = np.array([o["points"][0] for o in out])
+    keep = np.ones(len(out), bool)
+    if offset > 0:
+        step = max(offset / 3.0, 1e-6)
+        lp, lo = [], []
+        for i, pl in enumerate(polylines):
+            P = np.asarray(pl["points"], np.float64).reshape(-1, 3)
+            if len(P) < 2:
+                continue
+            if pl.get("closed"):
+                P = np.vstack([P, P[:1]])
+            for a, b in zip(P[:-1], P[1:]):
+                k = max(1, int(np.ceil(np.linalg.norm(b - a) / step)))
+                lp.append(a + (b - a) * (np.arange(k) / k)[:, None])
+                lo.append(np.full(k, i))
+            lp.append(P[-1:]), lo.append(np.full(1, i))
+        if lp:
+            lp, lo = np.vstack(lp), np.concatenate(lo)
+            tree = cKDTree(lp)
+            for j, near in enumerate(tree.query_ball_point(C, 0.6 * offset)):
+                if any(lo[q] != owner[j] for q in near):
+                    keep[j] = False
+    tree = cKDTree(C)
+    for a, b in sorted(tree.query_pairs(0.5 * pitch)):
+        if keep[a] and keep[b] and owner[a] != owner[b]:
+            keep[b] = False
+    return [o for o, k in zip(out, keep) if k]
+
+
+def rivets(polylines, pitch: float, offset: float = 0.0, sides: str = "both", skip_ends: float | None = None,
+           declutter: bool = True):
     """Rivet centres along polylines: one every ``pitch`` world units, displaced sideways
     by ``offset`` along the surface (cross(tangent, normal)). sides: both | left | right |
-    center. Returns single-point polylines (with normals) ready for ``fields.curves``."""
+    center. Returns single-point polylines (with normals) ready for ``fields.curves``.
+    declutter: thin the rows where seams meet (see _declutter)."""
     out = []
+    owner = []
     skip = pitch * 0.5 if skip_ends is None else skip_ends
-    for pl in polylines:
+    for pi, pl in enumerate(polylines):
         P = np.asarray(pl["points"], np.float64).reshape(-1, 3)
         N = pl.get("normals")
         if len(P) < 2 or N is None or any(n is None for n in N):
@@ -67,4 +108,5 @@ def rivets(polylines, pitch: float, offset: float = 0.0, sides: str = "both", sk
         for o in offs:
             for ci, ni in zip(c + side * o, nn):
                 out.append({"points": [ci], "normals": [ni]})
-    return out
+                owner.append(pi)
+    return _declutter(out, owner, polylines, pitch, offset) if declutter else out

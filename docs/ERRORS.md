@@ -39,6 +39,7 @@ Painter's real textures. `scripts/anomaly_bench.py` runs a standard document on 
 | Q22 | Cavity mask banded: 92 levels, a step every 1.1 % (jet native12, 227k texels flagged) | Painter's 8-bit AO bake stretched 2.86x by cavity contrast | `service.dequantize`: an in-island blur of 8-bit scalar bakes, clipped to half a code step (still rounds to the export) | `test_eight_bit_bake_is_dequantized_before_stretching`; jet cavity banding 227,692 → 0 | fixed |
 | Q23 | A new bake could get an older bake's masks after a restart | `baked_stamp` was a read-back counter, part of the disk cache key | stamp is a digest of the baked data | `test_new_bake_is_not_served_a_cached_mask` | fixed |
 | Q24 | Cavity and dirt broke at seams (181 and 114 breaks) though bitmap terms were asked for | a bake breaking on 2–4 % of seam edges still "agreed" at 5 %, so the engine and Painter's generators used it | bake fails above 1 %; a failing bake is not fed to the engine; cavity, ao, dirt go to engine bitmaps unless `native_terms` keeps them | `test_bake_that_breaks_at_seams_routes_cavity_ao_dirt_to_engine`; jet native14: cavity 13, dirt 8 breaks | fixed |
+| Q25 | Cluster of rivet specks where two seams meet (-14,54,-466) | each seam's rivet rows run through the junction: rivets land on the other seam or nearly touch | `chains._declutter`: drop a rivet within 0.6 offset of another seam or within half a pitch of a kept rivet of another seam (501 of 19,654 on the jet) | `test_rivet_rows_are_thinned_where_seams_meet` | fixed offline, live rebuild pending |
 
 ## Painter integration
 

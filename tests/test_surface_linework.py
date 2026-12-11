@@ -114,3 +114,18 @@ def test_hook_at_a_line_end_is_cut():
     assert LW._trim_hooks(lines, 1.0, 8.0, log) == 1
     assert abs(lines[0].P[0][1]) < 0.6 and log[0]["end"] == 0
     assert len(lines[1].P) == len(LW._lines([{"points": plain, "normals": None, "closed": False}], 0.5)[0].P)
+
+
+def test_rivet_rows_are_thinned_where_seams_meet():
+    """Rows of two crossing seams must not leave rivets on the other seam or nearly touching."""
+    from substance_painter_mcp.surface import chains as CH
+
+    up = [[0.0, 0.0, 1.0]] * 41
+    a = {"points": [[float(i), 0.0, 0.0] for i in range(41)], "normals": up, "closed": False}
+    b = {"points": [[20.0, float(i) - 20.0, 0.0] for i in range(41)], "normals": up, "closed": False}
+    raw = CH.rivets([a, b], 4.0, 1.6, declutter=False)
+    out = CH.rivets([a, b], 4.0, 1.6)
+    assert 0 < len(raw) - len(out) <= 8
+    C = np.array([o["points"][0] for o in out])
+    assert np.all(np.minimum(np.abs(C[:, 1]), np.abs(C[:, 0] - 20.0)) > 0.6 * 1.6 - 1e-6)
+    assert len(CH.rivets([a], 4.0, 1.6)) == len(CH.rivets([a], 4.0, 1.6, declutter=False))
