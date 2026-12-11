@@ -35,15 +35,26 @@ def reload_plugin() -> None:
     """
     import sys
 
-    from . import framing, marshal, ops, registry, server
+    from . import (
+        exportcfg,
+        framing,
+        gltfpack,
+        marshal,
+        ops,
+        projectsettings,
+        registry,
+        server,
+        spexp,
+    )
 
     # ops imports stackops / projectops at its end; they import helpers from ops. Reload ops
     # first so a first upgrade (no stackops loaded yet) imports them fresh from the new ops,
     # then reload them if they were already loaded (registry.op replaces a re-registered op
     # from the same function, so this is safe either way).
     had = {name: sys.modules.get(f"{__name__}.{name}")
-           for name in ("stackops", "projectops", "wearops", "storeops", "eventops", "uipanel", "displayops")}
-    for module in (registry, marshal, framing, ops):
+           for name in ("stackops", "projectops", "wearops", "storeops", "eventops", "uipanel",
+                        "displayops", "exportops")}
+    for module in (registry, marshal, framing, spexp, exportcfg, gltfpack, projectsettings, ops):
         importlib.reload(module)
     for module in had.values():
         if module is not None:

@@ -18,7 +18,8 @@ CORE = [
     "painter_search_resources", "painter_insert_smart_material",
     "painter_get_parameters", "painter_set_parameters",
     "painter_screenshot", "painter_undo", "painter_history", "painter_batch",
-    "painter_export_textures", "asset_search", "asset_apply", "painter_selection",
+    "painter_export_textures", "painter_export", "asset_search", "asset_apply",
+    "painter_selection",
 ]
 
 TEXTURING = CORE + [
@@ -26,7 +27,8 @@ TEXTURING = CORE + [
     # insert_generator, add_mask. Rare or diagnostic: camera, pick, lookup, audit, baking
     # parameter editing (painter_bake_sets covers the usual bake).
     "painter_create_project", "painter_import_resource", "painter_apply_preset",
-    "painter_export_engine", "painter_bake", "painter_baking_status", "painter_bake_sets",
+    "painter_export_engine", "painter_export_presets", "painter_export_mesh",
+    "painter_bake", "painter_baking_status", "painter_bake_sets",
     "painter_set_channel", "painter_set_resolution", "painter_texture_set_tools",
     "painter_paint_stroke", "painter_paint_path", "painter_set_brush", "painter_get_brush",
     "painter_surface_load", "painter_surface_view", "painter_surface_readback",

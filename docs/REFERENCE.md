@@ -170,6 +170,63 @@ Sources and rules:
 `scripts/e2e_assets.py` runs search, download and (with `--apply`) apply against the real
 services and a running Painter.
 
+## Export, saved export presets, mesh export and project settings (private fork addition)
+
+Export every texture set in one call and get the written files checked:
+
+```
+painter_export()                                        -> PBR metal-rough for every texture set
+painter_export(preset="pbr_spec_gloss", file_format="tga")
+painter_export(preset="PBR Metallic Roughness")        -> any Painter preset, by name or URL
+painter_export(maps_json=[{"file": "$textureSet_ORM",
+               "channels": {"R": "mesh:ambient_occlusion", "G": "roughness", "B": "metallic"}}])
+painter_export_presets("save", name="Studio ORM", maps_json=[...])   -> a real preset on the shelf
+painter_export_mesh("C:/out/crate.glb", textures=True)  -> one file, textured in any glTF viewer
+```
+
+| Tool | What it does |
+| -- | -- |
+| `painter_export` | Exports every texture set (or some) with a profile, any Painter preset, or maps you list. Profiles are built from the channels each set really has: `pbr_metal_rough`, `pbr_spec_gloss` (from a spec-gloss set, or converted from metal-rough), `unreal`, `unity_urp`, `unity_hdrp`, `godot`, `gltf`, `document_channels`, `mesh_maps`. Size, format, bit depth (checked against the format), padding (infinite, passthrough, transparent, colour, diffusion), dilation, dithering, UDIM tiles, a subset of the preset's files, shader parameters. `dry_run` lists what Painter would write. Returns the files per set, missing or empty files, and channels a set lacks. |
+| `painter_export_presets` | `list` Painter's presets and the profiles; `show` one in the same form `maps_json` takes, so it can be copied and edited; `save` writes a real Painter `.spexp` onto your shelf (and optionally a file to share), only after Painter has read it back correctly in this session; `read` a `.spexp` file; `remove` a preset saved here (moved to the data folder, not deleted); `calibrate` (opt-in, see below). |
+| `painter_export_mesh` | Mesh export to FBX, OBJ, glTF, GLB, USD, DAE or PLY: base, triangulated or tessellated (with the shader's displacement). With `textures` (glTF / GLB), each texture set is exported in the glTF layout and wired into the matching material; `.glb` packs mesh and textures into one file. Lists every file written. |
+| `painter_create_project` | Project settings at creation: normal map format, tangent space (per vertex / per fragment), UDIM workflow, resolution, unit scale, cameras, auto-unwrap (seams, islands, packing, margin, orientation, UV tile count or texel density), USD and glTF import options, mesh maps to import, export and save folders. |
+| `painter_project_file` | `reload_mesh` takes the same auto-unwrap and USD options. |
+| `painter_jobs` | `kind="export"` and `kind="export_mesh"` run these in the background. |
+
+How saving a preset works. Painter's API can import an export preset but has no call to
+write one, so the server writes the `.spexp` itself. The format is Painter's private binary
+serialisation; it was decoded from presets Painter wrote, and the encoder reproduces those
+files byte for byte. A saved preset contains only values seen in those files: the layout
+Painter 10.1 and later write, channel sources as numeric ids of the kinds Painter uses, and
+no bit depth (the format's default; pass `bit_depth` when exporting with it). Before the
+file goes onto a shelf or to `path`, Painter reads it in this session, and it is saved only
+if Painter reads exactly what was asked. Each such read is journalled on disk first
+(`$PAINTER_MCP_DATA` or `~/.substance_painter_mcp/`): if Painter ever dies while reading a
+file written here, the next call says so, and saving stays off for that Painter version
+until you pass `force`.
+
+On Painter 12.2 a saved preset can hold every channel, baked mesh map and converted
+(`virtual:`) map: their ids were measured live and ship with the server. On other versions,
+without calibration, it can hold base colour, metallic, roughness, opacity, emissive, diffuse,
+specular, glossiness, user0, user1, ambient occlusion, the baked ambient occlusion map and
+converted maps. `painter_export_presets(action="calibrate")` is opt-in and finds the other
+channels and mesh maps. It feeds Painter one-map test presets,
+one per call, for the session only, and reads them back. It refuses while the project has
+unsaved changes, because a test preset Painter cannot handle could crash it. A probe
+Painter stopped on is recorded and never sent again.
+
+Limits, honestly:
+
+* A saved preset has one source per channel, fills R, G and B, and cannot hold `black` or
+  `white`. Inline maps in `painter_export` have none of these limits.
+* Painter's API exports meshes as .usd, .obj, .fbx, .dae, .ply and .gltf. `.glb` is packed
+  here from Painter's glTF. Painter writes no textures into a mesh file, so for FBX, OBJ
+  and USD export the textures with `painter_export` next to it. glTF / GLB textures are
+  wired to materials by name (exact, then case and punctuation folded); unmatched ones are
+  reported. UDIM texture sets cannot go into one glTF material.
+* `project_workflow` (UDIM) is fixed when the project is created. Unit scale and the USD /
+  glTF options apply only to those mesh formats.
+
 ## Install
 
 ### 1. Install the bridge plugin into Painter
@@ -235,7 +292,7 @@ operation was invalid", so it's the right first thing to try when something fail
 | `SP_MCP_BRIDGE_HOST` | `127.0.0.1` | Bind/connect address |
 | `SP_MCP_BRIDGE_PORT` | `60043` | Bridge port |
 | `SP_MCP_BRIDGE_TIMEOUT` | `600` | Client socket timeout, seconds |
-| `PAINTER_MCP_PROFILE` | `full` | Tool set the model sees: `core` (28 tools), `texturing` (68) or `full` (87). Smaller sets cost less context on every request; other ops stay reachable through `painter_call` |
+| `PAINTER_MCP_PROFILE` | `full` | Tool set the model sees: `core` (29 tools), `texturing` (71) or `full` (90). Smaller sets cost less context on every request; other ops stay reachable through `painter_call` |
 | `SP_MCP_ASSET_DIR` | `~/.substance-painter-mcp/assets` | Download cache for asset tools |
 | `SP_MCP_LIBRARY_DIRS` | | Extra folders (os.pathsep-separated) searched as your own library |
 | `SP_MCP_PAINTER_LIBRARY` | `<Documents>/Adobe/Adobe Substance 3D Painter/assets` | Painter's user library, if it is somewhere else |
@@ -249,7 +306,7 @@ The bridge binds to loopback only. It executes arbitrary Python inside Painter b
 | Tool | Purpose |
 | -- | -- |
 | `painter_status` | Reachability and version check |
-| `painter_project_info` / `painter_create_project` / `painter_open_project` / `painter_save_project` | Project lifecycle |
+| `painter_project_info` / `painter_create_project` / `painter_open_project` / `painter_save_project` | Project lifecycle; creation takes Painter's settings (normal format, tangent space, UDIM, auto-unwrap, USD / glTF options) |
 | `painter_search_resources` | Find smart materials, generators, masks, export presets |
 | `painter_get_baking_parameters` / `painter_set_baking_parameters` | Inspect and set bake settings, including high-poly path and cage distance |
 | `painter_bake` / `painter_baking_status` | Bake mesh maps (async, with optional wait) |
@@ -262,6 +319,9 @@ The bridge binds to loopback only. It executes arbitrary Python inside Painter b
 | `painter_get_parameters` / `painter_set_parameters` / `painter_apply_preset` | **Tune generators** — the look-dev loop |
 | `painter_list_export_presets` / `painter_export_textures` | Export maps |
 | `painter_export_engine` | Packed export for Unreal, Unity URP / HDRP, Godot or glTF, with the written files verified |
+| `painter_export` | Export every texture set with a profile (metal-rough, spec-gloss, engines), any Painter preset or your own maps; size, format, bit depth, padding, dilation, UDIM tiles; files checked |
+| `painter_export_presets` | List and show export presets; save your own as a Painter `.spexp` on the shelf, verified with Painter's reader |
+| `painter_export_mesh` | Mesh export to FBX, OBJ, glTF / GLB (textures wired in), USD, DAE or PLY |
 | `painter_batch` | Several ops in one round trip, one undo step, one texture recompute; all or nothing, with a dry run that reports what would change |
 | `painter_bake_preflight` | Catch bake settings and UV problems that waste a bake |
 | `painter_texture_sets` / `painter_set_channel` / `painter_set_resolution` | Inspect and change texture sets and channels |
@@ -279,7 +339,7 @@ The bridge binds to loopback only. It executes arbitrary Python inside Painter b
 | `painter_viewport_settings` | Painter's Display Settings by the labels it shows: environment exposure, rotation, blur, opacity, shadows, camera, every post effect and its sliders, TAA, SSS; switch the renderer to Iray or back and set its samples and time. Effects are switched on before their sliders; values Painter clamps are reported |
 | `painter_symmetry` | Paint-tool symmetry: on / off, mirror or radial, axis, plane offset, radial count and angle span, flip U / V, display options (plane, intersection, ...); for a fill layer its own symmetry through the API. Without settings, reads them |
 | `painter_selection` | What is selected (texture set, layers and effects, content / mask / geometry mask / properties, active tool, painting symmetry) or select them |
-| `painter_project_file` | Backup copy, template, mesh export, mesh reload, notes stored in the .spp |
+| `painter_project_file` | Backup copy, template, mesh export, mesh reload (with auto-unwrap and USD options), notes stored in the .spp |
 | `painter_assets` | Shelves, outdated resources, save smart materials / masks, import to a shelf |
 | `painter_texture_set_tools` | Active texture set, per-UDIM-tile resolution, external mesh maps |
 | `painter_bake_sets` | Bake several texture sets in a row, with linked settings |
