@@ -1672,6 +1672,9 @@ def painter_surface_build(document_json: str | dict[str, Any], group: str = "Cla
     "facing" is painted as a bitmap instead when Painter's baked world-space normals turn out
     faceted (checked once by a small read-back; reported under "notes"). Force either way
     with "bitmap_terms": ["facing"] or "native_terms": ["facing"] in the document.
+    "cavity", "ao" and "dirt" are likewise painted as bitmaps from the engine's own occlusion
+    when Painter's baked ambient occlusion jumps across UV seams (more than 1 % of seam edges);
+    "native_terms": ["cavity", "ao", "dirt"] keeps Painter's generators.
     """
     try:
         doc = _json_arg(document_json, "document_json")

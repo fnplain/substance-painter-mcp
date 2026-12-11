@@ -202,7 +202,7 @@ class Session:
         d = np.asarray(r["per_edge"]["edge_diff"]) if isinstance(r.get("per_edge"), dict) else np.asarray(r["edge_diff"])
         share = float((d > 0.12).mean()) if len(d) else 0.0
         out = {"seam_edges": int(len(d)), "breaks": int((d > 0.12).sum()), "share": round(share, 3),
-               "agrees": bool(share <= 0.05)}
+               "agrees": bool(share <= 0.01)}
         if not out["agrees"]:
             out["meaning"] = ("the baked map jumps across UV seams: masks that read it are painted from the "
                               "engine's own seam-continuous occlusion instead of Painter's generator")
@@ -695,14 +695,15 @@ def compile_native(session: Session, doc: dict, scene: dict, out_dir: str | None
         notes.append({"facing": "painted as a bitmap", "why": "Painter's baked world-space normals differ from the "
                       "smooth surface", "measured": bad})
     bad = {k: v for k, v in session.baked_health.get("ambient_occlusion", {}).items() if not v["agrees"]}
-    if bad and not avoid & {"cavity", "ao", "dirt"}:
-        # Not switched automatically: tried live on the F.3, the engine's 32-direction occlusion
-        # removes the seam jumps (10 to 0 strong breaks) but terraces and loses Painter's grunge,
-        # which looks worse than the faint jumps. It is the caller's choice until that improves.
-        notes.append({"warning": "Painter's baked ambient occlusion jumps across UV seams; dirt, cavity and ao "
-                      "generators carry those jumps", "measured": bad,
-                      "option": 'add "bitmap_terms": ["cavity", "ao", "dirt"] to paint them from the engine\'s '
-                                "seam-continuous occlusion (coarser), or rebake ambient occlusion in Painter"})
+    if bad and not set(doc.get("native_terms") or []) & {"cavity", "ao", "dirt"}:
+        # Painter's generators carry every seam jump of the bake into the paint. Measured on the
+        # F.3: cavity 181 seam breaks from the bake against 13 from the engine's occlusion, dirt
+        # 65 against 8. {"native_terms": ["cavity", "ao", "dirt"]} keeps Painter's generators.
+        avoid |= {"cavity", "ao", "dirt"}
+        notes.append({"cavity, ao, dirt": "painted as bitmaps from the engine's seam-continuous occlusion",
+                      "why": "Painter's baked ambient occlusion jumps across UV seams", "measured": bad,
+                      "option": 'add "native_terms": ["cavity", "ao", "dirt"] to keep Painter\'s generators, '
+                                "or rebake ambient occlusion in Painter"})
     for L in doc.get("layers", []):
         L = dict(L)
         L["mask"] = session._resolve(L.get("mask", "all"))
