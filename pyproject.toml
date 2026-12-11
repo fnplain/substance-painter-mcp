@@ -9,7 +9,7 @@ description = "MCP server for driving Adobe Substance 3D Painter conversationall
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
-authors = [{ name = "Jiahua Wang" }]
+authors = [{ name = "Jiahua Wang" }, { name = "fnplain" }]
 keywords = ["mcp", "substance-painter", "texturing", "pbr", "3d"]
 
 dependencies = [
