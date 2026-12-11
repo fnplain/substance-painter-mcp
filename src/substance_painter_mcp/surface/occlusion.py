@@ -39,7 +39,7 @@ def ambient_occlusion(mesh: Mesh, atlases: dict[str, Atlas], directions: int = 1
     with _AO_LOCK:          # texture sets compile in parallel threads: bake once, share
         if all(key in a.cache for a in atlases.values()):
             return {k: a.cache[key] for k, a in atlases.items()}
-        name = f"ao2_{directions}_{px}_{bias_px:g}_{smooth or 0:g}"
+        name = f"ao3_{directions}_{px}_{bias_px:g}_{smooth or 0:g}"
         disk = {k: a.aux_load(name) for k, a in atlases.items()}      # 6 s on the jet, once per mesh
         if all(v is not None for v in disk.values()):
             for k, a in atlases.items():
@@ -52,6 +52,7 @@ def ambient_occlusion(mesh: Mesh, atlases: dict[str, Atlas], directions: int = 1
             raw = _bake(mesh, atlases, directions, px, bias_px, sub=sub)
             tex = float(np.median([a.tex_med for a in atlases.values()]))
             out = smooth_surface(atlases, raw, smooth * tex, sub=sub)
+            out = {k: despeckle(atlases[k], out[k]) for k in atlases}
         else:
             out = _bake(mesh, atlases, directions, px, bias_px)
         for k, a in atlases.items():
@@ -72,12 +73,13 @@ def broad_occlusion(mesh: Mesh, atlases: dict[str, Atlas], radius: float = 16.0)
     with _AO_LOCK:
         if all(key in a.cache for a in atlases.values()):
             return {k: a.cache[key] for k, a in atlases.items()}
-        name = f"aobroad_{radius:g}"
+        name = f"aobroad3_{radius:g}"
         disk = {k: a.aux_load(name) for k, a in atlases.items()}
         if any(v is None for v in disk.values()):
             tex = float(np.median([a.tex_med for a in atlases.values()]))
             sub = {k: np.arange(0, a.N, 4) for k, a in atlases.items()}
             disk = smooth_surface(atlases, {k: ao[k][sub[k]] for k in atlases}, radius * tex, sub=sub)
+            disk = {k: despeckle(atlases[k], disk[k]) for k in atlases}
             for k, a in atlases.items():
                 a.aux_save(name, disk[k])
         for k, a in atlases.items():
@@ -184,11 +186,41 @@ def _bake(mesh, atlases, directions, px, bias_px, max_dist=None, sub=None):
     return {k: (vis[k] / np.maximum(wsum[k], 1e-9)).astype(np.float32) for k in atlases}
 
 
+def despeckle(at: Atlas, v: np.ndarray) -> np.ndarray:
+    """Clamp each texel to the range of its 8 image neighbours, where all 8 lie inside the
+    island and on the surface next to it (within 3 texels in 3D). A smooth field can have no
+    isolated single-texel extremes; the few left by seed pooling at hard creases and tiny
+    triangles would become pinholes once dirt multiplies the occlusion. Island borders and
+    stacked UVs are left alone, so this cannot create seams."""
+    from scipy import ndimage
+
+    img = at.image(v, fill=np.nan)
+    ok = np.isfinite(img)
+    pos = at.pos
+    near = ok.copy()
+    lim = 3.0 * np.where(np.isfinite(at.texel), at.texel, 0)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dy or dx:
+                sh = np.roll(np.roll(pos, dy, 0), dx, 1)
+                d = np.linalg.norm(np.nan_to_num(sh - pos, nan=1e30), axis=2)
+                near &= np.roll(np.roll(ok, dy, 0), dx, 1) & (d <= lim)
+    near[[0, -1], :] = False
+    near[:, [0, -1]] = False
+    fp = np.ones((3, 3), bool)
+    fp[1, 1] = False
+    z = np.where(ok, img, 0)
+    hi = ndimage.maximum_filter(np.where(ok, img, -np.inf), footprint=fp, mode="nearest")
+    lo = ndimage.minimum_filter(np.where(ok, img, np.inf), footprint=fp, mode="nearest")
+    out = np.where(near, np.clip(z, lo, hi), z)
+    return out.reshape(-1)[at.vflat].astype(np.float32)
+
+
 def smooth_surface(atlases: dict[str, Atlas], vals: dict[str, np.ndarray], radius: float,
                    sub: dict[str, np.ndarray] | None = None) -> dict[str, np.ndarray]:
     """Gaussian smoothing of per-texel values over the surface in world space.
 
-    Texels are pooled into seeds (voxel of radius/2 x normal octant), and every texel takes
+    Texels are pooled into seeds (voxel of 0.75 radius x normal octant), and every texel takes
     the Gaussian-weighted mean of its nearest seeds whose normals agree with its own. Being
     world-space and pooled across texture sets, it is seam-free by construction; the normal
     gate keeps the two skins of thin shells (wing trailing edges) apart. With ``sub``,
@@ -206,7 +238,7 @@ def smooth_surface(atlases: dict[str, Atlas], vals: dict[str, np.ndarray], radiu
     fallback = np.ones(len(P))          # texels with no agreeing seed nearby: own value, else open
     fallback[src] = A
     Ps, Ns = P[src], N[src]
-    vox = np.floor((Ps - Ps.min(0)) / (radius / 2)).astype(np.int64)
+    vox = np.floor((Ps - Ps.min(0)) / (radius * 0.75)).astype(np.int64)
     m = vox.max(0) + 1
     octant = (Ns[:, 0] > 0) * 1 + (Ns[:, 1] > 0) * 2 + (Ns[:, 2] > 0) * 4
     key = ((vox[:, 0] * m[1] + vox[:, 1]) * m[2] + vox[:, 2]) * 8 + octant
@@ -220,12 +252,18 @@ def smooth_surface(atlases: dict[str, Atlas], vals: dict[str, np.ndarray], radiu
     SN = SN.astype(np.float32)
     tree = cKDTree(SP, balanced_tree=False, compact_nodes=False)
     out = np.empty(len(P), np.float32)
-    step = 1 << 20
+    cut = 1.6 * radius
+    floor = float(np.exp(-0.5 * 1.6 ** 2))
+    step = 1 << 19
     for b in range(0, len(P), step):
-        d, j = tree.query(P[b:b + step], k=12, distance_upper_bound=radius * 2, workers=-1)
+        # the Gaussian is tapered to exactly 0 at ``cut``, and k leaves room for every seed
+        # within it (about 14 per surface sheet): a hard k-nearest cut-off would switch seeds
+        # between neighbouring texels and leave single-texel steps (pinholes once dirt
+        # multiplies the occlusion)
+        d, j = tree.query(P[b:b + step], k=40, distance_upper_bound=cut, workers=-1)
         ok = np.isfinite(d)
         j = np.where(ok, j, 0)
-        g = np.exp(-0.5 * (np.where(ok, d, 0) / radius) ** 2) * ok
+        g = np.maximum(np.exp(-0.5 * (np.where(ok, d, cut) / radius) ** 2) - floor, 0) * ok
         nd = np.einsum("mkc,mc->mk", SN[j], N[b:b + step])
         w = g * np.clip(nd, 0, 1) ** 4 * np.sqrt(cnt[j])
         ws = w.sum(1)
