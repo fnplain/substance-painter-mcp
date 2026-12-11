@@ -36,6 +36,8 @@ Painter's real textures. `scripts/anomaly_bench.py` runs a standard document on 
 | Q19 | Old seam check: 38 "breaks" on clean thin lines | inset samples 0.5 texel apart on a steep line | slope allowance + on-edge reading; sub-1.5-texel triangles unresolved | `test_regressions::test_checker_finds_seeded_defect[seam_break]` | fixed |
 | Q20 | Overlapping UV islands: asymmetric paint on every copy; overlap under-reported | stacked UVs; bridge subsampled 4000 points | engine counts every texel (`Atlas.overlap_report`), checker skips stacked texels | `test_surface_general::test_stacked_uvs_are_reported` | engine fixed; bridge report still subsamples |
 | Q21 | Tolerances broke small models (7 cm model welded to a few points) | absolute tolerances | all tolerances relative to the mesh diagonal | `test_surface_general::test_line_across_seam_any_scale[0.001]`; bench meshes from 2 cm to 30 m | fixed |
+| Q22 | Cavity mask banded: 92 levels, a step every 1.1 % (jet native12, 227k texels flagged) | Painter's 8-bit AO bake stretched 2.86x by cavity contrast | `service.dequantize`: an in-island blur of 8-bit scalar bakes, clipped to half a code step (still rounds to the export) | `test_eight_bit_bake_is_dequantized_before_stretching`; jet cavity banding 227,692 → 0 | fixed |
+| Q23 | A new bake could get an older bake's masks after a restart | `baked_stamp` was a read-back counter, part of the disk cache key | stamp is a digest of the baked data | `test_new_bake_is_not_served_a_cached_mask` | fixed |
 
 ## Painter integration
 
