@@ -326,13 +326,16 @@ def project_file(params: dict[str, Any]) -> dict[str, Any]:
 @op("project.metadata")
 def project_metadata(params: dict[str, Any]) -> dict[str, Any]:
     """Key/value notes saved inside the .spp (``context``, default "claude"): ``set``
-    {key: value} and/or read ``keys`` (default all)."""
+    {key: value} and/or read ``keys`` (default all; ``list_only`` returns just the key names,
+    for contexts holding large values)."""
     _require_project()
     md = project.Metadata(str(params.get("context") or "claude"))
     for k, v in (params.get("set") or {}).items():
         md.set(str(k), v)
+    if params.get("list_only"):
+        return {"keys": list(md.list())}
     keys = params.get("keys") or list(md.list())
-    return {"metadata": {k: md.get(k) for k in keys}}
+    return {"metadata": {k: md.get(k) for k in keys if k in md.list()}}
 
 
 # ---------------------------------------------------------------------------

@@ -1597,6 +1597,72 @@ def painter_surface_reference_lines(ref_id: str, threshold: float = 0.25, width_
     return out
 
 
+def _save_surface_document(kind: str, doc: dict | None, base_dir: str = ".") -> dict:
+    """Merge ``doc`` into the layer document kept in the project's metadata (saved with the
+    .spp), so its layers can be read back and edited after a restart."""
+    from .surface import saved as SV
+
+    if not doc:
+        return {"saved": False, "why": "nothing compiled"}
+    try:
+        new, files = SV.storable(doc, base_dir)
+        key = f"{kind}_document"
+        got, err = _call_raw("project.metadata", {"context": SV.CONTEXT, "list_only": True}, timeout=60)
+        if got is None:
+            return {"saved": False, "why": json.loads(err).get("error", err) if err else "no project"}
+        have = set(got.get("keys") or [])
+        old = None
+        if key in have:
+            cur, _ = _call_raw("project.metadata", {"context": SV.CONTEXT, "keys": [key]}, timeout=60)
+            txt = ((cur or {}).get("metadata") or {}).get(key)
+            old = json.loads(txt) if isinstance(txt, str) else None
+        merged = SV.merge(old, new)
+        put = {key: SV.dumps(merged)}
+        put.update({SV.FILE_PREFIX + k: SV.pack_file(v) for k, v in files.items() if SV.FILE_PREFIX + k not in have})
+        res, err = _call_raw("project.metadata", {"context": SV.CONTEXT, "set": put, "list_only": True}, timeout=120)
+        if res is None:
+            return {"saved": False, "why": err}
+        return {"saved": True, "layers": len(merged.get("layers", [])), "files_added": len(put) - 1,
+                "note": "kept in the project; painter_surface_document reads it back (save the project to keep it)"}
+    except Exception as exc:  # noqa: BLE001
+        return {"saved": False, "why": str(exc)}
+
+
+@mcp.tool()
+def painter_surface_document(kind: str = "paint") -> str:
+    """READ BACK the layer document kept in the open project, to edit and re-send it.
+
+    Every painter_surface_paint (kind="paint") and painter_surface_build (kind="build") call
+    merges its layers into a document saved in the project's metadata, so lines, text, decals
+    and wear settings stay editable after the MCP server or Painter restarts (save the
+    project). Lines once drawn on views come back as their 3D chains; files the document
+    used (chains JSON, decal images) are restored to disk and the paths point at them.
+    Edit a layer and send the document (or just that layer) to the same tool again."""
+    from .surface import saved as SV
+
+    key = f"{kind}_document"
+    got, err = _call_raw("project.metadata", {"context": SV.CONTEXT, "keys": [key]}, timeout=120)
+    if got is None:
+        return err
+    txt = (got.get("metadata") or {}).get(key)
+    if not isinstance(txt, str):
+        ks, _ = _call_raw("project.metadata", {"context": SV.CONTEXT, "list_only": True}, timeout=60)
+        kinds = sorted(k[: -len("_document")] for k in (ks or {}).get("keys", []) if k.endswith("_document"))
+        return json.dumps({"error": f"no saved {kind} document in this project", "saved_kinds": kinds})
+    doc = json.loads(txt)
+    need = sorted(SV.referenced(doc))
+    files = {}
+    if need:
+        fs, _ = _call_raw("project.metadata", {"context": SV.CONTEXT, "keys": [SV.FILE_PREFIX + k for k in need]},
+                          timeout=120)
+        files = {k[len(SV.FILE_PREFIX):]: v for k, v in ((fs or {}).get("metadata") or {}).items()}
+    doc, missing = SV.restore(doc, files)
+    out = {"document": doc, "layers": [L.get("name") for L in doc.get("layers", [])]}
+    if missing:
+        out["missing_files"] = missing
+    return json.dumps(out, default=str)
+
+
 @mcp.tool()
 def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = True,
                           preview_view: str | None = "three_quarter_front") -> list:
@@ -1605,7 +1671,8 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
     document: {"layers": [{"name", "fill": {"basecolor": "#rrggbb", "roughness": 0.5,
     "metallic": 0, "height": ..}, "opacity": 1, "texture_sets": [optional filter],
     "mask": <expression>}, ...]}, bottom layer first. Re-sending a layer with the
-    same name updates it in place. Optional document keys: "mask_bits": 8|16|"auto"
+    same name updates it in place; the document is kept in the project (painter_surface_document
+    reads it back after a restart). Optional document keys: "mask_bits": 8|16|"auto"
     (soft masks are 16-bit by default), "expect_symmetry": true.
 
     Every call also self-checks each layer: parts it lands on (catch overspill), anomalies
@@ -1669,6 +1736,8 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
         else:
             S.remember(applied, res)
             summary["painter"] = applied
+            summary["kept_in_project"] = _save_surface_document(
+                "paint", getattr(S, "last_doc", None), getattr(S, "last_base_dir", "."))
     out: list = [json.dumps(summary, indent=2, default=str)]
     if preview_view:
         try:
@@ -1728,7 +1797,8 @@ def painter_surface_build(document_json: str | dict[str, Any], group: str = "Cla
     built, err = _call_raw("surface.build_native", plan, timeout=600)
     if built is None:
         return err
-    out = {"plan_seconds": plan["seconds"], "painter": built}
+    out = {"plan_seconds": plan["seconds"], "painter": built,
+           "kept_in_project": _save_surface_document("build", getattr(S, "last_native_doc", None))}
     for k in ("notes", "self_check"):
         if plan.get(k):
             out[k] = plan[k]

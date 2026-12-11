@@ -525,6 +525,7 @@ class Session:
         doc = copy.deepcopy(doc)
         for L in doc.get("layers", []):
             L["mask"] = self._resolve(L.get("mask", "all"))
+        self.last_doc, self.last_base_dir = doc, base_dir     # resolved: what the project keeps
         out_dir = out_dir or os.path.join(tempfile.gettempdir(), "substance_painter_mcp_surface",
                                           f"doc_{int(time.time() * 1000)}")
         comp = C.Compiler(self.mesh, self.atlases, base_dir=base_dir, mask_cache=self.mask_cache,
@@ -704,9 +705,12 @@ def compile_native(session: Session, doc: dict, scene: dict, out_dir: str | None
                       "why": "Painter's baked ambient occlusion jumps across UV seams", "measured": bad,
                       "option": 'add "native_terms": ["cavity", "ao", "dirt"] to keep Painter\'s generators, '
                                 "or rebake ambient occlusion in Painter"})
+    resolved = []
+    session.last_native_doc = {**doc, "layers": resolved}     # what the project keeps
     for L in doc.get("layers", []):
         L = dict(L)
         L["mask"] = session._resolve(L.get("mask", "all"))
+        resolved.append(dict(L))
         plan, residual = N.plan_layer(L, frame, meshes, avoid)
         if residual is not None:
             sub = {"name": L["name"], "mask": residual}
