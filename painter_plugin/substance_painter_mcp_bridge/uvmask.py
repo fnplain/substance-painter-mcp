@@ -283,7 +283,7 @@ def save(img, name: str, directory: str | None = None) -> str:
     return path
 
 
-def overlap_report(idx: MeshIndex, items: list[dict], material: str, max_samples: int = 4000) -> dict:
+def overlap_report(idx: MeshIndex, items: list[dict], material: str, max_samples: int = 200000) -> dict:
     """Parts that share UV space with the drawn items (overlapping UVs).
 
     Paint in a texture shows on every surface mapped to that texel, so
@@ -301,6 +301,13 @@ def overlap_report(idx: MeshIndex, items: list[dict], material: str, max_samples
         uvs = it["uv"] if it["kind"] in ("line", "poly") else [it["uv"]]
         for uv in uvs:
             pts.append((uv, own, idx.groups[it["tri"]] if it.get("tri", -1) >= 0 else ""))
+    # every drawn point used to be subsampled to 4000, which missed small overlaps (Q20):
+    # points on the same 1/4096 UV cell and island are one test, so keep one of each and
+    # subsample only past ``max_samples`` distinct cells
+    uniq = {}
+    for (u, v), own, own_part in pts:
+        uniq.setdefault((math.floor(u * 4096), math.floor(v * 4096), own), ((u, v), own, own_part))
+    pts = list(uniq.values())
     if len(pts) > max_samples:
         step = len(pts) / max_samples
         pts = [pts[int(i * step)] for i in range(max_samples)]

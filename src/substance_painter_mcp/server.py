@@ -486,7 +486,9 @@ def painter_import_resource(
     Args:
         file_path: File to import.
         usage: e.g. TEXTURE, ALPHA, ENVIRONMENT, SMART_MATERIAL.
-        name: Override the resource name (defaults to the file name).
+        name: Override the resource name (defaults to the file name). A millisecond suffix
+            is added, since re-importing under a name the project holds leaves layers
+            that use it on a spinner; the result carries the final name and URL.
     """
     params: dict[str, Any] = {"file_path": file_path, "usage": usage}
     if name:
