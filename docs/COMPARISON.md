@@ -31,8 +31,8 @@ masks from a description; they hand the model Painter's raw calls.
 | Layers, fills, effects, masks, geometry masks, instances | ✓ live | ✓ | ~ |
 | Move / copy layers (Painter's API has no call for it) | ✓ live, via recipes | ? | ✗ |
 | Stack recipes: capture to JSON, rebuild anywhere, saved library | ✓ live | ~ record / replay | ✗ |
-| Record tool calls as a named workflow (or save the last few), replay with variables, dry run, trial run that undoes itself, rollback on error, nested workflows, per-texture-set loops | ✓ offline | ✓ record / replay (`save_workflow`); dry run, trial and rollback not stated | ✗ |
-| Command-line client: any tool, op or workflow from a terminal or script, with exit codes | ✓ offline (`painter-cli`) | ✓ (`painter-cli`) | ✗ |
+| Record tool calls as a named workflow (or save the last few), replay with variables, dry run, trial run that undoes itself, rollback on error, nested workflows, per-texture-set loops | ✓ live | ✓ record / replay (`save_workflow`); dry run, trial and rollback not stated | ✗ |
+| Command-line client: any tool, op or workflow from a terminal or script, with exit codes | ✓ live (`painter-cli`) | ✓ (`painter-cli`) | ✗ |
 | Read back what Painter computed and compare with the plan | ✓ live | ✗ | ~ capture only |
 | Works with Painter minimised or behind other windows (Windows) | ✓ live | ✓ (no window needed) | ? |
 | One undo step per call, undo / redo, batch with dry run and rollback | ✓ live | ✓ | ~ (vvvssfffg) |
@@ -111,9 +111,6 @@ masks from a description; they hand the model Painter's raw calls.
   API answers; the API shapes were checked live in a browser.
 
 * Bake queue, bake linking across sets, mesh reload.
-* Workflows and `painter-cli`: recording, replay, dry run, trial and rollback are covered by
-  the test suite against a fake Painter with an undo history; Painter's real history
-  (`history.list` / `history.undo`) and a live bridge are still to be checked.
 * Offline previews of edge wear and dirt only approximate Painter's generators; use
   `painter_surface_build` and a read-back for the exact result.
 * Lines traced automatically from a reference are topologically clean but only as accurate

@@ -3,8 +3,15 @@
 Record what was done in Painter as a named workflow, replay it on another texture set or
 project, and run any tool, bridge op or workflow from a terminal with `painter-cli`.
 
-Checked **offline** only (the test suite's fake Painter, with a stand-in undo history).
-Live checks in Painter 12.2 are still to come.
+Checked **live** in Painter 12.2: a recording replayed on another texture set (an existing
+layer found by its path there), a dry run, a trial run that left the history index and the
+layer stacks exactly as before, a failing run rolled back, and `painter-cli` against the
+running bridge (and exit status 3 with Painter closed). Also covered by the test suite.
+
+Rollback and trial go by Painter's undo index, not the number of history entries: after an
+undo Painter keeps the undone entries for redo, so the count stays higher than the index.
+One call can be more than one history entry (setting opacity on every channel is two), so
+`undo_steps` can be higher than the number of steps.
 
 ## Recording
 
