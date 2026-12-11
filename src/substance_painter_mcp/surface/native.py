@@ -48,7 +48,10 @@ def _facing_params(a):
     lo, hi = float(a.get("lo", 0.0)), float(a.get("hi", 1.0))
     xl, xh = (lo + 1) / 2, (hi + 1) / 2
     names = ("rightleft", "topbottom", "frontback")
-    p = {"ws_balance": float(np.clip(1.0 - (xl + xh) / 2, 0, 1)),
+    # Balance is where the mask crosses 0.5 along (n.dir + 1) / 2: measured live 2026-12-11,
+    # balance 0.08 covered 88 % of a fuselage facing up, 0.49 covered 55 % (more balance,
+    # less coverage). The earlier 1 - centre mapping put the mask on the wrong faces.
+    p = {"ws_balance": float(np.clip((xl + xh) / 2, 0, 1)),
          "ws_contrast": float(np.clip(1.0 - (xh - xl), 0, 1))}
     for i, n in enumerate(names):
         p[f"ws_direction_{n}_opacity"] = float(abs(d[i]))

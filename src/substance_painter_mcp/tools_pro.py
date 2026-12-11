@@ -616,6 +616,11 @@ def painter_add_wear(kind: str, parts: str | list[str] | None = None,
                 else _json_arg(height_json, "height_json")
         o["texture_sets"] = _names(texture_sets, "texture_sets")
         o["group"] = group
+        if o.get("height"):
+            scene, err = _call_raw("surface.scene", {}, timeout=60)
+            if scene is None:
+                return err
+            o["scene"] = scene  # the height cut is placed in the scene's position-map units
         plan = wear.plan(kind, o)
     except Exception as exc:  # noqa: BLE001
         return _err(exc)

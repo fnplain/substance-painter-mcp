@@ -115,7 +115,23 @@ def test_facing_direction_and_amount():
     down = wear.facing_effect("down", 0.5)["parameters"]
     assert down["ws_direction_topbottom_invert"] == 1
     # more amount -> lower balance threshold region reaches further round the side
-    assert wear.facing_effect("up", 0.9)["parameters"]["ws_balance"] > up["ws_balance"]
+    # balance is the cut along (n.up + 1) / 2: more amount, lower cut, more faces covered
+    assert wear.facing_effect("up", 0.9)["parameters"]["ws_balance"] < up["ws_balance"]
+
+
+def test_inverted_cavity_amount_runs_the_right_way():
+    k = wear.plan("grime", {"amount": 0.8})["mask"][0]["knobs"]["amount"]
+    assert k["value"] == pytest.approx(0.2)
+
+
+def test_height_cut_in_position_map_units():
+    # flat model: y from -1 to 1 inside a bounding sphere of radius 10 centred at 0
+    scene = {"center": [0, 0, 0], "radius": 10.0, "minimum": [-10, -1, -3], "maximum": [10, 1, 3]}
+    bottom = wear.height_effect({"from": "bottom", "amount": 0.25}, scene)["parameters"]
+    top = wear.height_effect({"from": "top", "amount": 0.25}, scene)["parameters"]
+    assert bottom["position_balance"] == pytest.approx((-0.5) / 20 + 0.5)
+    assert top["position_balance"] == pytest.approx(0.5 / 20 + 0.5)
+    assert bottom["position_invert"] == 1 and top["position_invert"] == 0
 
 
 # --------------------------------------------------------------------------- the op
@@ -162,12 +178,12 @@ def test_dust_is_facing_times_breakup_and_exclude_parts(P):
 def test_grime_inverts_occlusion_and_rust_height(P):
     out = run(P, "grime", amount=0.6)
     v = params_of(P, out["layers"][0]["mask_effects"][0]["uid"])
-    assert v["global_invert"] == 1 and v["global_balance"] == 0.6
+    assert v["global_invert"] == 1 and v["global_balance"] == pytest.approx(0.4)
     out = run(P, "rust", drips=0.7, height={"from": "bottom", "amount": 0.25})
     effs = out["layers"][0]["mask_effects"]
     assert params_of(P, effs[0]["uid"])["Drips_Intensity"] == 0.7
     pos = params_of(P, effs[1]["uid"])
-    assert pos["position_invert"] == 1 and pos["position_balance"] == 0.25
+    assert pos["position_invert"] == 1 and pos["position_balance"] == pytest.approx(0.25)
 
 
 def test_knob_a_preset_has_no_slider_for_is_refused():
