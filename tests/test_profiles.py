@@ -19,7 +19,10 @@ def test_profile_names_are_real_tools():
 
 
 def test_core_profile_removes_the_rest():
-    from mcp.server.fastmcp import FastMCP
+    try:
+        from mcp.server.fastmcp import FastMCP
+    except ModuleNotFoundError:             # mcp 2.x renamed FastMCP to MCPServer
+        from mcp.server.mcpserver import MCPServer as FastMCP
 
     m = FastMCP("t")
     for n in ("painter_status", "painter_draw", "painter_pick"):
