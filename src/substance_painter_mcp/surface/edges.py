@@ -105,3 +105,24 @@ def feature_edges(mesh: Mesh, min_angle: float = 30.0, kind: str = "convex", par
             nb = mesh.F_normal[f0[i]]
             out.append({"points": [rep[et["a"][i]], rep[et["b"][i]]], "normals": [nb, nb], "boundary": True})
     return out
+
+
+def drop_short_chains(polylines, min_length: float, tol: float | None = None):
+    """Drop feature edges that belong to connected edge chains shorter than ``min_length``
+    in total (the short concave rims of bumps, fasteners and other small details)."""
+    if not polylines or min_length <= 0:
+        return polylines
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    P = np.array([[e["points"][0], e["points"][-1]] for e in polylines], np.float64)
+    L = np.linalg.norm(P[:, 1] - P[:, 0], axis=1)
+    tol = tol or max(float(np.median(L)) * 1e-3, 1e-6)
+    _, vid = np.unique(np.round(P.reshape(-1, 3) / tol).astype(np.int64), axis=0, return_inverse=True)
+    vid = vid.reshape(-1, 2)
+    n = int(vid.max()) + 1
+    g = coo_matrix((np.ones(len(vid)), (vid[:, 0], vid[:, 1])), shape=(n, n))
+    _, lab = connected_components(g, directed=False)
+    comp = lab[vid[:, 0]]
+    total = np.bincount(comp, L)
+    return [e for e, c in zip(polylines, comp) if total[c] >= min_length]
