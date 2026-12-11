@@ -178,13 +178,16 @@ def test_paint_layers_count_for_every_channel(P):
     ]
 
 
-def test_layers_are_checked_before_any_is_changed(P):
+def test_a_gone_or_unsuitable_layer_is_skipped_and_reported(P):
     good = P.call("layers.insert_fill", name="Good")["uid"]
     masked = P.call("layers.insert_fill", name="Masked")["uid"]
     eff = P.call("effects.insert", kind="levels", uid=masked, stack="mask")["inserted"][0]["uid"]
-    with pytest.raises(P.OpError, match="mask stack"):
-        P.call("channels.layer", uids=[good, eff], hide="all")
-    assert P.call("channels.layer")["layers_with_hidden_channels"] == []
+    out = P.call("channels.layer", uids=[good, eff, 999999], hide=["roughness"])
+    assert [r["uid"] for r in out["layers"]] == [good]
+    assert [s["uid"] for s in out["skipped"]] == [eff, 999999]
+    assert "mask stack" in out["skipped"][0]["reason"]
+    with pytest.raises(P.OpError, match="mask stack"):  # nothing left to change
+        P.call("channels.layer", uids=[eff], hide="all")
 
 
 def test_memory_of_another_layer_under_the_same_uid_is_not_used(P):
@@ -261,7 +264,10 @@ def test_view_index_reads_sections_and_aliases(P):
 
 
 class Combo:
-    def __init__(self, items, follows=True, visible=True, name=""):
+    """The view menu. Like the live viewer, a view it applies shows in every twin menu;
+    ``refuse``: entries the viewer does not apply (the menu alone changes)."""
+
+    def __init__(self, items, follows=True, visible=True, name="", twins=(), refuse=()):
         self.items, self.idx, self.follows, self.visible, self.name = (
             list(items),
             1,
@@ -269,11 +275,15 @@ class Combo:
             visible,
             name,
         )
+        self.twins, self.refuse = list(twins), set(refuse)
         outer = self
 
         class Sig:
             def emit(self, i):
                 outer.emitted = i
+                if i not in outer.refuse:
+                    for t in outer.twins:
+                        t.idx = i
 
         self.activated = Sig()
 
@@ -310,15 +320,16 @@ class StepAction:
         c = self.combo
         nxt = [i for i in self.entries if i > c.idx]
         c.idx = nxt[0] if nxt else self.entries[0]
+        for t in c.twins:
+            t.idx = c.idx
 
 
 def test_channel_view_by_menu_and_by_shortcut(P, monkeypatch):
     from substance_painter_mcp_bridge import setops
 
-    combo = Combo(LIVE_ITEMS)
-    monkeypatch.setattr(
-        setops, "_view_widgets", lambda: (combo, [Combo(LIVE_ITEMS, visible=False)], {})
-    )
+    twin = Combo(LIVE_ITEMS, visible=False)
+    combo = Combo(LIVE_ITEMS, twins=[twin])
+    monkeypatch.setattr(setops, "_view_widgets", lambda: (combo, [twin], {}))
     out = P.call("display.channel_view", view="roughness")
     assert out["view"] == "Roughness" and out["switched_by"] == "menu" and combo.emitted == 5
     assert out["choices"]["mesh"] == ["Normal", "World space normal"]
@@ -344,6 +355,14 @@ def test_channel_view_by_menu_and_by_shortcut(P, monkeypatch):
     with pytest.raises(P.OpError, match="did not switch the view to 'Lighting'"):
         P.call("display.channel_view", view="lighting")
     assert stuck.currentText() == "Roughness"
+    # live 12.2: the menu showed Lighting but the viewer kept Material (its twin menus too)
+    twin = Combo(LIVE_ITEMS, visible=False)
+    menu = Combo(LIVE_ITEMS, twins=[twin], refuse={0})
+    monkeypatch.setattr(setops, "_view_widgets", lambda: (menu, [twin], {}))
+    with pytest.raises(P.OpError, match="other view menus \\['Material'\\]"):
+        P.call("display.channel_view", view="lighting")
+    assert menu.currentText() == "Material" and twin.currentText() == "Material"
+    assert P.call("display.channel_view", view="height")["other_views"] == ["Height"]
     with pytest.raises(P.OpError, match="No view 'sparkle'"):
         P.call("display.channel_view", view="sparkle")
     monkeypatch.setattr(setops, "_view_widgets", lambda: (None, [], {}))

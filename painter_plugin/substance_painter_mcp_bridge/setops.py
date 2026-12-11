@@ -397,8 +397,9 @@ def channels_layer(params: dict[str, Any]) -> dict[str, Any]:
     {channel: blending mode} to choose the mode; ``solo``: one channel stays, the layer's others
     are hidden. A hidden channel's blending is Disable, as in Painter's layer stack; the mode it
     had is remembered in the project (metadata "claude", with the layer's set and name) so
-    ``show`` restores it, else Painter's default for a new layer. With no uids: every layer
-    that has hidden channels (``texture_set`` limits the search)."""
+    ``show`` restores it, else Painter's default for a new layer. A uid that is gone or cannot
+    be changed is skipped and listed in "skipped". With no uids: every layer that has hidden
+    channels (``texture_set`` limits the search)."""
     uids = params.get("uids")
     if uids is None and params.get("uid") is not None:
         uids = [params["uid"]]
@@ -432,8 +433,18 @@ def channels_layer(params: dict[str, Any]) -> dict[str, Any]:
         )
     if not (hide or show or solo):
         raise OpError("Give hide, show or solo.", kind="bad_params")
-    # check every layer before changing any
-    nodes = [(int(u), _check_layer(int(u), solo)) for u in _listify(uids)]
+    # check every layer before changing any; a stale or unsuitable uid is skipped and reported
+    nodes, skipped, first_error = [], [], None
+    for u in _listify(uids):
+        try:
+            nodes.append((int(u), _check_layer(int(u), solo)))
+        except Exception as exc:  # noqa: BLE001 - e.g. "This node is not valid" after an undo
+            first_error = first_error or exc
+            skipped.append({"uid": u, "reason": str(exc)})
+    if not nodes:
+        if isinstance(first_error, OpError):
+            raise first_error
+        raise OpError(f"No such layer: {skipped[0]['reason']}", kind="bad_node") from first_error
     out = []
     try:
         with scope.modification("Claude: layer channels"):
@@ -490,7 +501,10 @@ def channels_layer(params: dict[str, Any]) -> dict[str, Any]:
                 out.append(row)
     finally:
         _memo_save(memo)  # what was changed before a failure must still be restorable
-    return {"layers": out}
+    result: dict[str, Any] = {"layers": out}
+    if skipped:
+        result["skipped"] = skipped
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -611,6 +625,21 @@ def _step_to(combo: Any, idx: int, action: Any) -> bool:
     return combo.currentIndex() == idx
 
 
+def _taken(combo: Any, twins: list[Any], wait: float = 0.5) -> bool:
+    """The viewer applied the view: its other view menus follow the one we changed (seen
+    live for every view it shows). With no other menu there is nothing to check."""
+    if not twins:
+        return True
+    end = time.time() + wait
+    while True:
+        if all(t.currentText() == combo.currentText() for t in twins):
+            return True
+        if time.time() > end:
+            return False
+        _process_events()
+        time.sleep(0.02)
+
+
 #: the viewer's shortcut that cycles through each section of the menu
 _STEP_ACTION = {"channel": "DISPLAY_NEXT_CHANNEL", "mesh": "DISPLAY_NEXT_ADDITIONAL_MAP"}
 
@@ -671,15 +700,18 @@ def display_channel_view(params: dict[str, Any]) -> dict[str, Any]:
                 how = "menu"
             if combo.currentIndex() != idx:  # not switched: step with the viewer's own shortcuts
                 how = _shortcut_to(combo, items, idx, actions)
-            if combo.currentIndex() != idx:
+            if combo.currentIndex() == idx and not _taken(combo, twins):
+                how = None  # the menu shows it, but the viewer did not apply it
+            if how is None or combo.currentIndex() != idx:
                 shown = combo.currentText()
                 if combo.currentIndex() != orig:  # leave the view as it was
                     combo.setCurrentIndex(orig)
                     combo.activated.emit(orig)
                     _process_events()
                 raise OpError(
-                    f"Painter did not switch the view to {items[idx]!r} (it showed {shown!r}; "
-                    f"now {combo.currentText()!r}).",
+                    f"Painter did not switch the view to {items[idx]!r} (its menu showed "
+                    f"{shown!r}, its other view menus {[t.currentText() for t in twins]}; now "
+                    f"{combo.currentText()!r}).",
                     kind="unsupported",
                 )
     out: dict[str, Any] = {"view": combo.currentText(), "choices": choices}

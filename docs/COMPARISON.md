@@ -41,9 +41,9 @@ masks from a description; they hand the model Painter's raw calls.
 | Mesh reload | ✓ live (same file, strokes kept); auto-unwrap settings offline | ✓ | ✓ (dcc-mcp) |
 | Channels on several texture sets at once; channel usage and unused channels; removal dry run naming the layers that would lose content | ✓ live | ~ (one set per call) | ~ |
 | Hide / show / solo a layer's channels (blending Disable, previous mode remembered) | ✓ live | ✓ | ✗ |
-| Viewport single-channel and mesh-map view | ✓ live | ? | ~ (MrReverso: per-channel capture) |
+| Viewport single-channel and mesh-map view | ✓ live (Lighting cannot be set from outside the menu) | ? | ~ (MrReverso: per-channel capture) |
 | Resolution of many texture sets in one call, by size or scale; UDIM tile names; rename texture sets | ✓ live (no UDIM project tried) | ✓ | ~ |
-| Curves on content | ~ through levels: a curve by points is fitted to levels settings, with the fit's error (no curves effect in Painter's API) | ✓ claimed | ✗ |
+| Curves on content | ~ live, through levels: a curve by points is fitted to levels settings, with the fit's error (no curves effect in Painter's API) | ✓ claimed | ✗ |
 | Switch a texture set's UV set | ✗ (no API in 12.2, checked live; a fill can project from another UV set) | ✓ claimed | ✗ |
 | Display: environment map, LUT, tone mapping, shader parameters | ✓ live | ✓ | ~ |
 | Environment exposure and rotation | ✗ (no API in 12.2, checked live) | ✓ claimed | ✗ claimed by dcc-mcp, but the module it looks for does not exist in 12.2 |
@@ -114,12 +114,11 @@ masks from a description; they hand the model Painter's raw calls.
   download and staging from Poly Haven and ambientCG were checked offline against recorded
   API answers; the API shapes were checked live in a browser.
 
-* Channels, bakes and texture sets: cancelling a queued bake, the return from Baking mode
-  when a bake ends, hiding channels on a new fill, and levels by curve were fixed or added
-  after the first live run (which confirmed the queue, linking, mesh reload, the viewport
-  view, batch resolution and renaming); their second live check is pending. UDIM tile names
-  and auto-unwrap on mesh reload were not run live (no UDIM project; auto-unwrap settings
-  were built but not applied).
+* Channels, bakes and texture sets: cancelling a running bake (the test bakes finished
+  before the cancel arrived; a cancel check is pending), UDIM tile names (no UDIM project)
+  and auto-unwrap on mesh reload (settings built, not applied). The queue, linking, mesh
+  reload, the viewport view, batch resolution, renaming, hide / show / solo, the return
+  from Baking mode and levels by curve were run live.
 * Offline previews of edge wear and dirt only approximate Painter's generators; use
   `painter_surface_build` and a read-back for the exact result.
 * Lines traced automatically from a reference are topologically clean but only as accurate

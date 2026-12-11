@@ -602,7 +602,9 @@ Scripts: `channels-bake/probe_channels_bake.py`, `channels-bake/live_channels_ba
   `viewermode_viewport_combobox` (a hidden twin is `viewmodebox`). Entries: Lighting,
   Material, a "Single channel" header, one entry per channel, Mask, a "Mesh maps" header, one
   entry per mesh map. Choosing an entry (and emitting `activated`) really changes the
-  viewport (checked by screenshot). The viewer's own actions `DISPLAY_MATERIAL` (M),
+  viewport for channels and mesh maps (checked by screenshot), and the twin menus follow.
+  Lighting chosen the same way changed only that menu: the twins stayed on Material and the
+  viewport did not change, so the bridge treats twins that do not follow as a failed switch. The viewer's own actions `DISPLAY_MATERIAL` (M),
   `DISPLAY_NEXT_CHANNEL` (C) and `DISPLAY_NEXT_ADDITIONAL_MAP` (B) step through the same
   menu; no `DISPLAY_` action leads to Lighting.
 * **Hidden channel = blending `Disable`**, as the layer stack's menu does. New fill and paint
@@ -623,14 +625,19 @@ Scripts: `channels-bake/probe_channels_bake.py`, `channels-bake/live_channels_ba
   about 2 s. Links (common settings and per baker) were read, changed and put back.
 * **Baking switches Painter to its Baking mode and leaves it there.** The bridge reads the
   mode with `substance_painter.ui.get_current_mode()` before a bake and goes back with
-  `switch_to_mode(...)` (UIMode: Edition, Visualisation, Baking) once Painter is not busy.
+  `switch_to_mode(...)` (UIMode: Edition, Visualisation, Baking) once Painter is not busy;
+  checked live: Baking while the queue ran, Edition after it.
+* A layer uid goes stale after an undo; Painter then raises "This node is not valid". Ops
+  that take a list of uids skip such a uid and report it.
 * `MeshReloadingSettings(import_cameras, preserve_strokes, mesh_settings,
   auto_unwrap_settings)`: reloading the same mesh with strokes kept took about 6 s and left
   the texture sets and every layer as they were. `AutoUnwrapSettings(...)` builds with
   margin, island orientation and UV tile settings (not applied live).
 * **Levels gamma is an exponent**: a uniform 0.25 under levels gamma 2 exports as 0.0627
   (0.25² = 0.0625); stacking a second levels with input_max 0.5 gives 0.1255 (0.0625 / 0.5).
-  Gamma above 1 darkens, unlike Photoshop's levels.
+  Gamma above 1 darkens, unlike Photoshop's levels. Levels fitted to a curve matched too:
+  points (0, 0) (0.5, 0.25) (1, 1) gave 0.0627 for 0.25 (0.0625 expected), and (0, 0.2)
+  (1, 0.8) gave 0.349 (0.35 expected).
 * The shelf has no curves filter. Curve-like filters: gradient_curve, color_correct,
   hsl_perceptive, threshold, contrast_luminosity, gradient, gradient_dynamic, height_adjust,
   invert, histogram_scan, histogram_shift.
