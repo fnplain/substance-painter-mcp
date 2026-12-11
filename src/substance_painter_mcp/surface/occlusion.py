@@ -60,6 +60,31 @@ def ambient_occlusion(mesh: Mesh, atlases: dict[str, Atlas], directions: int = 1
         return out
 
 
+def broad_occlusion(mesh: Mesh, atlases: dict[str, Atlas], radius: float = 16.0) -> dict[str, np.ndarray]:
+    """Ambient occlusion smoothed over ``radius`` median texels: the low-frequency occlusion a
+    dirt film follows. Dirt multiplies occlusion several times, which would otherwise turn the
+    last per-triangle shadow-bias differences into visible wedges. Cached like the AO."""
+    key = ("ao_broad", radius)
+    with _AO_LOCK:
+        if all(key in a.cache for a in atlases.values()):
+            return {k: a.cache[key] for k, a in atlases.items()}
+    ao = ambient_occlusion(mesh, atlases)
+    with _AO_LOCK:
+        if all(key in a.cache for a in atlases.values()):
+            return {k: a.cache[key] for k, a in atlases.items()}
+        name = f"aobroad_{radius:g}"
+        disk = {k: a.aux_load(name) for k, a in atlases.items()}
+        if any(v is None for v in disk.values()):
+            tex = float(np.median([a.tex_med for a in atlases.values()]))
+            sub = {k: np.arange(0, a.N, 4) for k, a in atlases.items()}
+            disk = smooth_surface(atlases, {k: ao[k][sub[k]] for k in atlases}, radius * tex, sub=sub)
+            for k, a in atlases.items():
+                a.aux_save(name, disk[k])
+        for k, a in atlases.items():
+            a.cache[key] = np.asarray(disk[k], np.float32)
+        return {k: a.cache[key] for k, a in atlases.items()}
+
+
 def depth_map(mesh: Mesh, cam, budget: int = 1 << 22) -> np.ndarray:
     """Nearest depth per pixel (inf = empty), depth-only rasterization (no G-buffer).
     Fragments are reduced with a sort instead of ufunc.at, which is several times faster."""

@@ -51,6 +51,15 @@ def _ao(comp, at, dom):
     return O.ambient_occlusion(comp.mesh, comp.atlases)[_name(comp, at)][dom]
 
 
+def _ao_broad(comp, at, dom):
+    """Low-frequency occlusion for films (dirt). Painter's bake, once read back, is used as is
+    only if it passed the seam check (service drops it otherwise)."""
+    baked = at.cache.get(("baked", "ambient_occlusion"))
+    if baked is not None and baked.ndim == 1:
+        return baked[dom]
+    return O.broad_occlusion(comp.mesh, comp.atlases)[_name(comp, at)][dom]
+
+
 def sphere(comp, a, at, dom):
     c = np.asarray(a["center"], np.float64)
     d = np.linalg.norm(at.P[dom].astype(np.float64) - c, axis=-1)
@@ -79,19 +88,29 @@ def _dirt_grunge(comp, at, dom, seed):
 
 
 def dirt(comp, a, at, dom):
+    """A soft film that thickens toward occluded areas and creases, like mg_dirt.
+
+    ``level`` widens the film roughly linearly (occlusion above 1 - level is full strength,
+    a linear ramp below), ``contrast`` steepens the ramp around its middle, ``grunge``
+    modulates the film (up to ~60 % at grunge 1, ~30 % at the usual 0.5) instead of
+    thresholding it, so there are no isolated full-strength specks."""
     tex = at.tex_med
     dom = np.asarray(dom)
-    crease = _edge_band(comp, at, dom, "concave", 25, tex * 12)
-    occ = np.clip((1 - _ao(comp, at, dom)) * 1.4 + 0.6 * crease, 0, 1)
-    amount = float(a.get("grunge", 0.3))
-    x = occ
+    crease = _edge_band(comp, at, dom, "concave", 25, tex * 16)
+    # open skin on a convex body still sees ~0.9 of the sky: measure occlusion from there
+    occ = np.clip((0.95 - _ao_broad(comp, at, dom)) / 0.75 + 0.5 * crease, 0, 1)
+    level = float(np.clip(a.get("level", 0.75), 0, 1))
+    contrast = float(np.clip(a.get("contrast", 0.5), 0, 1))
+    film = np.clip(occ / max(1.0 - level, 0.05), 0, 1)
+    if contrast > 0:
+        film = np.clip((film - 0.5) * (1 + 1.5 * contrast) + 0.5, 0, 1)
+    amount = float(np.clip(a.get("grunge", 0.3), 0, 1))
     if amount > 0:
-        on = np.nonzero(occ > 0.02)[0]          # grunge only where there is dirt to break up
-        x = occ.copy()
+        on = np.nonzero(film > 0.004)[0]          # grunge only where there is dirt to break up
         if len(on):
             g = _dirt_grunge(comp, at, dom[on], a.get("seed", 0))
-            x[on] = occ[on] * (1 - 1.6 * amount * (1 - g)) - 0.5 * amount * (1 - g)
-    return _levels(np.clip(x, 0, 1), float(a.get("level", 0.75)), float(a.get("contrast", 0.5)))
+            film[on] *= 1 - 0.6 * amount * (1 - g)
+    return film.astype(np.float32)
 
 
 def curvature(comp, a, at, dom):
