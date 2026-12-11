@@ -28,7 +28,7 @@ import substance_painter.resource as resource
 import substance_painter.textureset as textureset
 
 from . import marshal, scope
-from .ops import _enum_member, _node, _require_project, _resource_from_params, _texture_set, _try
+from .ops import _enum_member, _node, _require_project, _resource_from_params, _texture_set, _try, _tsname
 from .registry import OpError, op, require
 
 # ---------------------------------------------------------------------------
@@ -383,10 +383,7 @@ def _all_nodes(texture_set: Any = None) -> list[Any]:
     return [n for st in _stacks(texture_set) for n, _, _ in _walk(st)]
 
 
-def tsn(ts: Any) -> str:
-    """A texture set's name: a property since API 0.3.4, a method before."""
-    n = getattr(ts, "name", "")
-    return str(n() if callable(n) else n)
+tsn = _tsname  # a texture set's name: a method on Painter 12, a property on some APIs
 
 
 def _ts_name(node: Any) -> str:

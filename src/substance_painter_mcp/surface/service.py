@@ -13,6 +13,7 @@ import time
 
 import numpy as np
 
+from . import anomaly as A
 from . import compose as C
 from . import fields as F
 from . import render as R
@@ -140,6 +141,15 @@ class Session:
         if baked:
             out["engine"] = ("baked maps loaded: usable as {\"baked\": \"<name>\"} masks; ambient occlusion and "
                              "curvature from Painter now drive the offline dirt / cavity / ao / curvature previews")
+        # what the real textures show that a clean result would not: seam breaks, pinholes
+        an = {}
+        for spec in got:
+            if spec.startswith(("mesh:", "_")) or spec not in self.painter:
+                continue
+            r = A.inspect(self.mesh, self.atlases, self.painter[spec], kind="texture")
+            if r["issues"]:
+                an[spec] = {k: {"count": v["count"], "look_at": v["where"][:4]} for k, v in r["issues"].items()}
+        out["anomalies"] = an or "none"
         if self.preview and "basecolor" in self.painter:
             out["compare"] = self.compare()
         return out
@@ -601,8 +611,12 @@ def check(session: Session, result: dict, layers=None, symmetric: bool = True) -
             continue
         if not L["masks"] or all(c >= 0.999 for c in L["coverage"].values()):
             continue
+        an = A.inspect(session.mesh, session.atlases, L["masks"])
         r = {"parts_touched (area share)": V.parts_touched(session.atlases, L["masks"], session.mesh),
-             "seams": V.seams(session.mesh, L["masks"], atlases=session.atlases)}
+             # seam breaks, thin/beaded lines, pinholes, specks, sub-texel dots, gutter faults,
+             # posterised gradients, out-of-range values: empty when clean
+             "anomalies": {k: {"count": v["count"], "note": v["note"], "look_at": v["where"][:4]}
+                           for k, v in an["issues"].items()} or "none"}
         if symmetric:
             r["symmetry_x"] = V.symmetry(session.atlases, L["masks"])
         out[L["name"]] = r

@@ -95,7 +95,7 @@ def _stack(texture_set_name: str | None, stack_name: str | None = None) -> Any:
         return ts.get_stack(stack_name)
     stacks = ts.all_stacks()
     if not stacks:
-        raise OpError(f"Texture set {str(ts.name)!r} has no stacks.", kind="no_stack")
+        raise OpError(f"Texture set {_tsname(ts)!r} has no stacks.", kind="no_stack")
     return stacks[0]
 
 
@@ -234,7 +234,7 @@ def project_info(params: dict[str, Any]) -> dict[str, Any]:
     }
     info["texture_sets"] = [
         {
-            "name": str(ts.name),
+            "name": _tsname(ts),
             "resolution": marshal.value(_try(ts.get_resolution)),
         }
         for ts in textureset.all_texture_sets()
@@ -259,7 +259,7 @@ def project_status(params: dict[str, Any]) -> dict[str, Any]:
     texture_sets: list[str] = []
     if is_open and in_edition:
         try:
-            texture_sets = [str(ts.name) for ts in textureset.all_texture_sets()]
+            texture_sets = [_tsname(ts) for ts in textureset.all_texture_sets()]
         except Exception:  # noqa: BLE001 - still loading
             texture_sets = []
 
@@ -427,7 +427,7 @@ def baking_get_parameters(params: dict[str, Any]) -> dict[str, Any]:
     bake_params = baking.BakingParameters.from_texture_set(ts)
 
     out: dict[str, Any] = {
-        "texture_set": str(ts.name),
+        "texture_set": _tsname(ts),
         "common": marshal.properties(bake_params.common()),
         "enabled_bakers": marshal.value(bake_params.get_enabled_bakers()),
         "curvature_method": marshal.value(_try(bake_params.get_curvature_method)),
@@ -522,7 +522,7 @@ def baking_set_parameters(params: dict[str, Any]) -> dict[str, Any]:
             _enum_member(baking.CurvatureMethod, params["curvature_method"], "curvature method")
         )
 
-    return baking_get_parameters({"texture_set": str(ts.name)})
+    return baking_get_parameters({"texture_set": _tsname(ts)})
 
 
 @op("baking.bake")
@@ -535,10 +535,10 @@ def baking_bake(params: dict[str, Any]) -> dict[str, Any]:
 
     ts = _texture_set(params.get("texture_set"))
     _bake_state.update(
-        {"running": True, "progress": 0.0, "status": None, "texture_set": str(ts.name)}
+        {"running": True, "progress": 0.0, "status": None, "texture_set": _tsname(ts)}
     )
     _bake_stop_source = baking.bake_async(ts)
-    return {"started": True, "texture_set": str(ts.name)}
+    return {"started": True, "texture_set": _tsname(ts)}
 
 
 @op("baking.status")
@@ -1585,6 +1585,13 @@ def python_exec(params: dict[str, Any]) -> dict[str, Any]:
     }
     exec(compile(code, "<mcp>", "exec"), scope)  # noqa: S102 - intentional escape hatch
     return {"result": marshal.value(scope.get("result"))}
+
+
+def _tsname(ts) -> str:
+    """A texture set's name. TextureSet.name is a method in Painter 12 (str() of it gave
+    "<bound method ...>", which then failed when passed back as a texture set)."""
+    n = getattr(ts, "name", "")
+    return str(n() if callable(n) else n)
 
 
 def _try(getter: Any) -> Any:

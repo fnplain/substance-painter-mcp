@@ -8,11 +8,10 @@ from 0 to 1 over about a texel) or *soft* (noise, gradients, generators).
 | kind | what it means on screen | how it is found |
 |---|---|---|
 | seam_break | paint changes at a UV seam | both sides of every seam edge, beyond the local slope |
-| thin_lines | lines shimmer and bead at this resolution | line width (area / half perimeter) < 2 texels |
+| thin_lines | lines shimmer and bead at this resolution | line width (area / length, coarea) < 2 texels |
 | beading | a line's brightness pulses along its length | ridge texels well below their neighbours on the ridge |
-| uneven_width | one layer's lines differ in width | per piece width spread, in world units |
+| uneven_width | line width follows texel density | per piece world width vs. texel size |
 | hard_edges | stair-stepped edges, no anti-aliasing | edge texels with no partial value |
-| halo | a faint fringe around crisp shapes | low values more than 2.5 texels from the shape |
 | pinhole | single texels that disagree with all 8 neighbours | 3x3 neighbourhood |
 | speck | tiny isolated blobs nobody asked for | small components with no paint near them in 3D |
 | subtexel_dots | features one texel across: flicker, vanish at distance | lone bright texels in a crisp mask |
@@ -69,10 +68,11 @@ def _classify_all(atlases, arrays) -> str:
         soft = ins & (v > 0.06) & (v < 0.94)
         if soft.any():
             g = np.hypot(ndimage.sobel(v, 0), ndimage.sobel(v, 1)) / 8.0
+            g /= np.maximum(ndimage.maximum_filter(v, 5), 0.05)      # faint thin lines are crisp too
             gs.append(g[soft])
     if not gs:
         return "crisp"
-    return "crisp" if float(np.median(np.concatenate(gs))) > 0.22 else "soft"
+    return "crisp" if float(np.percentile(np.concatenate(gs), 75)) > 0.3 else "soft"
 
 
 class _Out:
@@ -93,14 +93,28 @@ class _Out:
             e["where"] = (e["where"] + np.round(pick, self.nd).tolist())[:8]
 
 
+def _judged(at: Atlas) -> np.ndarray:
+    """Island texels that show one 3D point: stacked (overlapping) UV texels are left out,
+    since they can only ever show one of their copies (load() reports them)."""
+    ov = getattr(at, "_overlap_flat", None)
+    if ov is None or not len(ov):
+        return at.inside_img
+    def mk():
+        m = at.inside_img.copy().reshape(-1)
+        m[ov] = False
+        return m.reshape(at.inside_img.shape)
+    return at._lazy("_judged", mk)
+
+
 class _Win:
     """An atlas cropped to the painted box (plus gutter), so sparse layers cost little."""
 
     def __init__(self, at: Atlas, y0, y1, x0, x1):
         self.res, self.pad, self.tex_med = at.res, at.pad, at.tex_med
-        self.inside_img = at.inside_img[y0:y1, x0:x1]
+        self.inside_img = _judged(at)[y0:y1, x0:x1]
         self.pos = at.pos[y0:y1, x0:x1]
         self.texel = at.texel[y0:y1, x0:x1]
+        self.part = at.part[y0:y1, x0:x1]
         self.W = x1 - x0
         dil = getattr(at, "_dil", None)
         self._dil = None
@@ -118,13 +132,12 @@ def _window(at: Atlas, v: np.ndarray):
     ys = np.nonzero(v.max(1) > 1 / 512)[0]
     xs = np.nonzero(v.max(0) > 1 / 512)[0]
     if not len(ys):
-        return at, v
+        return _Win(at, 0, at.res, 0, at.res), v
     g = at.pad + 12
     y0, y1 = max(0, ys[0] - g), min(at.res, ys[-1] + g + 1)
     x0, x1 = max(0, xs[0] - g), min(at.res, xs[-1] + g + 1)
     if (y1 - y0) * (x1 - x0) > 0.6 * at.res * at.res:
-        at.W = at.res
-        return at, v
+        y0, x0, y1, x1 = 0, 0, at.res, at.res
     return _Win(at, y0, y1, x0, x1), v[y0:y1, x0:x1]
 
 
@@ -133,7 +146,8 @@ def _pos(at: Atlas, ys, xs):
     return p[np.isfinite(p).all(1)]
 
 
-def _checks_image(at: Atlas, v: np.ndarray, kind: str, out: _Out, ts: str, stats: dict, painted_pts: list):
+def _checks_image(at, v: np.ndarray, kind: str, out: _Out, ts: str, stats: dict, painted_pts: list,
+                  nparts: int = 1):
     from scipy import ndimage
 
     ins = at.inside_img
@@ -203,80 +217,107 @@ def _checks_image(at: Atlas, v: np.ndarray, kind: str, out: _Out, ts: str, stats
     B = ins & (v > 0.5)
     st["painted_texels"] = int(B.sum())
 
-    # anti-aliasing: edge texels should carry partial values
-    rng = ndimage.maximum_filter(v, 3) - ndimage.minimum_filter(v, 3)
-    edge = ins & (rng > 0.6)
-    if edge.sum() > 50:
-        partial = float(((v[edge] > 0.1) & (v[edge] < 0.9)).mean())
-        st["edge_partial_share"] = round(partial, 3)
-        if partial < 0.12:
+    # anti-aliasing: a slanted or curved edge crosses partial texels, about one per texel of
+    # edge length; a hard (aliased) edge crosses none. Island borders are excluded (a
+    # boundary may lie on a seam), and so are edges on the grid's own axes (exact 0 | 1).
+    ang = np.degrees(np.arctan2(np.abs(gy), np.abs(gx)))
+    edge = full & (grad > 0.05) & (ang > 15) & (ang < 75)
+    run = float(grad[edge].sum())
+    if run > 50:
+        partial = float(((v[edge] > 0.1) & (v[edge] < 0.9)).sum()) / run
+        st["edge_partial_per_texel"] = round(partial, 3)
+        if partial < 0.15:
             ys, xs = np.nonzero(edge)
             out.add("hard_edges", int(edge.sum()), "edges have no partial values (not anti-aliased): they "
                     "stair-step in the viewport and in renders", _pos(at, ys[:3000], xs[:3000]))
 
-    # halo: low values far from the shape
-    if B.any():
-        dist = ndimage.distance_transform_edt(~B)
-        tail = ins & (v > 0.04) & (v < 0.4) & (dist > 2.5) & (dist < 10)
-        if tail.sum() > max(20, 0.05 * edge.sum()):
-            ys, xs = np.nonzero(tail)
-            out.add("halo", int(tail.sum()), "a faint fringe more than 2.5 texels around crisp shapes",
-                    _pos(at, ys, xs))
-
-    # components: width, beading, specks
-    lab, n = ndimage.label(ins & (v > 0.25), structure=np.ones((3, 3)))
-    if not n:
+    # how many texels an edge takes to go from 0 to 1 (coarea: soft texels / perimeter);
+    # about 1 for anti-aliased crisp shapes, more for bands with a falloff (edge wear)
+    ramp = float((ins & (v > 0.06) & (v < 0.94)).sum()) / max(perim, 1e-6)
+    st["edge_ramp_texels"] = round(ramp, 2)
+    # line pieces: connected at a low threshold, so a beaded thin line stays one piece
+    labL, nL = ndimage.label(ins & (v > 0.05), structure=np.ones((3, 3)))
+    if not nL:
         return
-    idx = np.arange(1, n + 1)
-    area = ndimage.sum(v * ins, lab, idx)
-    per = ndimage.sum(grad, lab, idx)
-    tex = at.texel
-    tex = np.where(np.isfinite(tex), tex, 0)
-    tex_c = ndimage.mean(tex, lab, idx)
-    count = ndimage.sum(np.ones_like(v), lab, idx)
+    idx = np.arange(1, nL + 1)
+    tex = np.where(np.isfinite(at.texel), at.texel, 0)
+    tex_c = ndimage.mean(tex, labL, idx)
+    # width by the coarea formula over each piece grown by 2 texels: its edges rise by
+    # 2 * peak per unit length, so length = perimeter / (2 peak) and width = area / length
+    lab_d = np.where(labL > 0, labL, ndimage.grey_dilation(labL, size=5)) * ins
+    area_d = ndimage.sum(v, lab_d, idx)
+    per_d = ndimage.sum(grad, lab_d, idx)
+    top = ins & (v >= ndimage.maximum_filter(v, 3) - 1e-6) & (v > 0.05)
+    peak = ndimage.sum(v * top, labL, idx) / np.maximum(ndimage.sum(top, labL, idx), 1)
     with np.errstate(divide="ignore", invalid="ignore"):
-        w_tex = 2 * area / np.maximum(per, 1e-6)              # coarea: area / (perimeter / 2)
-        length = per / 2
+        length = per_d / np.maximum(2 * peak, 1e-6)
+        w_tex = area_d / np.maximum(length, 1e-6)
     line = (length > 4 * np.maximum(w_tex, 1)) & (length > 12)
-    st["components"] = int(n)
+    st["components"] = int(nL)
     if line.any():
         wt = np.average(w_tex[line], weights=length[line])
         ww = w_tex[line] * tex_c[line]
         st["line_width_texels"] = round(float(wt), 2)
         st["line_width_world"] = round(float(np.average(ww, weights=length[line])), 4)
-        if wt < 2.0:
-            cy = ndimage.center_of_mass(np.ones_like(v), lab, idx[line][:50])
+        # a line too thin for the grid never reaches full value along its centre, and its
+        # centre value then depends on where it falls between texels: beading
+        # (a band whose peak is merely low, like edge wear, keeps an even centre: not thin)
+        ntop = np.maximum(ndimage.sum(top, labL, idx), 1)
+        spread = np.sqrt(np.maximum(ndimage.sum(v * v * top, labL, idx) / ntop - peak ** 2, 0))
+        # pieces squeezed by a narrow UV island are the island's limit, not a thin line
+        rim = ndimage.sum((ins & ~full).astype(np.float32), labL, idx) / np.maximum(
+            ndimage.sum(np.ones_like(v), labL, idx), 1)
+        thin = line & (peak < 0.93) & ((spread > 0.08) | (w_tex < 1.6)) & (rim < 0.25)
+        st["line_peak_p50"] = round(float(np.median(peak[line])), 3)
+        if thin.sum() > 0.2 * line.sum():
+            cy = ndimage.center_of_mass(np.ones_like(v), labL, idx[thin][:50])
             pts = [at.pos[int(y), int(x)] for y, x in cy]
-            out.add("thin_lines", int(line.sum()), f"lines are {wt:.1f} texels wide; under 2 texels they bead "
-                    "and shimmer. Make them at least " + f"{2.0 / wt * st['line_width_world']:.3g} world units "
-                    "wide or raise the texture set resolution", [p for p in pts if np.isfinite(p).all()],
-                    width_texels=round(float(wt), 2))
+            need = 2.0 * float(np.median(tex_c[thin]))
+            out.add("thin_lines", int(thin.sum()), "lines are too thin for the texel grid (their centre "
+                    f"stays at {float(np.median(peak[thin])):.2f}): they bead and shimmer. Make them at least "
+                    f"{need:.3g} world units wide or raise the texture set resolution",
+                    [p for p in pts if np.isfinite(p).all()], width_texels=round(float(wt), 2))
         if line.sum() >= 4:
             lo, hi = np.percentile(ww, [10, 90])
             st["line_width_spread"] = round(float(hi / max(lo, 1e-12)), 2)
-            if hi > 1.6 * lo:
+            # the MCP's own failure mode: widths set in texels or UV units, so the width is
+            # constant in texels while texel density (and so the world width) varies.
+            # Widths that differ for geometric reasons do not stay constant in texels.
+            tl = tex_c[line]
+            wt_l = w_tex[line]
+            t10, t90 = np.percentile(tl, [10, 90])
+            cv_tex = float(np.std(wt_l) / max(np.mean(wt_l), 1e-9))
+            st["width_cv_in_texels"] = round(cv_tex, 3)
+            if hi > 1.4 * lo and t90 > 1.4 * t10 and cv_tex < 0.12:
                 big = idx[line][ww > hi * 0.98][:4]
                 sml = idx[line][ww < lo * 1.02][:4]
-                pts = [at.pos[int(y), int(x)] for y, x in ndimage.center_of_mass(np.ones_like(v), lab,
-                                                                                 np.r_[big, sml])]
+                cm = ndimage.center_of_mass(np.ones_like(v), labL, np.r_[big, sml])
+                pts = [at.pos[int(y), int(x)] for y, x in cm]
                 out.add("uneven_width", int(line.sum()), f"line pieces in this layer range from {lo:.3g} to "
-                        f"{hi:.3g} world units wide (10th-90th percentile)",
+                        f"{hi:.3g} world units wide (10th-90th percentile) and the width follows texel density: "
+                        "it was set in texels or UV units somewhere, not world units",
                         [p for p in pts if np.isfinite(p).all()])
 
     # beading: a ridge texel far darker than the brightest ridge texels around it
-    ridge = ins & (v >= ndimage.maximum_filter(v, 3) - 1e-6) & (v > 0.2) & (lab > 0)
-    ridge &= np.isin(lab, idx[line]) if line.any() else False
+    ridge = top & (v > 0.2) & (np.isin(labL, idx[line]) if line.any() else False)
     if ridge.sum() > 30:
-        peak = np.where(ridge, v, 0)
-        bead = ridge & (v < 0.6) & (ndimage.maximum_filter(peak, 5) > 0.9)
+        pk = np.where(ridge, v, 0)
+        bead = ridge & (v < 0.6) & (ndimage.maximum_filter(pk, 5) > 0.9)
         st["ridge_dropout_share"] = round(float(bead.sum() / ridge.sum()), 4)
         if bead.sum() > max(5, 0.03 * ridge.sum()):
             ys, xs = np.nonzero(bead)
             out.add("beading", int(bead.sum()), "line brightness pulses along its length (beaded): the line "
                     "is too thin for the texel grid or was rasterised without coverage", _pos(at, ys, xs))
 
+    lab, n = ndimage.label(ins & (v > 0.25), structure=np.ones((3, 3)))
+    if not n:
+        return
+    idx = np.arange(1, n + 1)
+    area = ndimage.sum(v * ins, lab, idx)
+    count = ndimage.sum(np.ones_like(v), lab, idx)
     # specks: small pieces; judged later against every texture set in 3D
-    small = (count <= 12) & (area < 0.15 * max(float(np.median(area)), 1e-6) + 1e-9) if n > 3 else count < 0
+    ref = float(np.median(area)) if n > 3 else float(area.max())
+    small = (count <= 12) & (area < 0.15 * ref)
     st["_lab"] = lab
     st["_small"] = idx[small]
     ys, xs = np.nonzero(B)
@@ -284,6 +325,8 @@ def _checks_image(at: Atlas, v: np.ndarray, kind: str, out: _Out, ts: str, stats
         k = np.linspace(0, len(ys) - 1, 400_000).astype(int)
         ys, xs = ys[k], xs[k]
     painted_pts.append((ts, at.pos[ys, xs], lab[ys, xs]))
+    st["_part_painted"] = np.bincount(at.part[B], minlength=nparts)
+    st["_part_all"] = np.bincount(at.part[ins & (at.part >= 0)], minlength=nparts)
     st["_at"] = at
     st["_mass"] = mass
 
@@ -301,6 +344,9 @@ def _specks(out: _Out, atlases, stats, painted_pts):
     if not len(P):
         return
     tree = cKDTree(P)
+    pp = sum(st.get("_part_painted", 0) for st in stats.values())
+    pa = sum(st.get("_part_all", 0) for st in stats.values())
+    share = pp / np.maximum(pa, 1) if np.ndim(pa) else None
     found = []
     for i, (ts, _, _) in enumerate(painted_pts):
         st = stats[ts]
@@ -321,13 +367,18 @@ def _specks(out: _Out, atlases, stats, painted_pts):
             nb = tree.query_ball_point(pts.mean(0), r + float(np.ptp(pts, 0).max()))
             others = [j for j in nb if not (owner[j] == i and labs[j] == c)]
             if not others:
-                found.append(pts.mean(0))
+                part = at.part[sl][ys[0], xs[0]]
+                # a small part painted whole (a screw head inside a painted area) is not a speck
+                if share is None or part < 0 or share[part] < 0.5:
+                    found.append(pts.mean(0))
     out.add("speck", len(found), "tiny isolated blobs with no other paint within 3 texels in 3D", found)
     for ts in stats:
         stats[ts].pop("_lab", None)
         stats[ts].pop("_small", None)
         stats[ts].pop("_mass", None)
         stats[ts].pop("_at", None)
+        stats[ts].pop("_part_painted", None)
+        stats[ts].pop("_part_all", None)
 
 
 def inspect(mesh, atlases: dict[str, Atlas], images: dict, kind: str = "auto", seams: bool = True,
@@ -369,7 +420,7 @@ def inspect(mesh, atlases: dict[str, Atlas], images: dict, kind: str = "auto", s
         ins = atlases[ts].inside_img
         stats[ts]["coverage"] = round(float(v[ins].mean()), 5) if ins.any() else 0.0
         win, vc = _window(atlases[ts], v)
-        _checks_image(win, vc, k, out, ts, stats, painted)
+        _checks_image(win, vc, k, out, ts, stats, painted, len(mesh.parts))
     _specks(out, atlases, stats, painted)
     if seams and arrays:
         th = threshold or THRESH[k]
