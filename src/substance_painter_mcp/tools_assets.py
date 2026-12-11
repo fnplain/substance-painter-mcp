@@ -14,6 +14,7 @@ try:                                    # mcp 1.x
 except ModuleNotFoundError:             # mcp 2.x renamed FastMCP to MCPServer
     from mcp.server.mcpserver import Context, Image
 
+from . import safety
 from .assets import fetch, local, net, sources
 from .assets.maps import ROLE_CHANNEL
 from .server import _call, _call_raw, mcp
@@ -150,6 +151,8 @@ def _manifest_for(asset: str, resolution: str) -> dict[str, Any]:
     if asset.startswith("local:"):
         asset = asset[len("local:"):]
     p = Path(asset)
+    if p.is_absolute() or asset.startswith("~") or p.exists():
+        safety.check_local(asset, "read")  # a file the person names: the safety settings apply
     if p.name == "asset.json" and p.is_file():
         return json.loads(p.read_text("utf-8"))
     if p.is_file():
