@@ -245,12 +245,28 @@ def curve_distance_v(at: Atlas, dom, smp: Samples, reach: float, gate_cos: float
     nrm = at.NRM[sub].astype(np.float64)
     sn = smp.SN[j]
     agree = np.isnan(sn[:, 0]) | (np.einsum("mc,mc->m", np.nan_to_num(sn), nrm) > gate_cos)
-    # samples tagged with the part they sit on (rivets) paint that part only: two parallel
-    # skins a texel apart (a flap beside the wing) pass the normal gate
+    # samples tagged with the part they sit on (rivets) do not paint another part that lies
+    # off their tangent plane: two parallel skins a texel apart (a flap beside the wing) pass
+    # the normal gate. Another part flush with it (a door in the fuselage, the two wing halves)
+    # is the same skin (within a quarter texel of the tangent plane): cutting there left half
+    # rivets and dropped some on coincident skins (native16; on the jet: specks 21 -> 10).
     sp_part = getattr(smp, "part", None)
     tp = at.PART[sub] if sp_part is not None else None
+    half = 0.25 * at.TEXC[sub].astype(np.float64) if sp_part is not None else None
+
+    def same_skin(jj, rows):
+        jj = np.asarray(jj)
+        pt = at.P[sub[rows]].astype(np.float64)
+        tpr, hr = tp[rows], half[rows]
+        if jj.ndim == 2:
+            pt, tpr, hr = pt[:, None, :], tpr[:, None], hr[:, None]
+        sn = smp.SN[jj]
+        off = np.abs(((pt - smp.S[jj]) * np.nan_to_num(sn)).sum(-1))
+        flush = ~np.isnan(sn[..., 0]) & (off <= hr)
+        return (sp_part[jj] < 0) | (sp_part[jj] == tpr) | flush
+
     if sp_part is not None:
-        agree &= (sp_part[j] < 0) | (sp_part[j] == tp)
+        agree &= same_skin(j, np.arange(len(sub)))
     bad = np.nonzero(~agree)[0]
     if len(bad):
         # nearest sample is on the wrong skin: look a little further for one that agrees
@@ -260,8 +276,7 @@ def curve_distance_v(at: Atlas, dom, smp: Samples, reach: float, gate_cos: float
         ag = np.einsum("mkc,mc->mk", np.nan_to_num(snk), nrm[bad])
         ag = np.where(np.isnan(snk[..., 0]), 1.0, ag)
         if sp_part is not None:
-            pk = sp_part[np.where(ok, jk, 0)]
-            ok &= (pk < 0) | (pk == tp[bad][:, None])
+            ok &= same_skin(np.where(ok, jk, 0), bad)
         d[bad] = _gated(dk, ok, ag, gate_cos, ub).min(axis=1)
         # dense samples of one wrong-facing edge can fill all k slots while an agreeing edge
         # is only slightly further: look wider wherever a sample beyond the k-th could still
@@ -275,8 +290,7 @@ def curve_distance_v(at: Atlas, dom, smp: Samples, reach: float, gate_cos: float
             ok = np.isfinite(dk)
             snk = smp.SN[np.where(ok, jk, 0)]
             if sp_part is not None:
-                pk = sp_part[np.where(ok, jk, 0)]
-                ok &= (pk < 0) | (pk == tp[still][:, None])
+                ok &= same_skin(np.where(ok, jk, 0), still)
             ag = np.einsum("mkc,mc->mk", np.nan_to_num(snk), nrm[still])
             ag = np.where(np.isnan(snk[..., 0]), 1.0, ag)
             d[still] = _gated(dk, ok, ag, gate_cos, ub).min(axis=1)

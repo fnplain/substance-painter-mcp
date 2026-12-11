@@ -297,3 +297,35 @@ def test_bake_that_breaks_at_seams_routes_cavity_ao_dirt_to_engine(tmp_path):
     keep = compile_native(S, dict(doc, native_terms=["cavity", "ao", "dirt"]), scene, str(tmp_path / "c"))
     assert set(kinds(keep)) == {"generator"}
 
+
+
+# -- Q26: rivets on a flap painted the wing a texel below; tagging rivets by part then cut rivets
+#    in half where two parts are flush (a door in the fuselage)
+def _three_skins(tmp_path):
+    """A (x<0) and B (x>0) flush at y=0, C parallel to A one texel above it; four UV islands."""
+    t = 10 / (0.4 * 256)                                   # world size of a texel
+    V = [(-10, 0, 0), (0, 0, 0), (0, 0, 10), (-10, 0, 10), (10, 0, 0), (10, 0, 10),
+         (-10, t, 0), (0, t, 0), (0, t, 10), (-10, t, 10)]
+    isl = [(0.05, 0.05), (0.55, 0.05), (0.05, 0.55)]
+    vt = [(u0 + du, v0 + dv) for u0, v0 in isl for du, dv in ((0, 0), (0.4, 0), (0.4, 0.4), (0, 0.4))]
+    L = [f"v {x} {y} {z}" for x, y, z in V] + [f"vt {u} {v}" for u, v in vt] + ["vn 0 1 0", "usemtl M"]
+    L += ["g A", "f 1/1/1 3/3/1 2/2/1", "f 1/1/1 4/4/1 3/3/1",
+          "g B", "f 2/5/1 6/7/1 5/6/1", "f 2/5/1 3/8/1 6/7/1",
+          "g C", "f 7/9/1 9/11/1 8/10/1", "f 7/9/1 10/12/1 9/11/1"]
+    p = tmp_path / "s.obj"
+    p.write_text("\n".join(L) + "\n")
+    m = load_obj(str(p))
+    return m, Atlas(m, "M", 256, pad=4), t
+
+
+def test_rivets_paint_their_skin_not_a_parallel_one(tmp_path):
+    mesh, at, t = _three_skins(tmp_path)
+    smp = F.Samples([{"points": [[-0.3, 0, 5], [-0.3, 0, 5.001]], "normals": [[0, 1, 0]] * 2}], 0.05)
+    part = lambda n: at.part == mesh.parts.index(n)  # noqa: E731
+    untagged = at.image(F.curves_v(at, at.ALL, smp, 1.0, 0.3))
+    assert untagged[part("C")].max() > 0.9 and untagged[part("B")].max() > 0.9
+    smp.part = np.full(len(smp.S), mesh.parts.index("A"), np.int32)
+    tagged = at.image(F.curves_v(at, at.ALL, smp, 1.0, 0.3))
+    assert tagged[part("C")].max() == 0                    # the parallel skin a texel away
+    assert tagged[part("B")].max() > 0.9                   # the flush neighbour: not cut in half
+    assert tagged[part("A")].max() > 0.9
