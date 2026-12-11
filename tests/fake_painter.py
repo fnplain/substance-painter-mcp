@@ -435,7 +435,7 @@ def build() -> dict[str, types.ModuleType]:
     ls.NodeStack = _enum("NodeStack", "Substack Content Mask")
     ls.MaskBackground = _enum("MaskBackground", "Black White")
     ls.BlendingMode = _enum("BlendingMode", "Normal PassThrough Replace Multiply Overlay Screen LinearDodge "
-                            "Subtract Darken Lighten Disable NormalMapCombine")
+                            "Subtract Darken Lighten Disable NormalMapCombine NormalMapDetail")
     ls.NodeType = _enum("NodeType", "PaintLayer PaintEffect FillLayer FillEffect GeneratorEffect FilterEffect "
                         "LevelsEffect CompareMaskEffect ColorSelectionEffect GroupLayer InstanceLayer "
                         "AnchorPointEffect")
@@ -785,12 +785,8 @@ def build() -> dict[str, types.ModuleType]:
             super().__init__(*a)
             self._fill_init()
 
-    class PaintLayerNode(ActiveMixin, LayerNode):
-        type_name = "PaintLayer"
-
-        def __init__(self, *a):
-            super().__init__(*a)
-            self._active = set(self._stack.channels)
+    class PaintLayerNode(LayerNode):
+        type_name = "PaintLayer"  # live 12.2: no active_channels (paint can go in any channel)
 
     class PaintEffectNode(Node):
         type_name = "PaintEffect"
@@ -1157,6 +1153,7 @@ def build() -> dict[str, types.ModuleType]:
         if tset.name() in STATE.get("bake_refuse", ()):
             raise RuntimeError("Painter is busy")
         p = BakingParameters(tset)
+        STATE["ui_mode"] = "Baking"  # live: bake_async switches to the Baking mode and stays
         STATE["bakes"].append({"texture_set": tset.name(), "enabled": [u.name for u in p.get_enabled_bakers()],
                                "size": p.common()["OutputSize"].value()})
         return StopSource(tset.name())
@@ -1190,7 +1187,15 @@ def build() -> dict[str, types.ModuleType]:
     app = mod("application")
     app.engine_computations_status = lambda: True
     app.version = lambda: "12.2.0"
-    mod("ui")
+    ui = mod("ui")
+    ui.UIMode = _enum("UIMode", "Edition Visualisation Baking")
+    ui.get_current_mode = lambda: getattr(ui.UIMode, STATE.get("ui_mode", "Edition"))
+
+    def switch_to_mode(mode):
+        STATE["ui_mode"] = mode.name
+        STATE["log"].append(("switch_to_mode", mode.name))
+
+    ui.switch_to_mode = switch_to_mode
     lg = mod("logging")
     lg.info = lg.warning = lg.error = lambda *a: None
     mod("properties").Property = Property
@@ -1225,6 +1230,7 @@ def reset(sets=None) -> dict[str, Any]:
     rs = mods["substance_painter.resource"]
     STATE.update({"nodes": {}, "log": [], "history": [], "scope_depth": 0, "selected": [], "display": {},
                   "bake": {}, "bakes": [], "bake_refuse": set(), "tile_names": {}, "tile_descriptions": {},
+                  "ui_mode": "Edition",
                   "project_resources": [],
                   "substance_params": {"Metal Edge Wear": {"Level": (0.5, "Wear Level"),
                                                            "Seed": (3, "Random Seed"),

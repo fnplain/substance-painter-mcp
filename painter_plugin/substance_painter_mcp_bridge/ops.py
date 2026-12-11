@@ -384,6 +384,7 @@ _bake_state: dict[str, Any] = {
     "texture_set": None,
 }
 _bake_stop_source: Any = None
+_bake_ui_mode: dict[str, Any] = {}  # the UI mode painter_bake started from, to go back to
 _events_connected = False
 
 
@@ -395,6 +396,14 @@ def _on_bake_ended(event: Any) -> None:
     _bake_state["running"] = False
     _bake_state["progress"] = 1.0
     _bake_state["status"] = marshal.value(getattr(event, "status", None))
+    if _bake_ui_mode.get("before") is not None:  # a painter_bake bake, not a queue's
+        project.execute_when_not_busy(_leave_baking_mode)
+
+
+def _leave_baking_mode() -> None:
+    from .setops import return_ui_mode
+
+    _bake_state["ui_mode"] = return_ui_mode(_bake_ui_mode.pop("before", None))
 
 
 def connect_events() -> None:
@@ -531,14 +540,26 @@ def baking_bake(params: dict[str, Any]) -> dict[str, Any]:
     """Start an asynchronous bake. Poll ``baking.status`` for completion."""
     global _bake_stop_source
 
-    if _bake_state["running"]:
-        raise OpError("A bake is already running.", kind="bake_in_progress")
+    from .setops import queue_busy, ui_mode
+
+    if _bake_state["running"] or queue_busy():
+        raise OpError(
+            "A bake is already running (or a bake queue between two sets).",
+            kind="bake_in_progress",
+        )
 
     ts = _texture_set(params.get("texture_set"))
     _bake_state.update(
         {"running": True, "progress": 0.0, "status": None, "texture_set": _tsname(ts)}
     )
-    _bake_stop_source = baking.bake_async(ts)
+    _bake_state.pop("ui_mode", None)
+    _bake_ui_mode["before"] = ui_mode()
+    try:
+        _bake_stop_source = baking.bake_async(ts)
+    except Exception:
+        _bake_state["running"] = False
+        _bake_ui_mode.pop("before", None)
+        raise
     return {"started": True, "texture_set": _tsname(ts)}
 
 

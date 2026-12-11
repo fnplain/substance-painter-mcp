@@ -277,7 +277,8 @@ def painter_bake(
 
     Baking is asynchronous in Painter's API. With ``wait`` this polls until the
     bake finishes and returns the final status; otherwise it returns as soon as
-    the bake has started and you can poll painter_baking_status yourself.
+    the bake has started and you can poll painter_baking_status yourself. Painter is put
+    back in the mode it was in before the bake (it switches to its Baking mode to bake).
 
     Args:
         texture_set: Texture set name; defaults to the first one.
@@ -321,13 +322,16 @@ def painter_baking_status(cancel: bool = False) -> str:
     pending. cancel=true stops the running bake and skips the queued sets; settings a queue
     changed for its run are put back."""
     out: dict[str, Any] = {}
+    stop_single = cancel
     try:
         out["queue"] = _bridge.call("bake.run", {"cancel": True} if cancel else {}, timeout=15)
         stop_single = cancel and not out["queue"].get("cancelled")
+    except BridgeError as exc:  # e.g. a bridge without the queue: still report the single bake
+        out["queue"] = {"error": str(exc), "kind": exc.kind}
+    try:
         out["bake"] = _bridge.call("baking.cancel" if stop_single else "baking.status", {}, timeout=15)
     except BridgeError as exc:
-        out["error"] = str(exc)
-        out["kind"] = exc.kind
+        out["bake"] = {"error": str(exc), "kind": exc.kind}
     return json.dumps(out, indent=2, default=str)
 
 

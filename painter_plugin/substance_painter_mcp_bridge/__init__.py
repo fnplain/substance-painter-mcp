@@ -42,7 +42,7 @@ def reload_plugin() -> None:
     # then reload them if they were already loaded (registry.op replaces a re-registered op
     # from the same function, so this is safe either way).
     had = {name: sys.modules.get(f"{__name__}.{name}")
-           for name in ("stackops", "projectops", "wearops", "storeops", "setops")}
+           for name in ("stackops", "projectops", "wearops", "storeops", "setops", "curves")}
     for module in (registry, marshal, framing, ops):
         importlib.reload(module)
     for module in had.values():

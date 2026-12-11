@@ -386,7 +386,7 @@ python scripts/smoke_test.py --mesh mesh.fbx --force   # also create a project
   while a queue runs.
 * **Hidden channels are blending "Disable".** That is what the layer stack's menu does in
   Painter. `painter_channels` remembers the mode a channel had in the project's metadata,
-  so showing it again restores it, also after a reopen; a channel hidden in Painter's own
+  so showing it again restores it; a channel hidden in Painter's own
   UI comes back as Normal (Height: Linear dodge) unless a mode is given.
 
 See [api-findings.md](api-findings.md) for what was verified against the

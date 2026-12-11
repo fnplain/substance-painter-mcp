@@ -116,7 +116,10 @@ def painter_add_effect(kind: str, uid: int | None = None, stack: str = "mask",
                   "Contrast Luminosity", "Color Correct", "HSL Perceptive", "Gradient Curve",
                   "Histogram Scan", "Invert"), parameters_json.
       levels      parameters_json {"input_min", "input_max", "gamma", "output_min",
-                  "output_max", "clamp"}; channel for content stacks.
+                  "output_max", "clamp"}; channel for content stacks. gamma is an exponent
+                  (out = in ** gamma: above 1 darkens). Or a CURVE by points:
+                  {"curve": [[0, 0], [0.5, 0.3], [1, 1]]} is fitted to levels settings and
+                  "curve_fit" says how close (max_error); S-curves need two levels effects.
       compare_mask  parameters_json {"channel": "Height", "left_operand": "ThisLayer",
                   "right_operand": "LayersBelow", "operation": "GreaterThan",
                   "constant": 0.5, "tolerance": 0.1, "hardness": 0.8}.
@@ -543,6 +546,8 @@ def painter_bake_sets(texture_sets_json: str | list[str] = "*", maps_json: str |
         distances, size); link_maps_json e.g. ["AO", "Curvature"] links those bakers'
         settings too. unlink=true removes the links (with link_maps_json, those bakers' too).
         bake=false: only link / unlink.
+    Painter switches to its Baking mode to bake; it is put back in the mode it was in
+    ("ui_mode") when the queue ends.
     Returns each set's status, time and whether its settings were put back. Cancel with
     painter_baking_status(cancel=true). painter_texture_set_tools(action="mesh_maps") lists
     what is baked."""

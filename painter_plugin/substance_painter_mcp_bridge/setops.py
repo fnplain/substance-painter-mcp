@@ -71,13 +71,34 @@ def _mode(node: Any, ct: Any) -> Any:
     return _cname(_try(lambda: node.get_blending_mode(ct)))
 
 
+def _stack_channels(node: Any) -> list[Any]:
+    return list(_try(lambda: node.get_stack().all_channels()) or [])
+
+
 def _layer_channels(node: Any) -> list[Any]:
-    """The channels a layer or content effect works on: its active channels when it has them,
-    otherwise (groups, instances) every channel of its stack."""
+    """The channels a layer or content effect works on: its active channels when it has some;
+    otherwise every channel of its stack (paint layers and groups have no active channels, and
+    a new fill starts with none enabled but still blends every channel)."""
+    active = _try(lambda: node.active_channels)
+    if active:
+        return sorted(active, key=lambda c: str(_cname(c)))
+    return _stack_channels(node)
+
+
+#: nodes that hold painted content in any channel of the stack (no active channels in the API)
+_PAINTED = ("PaintLayer", "PaintEffect")
+
+
+def _content_channels(node: Any) -> tuple[list[Any], bool]:
+    """(channels whose content a node holds, whether that is only possibly so). Fills and
+    effects: their active channels. Paint layers and paint effects: every channel, since the
+    API cannot tell which ones hold paint. Groups and instances: none of their own."""
     active = _try(lambda: node.active_channels)
     if active is not None:
-        return sorted(active, key=lambda c: str(_cname(c)))
-    return list(_try(lambda: node.get_stack().all_channels()) or [])
+        return list(active), False
+    if str(_cname(_try(node.get_type))) in _PAINTED:
+        return _stack_channels(node), True
+    return [], False
 
 
 def _texts(obj: Any, attr: str) -> Any:
@@ -139,18 +160,31 @@ def _new_channel_type(name: str) -> Any:
 
 
 def _channel_users(stack: Any, ct: Any) -> list[dict[str, Any]]:
-    """Layers and content effects that have ``ct`` enabled (their content in it would be lost)."""
+    """Layers and content effects that have ``ct`` enabled (their content in it would be lost);
+    paint layers are listed as "may hold paint"."""
     users = []
     for node, path, where in _walk(stack):
         if where == "mask":
             continue
-        active = _try(lambda n=node: n.active_channels)
-        if active is None or ct not in active:
+        chans, maybe = _content_channels(node)
+        if ct not in chans:
             continue
-        users.append(
-            {"uid": node.uid(), "path": " / ".join(path), "hidden": _mode(node, ct) == "Disable"}
-        )
+        row = {"uid": node.uid(), "path": " / ".join(path), "hidden": _mode(node, ct) == "Disable"}
+        if maybe:
+            row["may_hold_paint"] = True
+        users.append(row)
     return users
+
+
+def _first_stack(ts: Any, name: Any = None) -> Any:
+    """A texture set's stack by name, else its first one (``get_stack("")`` only works when the
+    material is not layered)."""
+    if name:
+        return ts.get_stack(name)
+    stacks = _try(ts.all_stacks) or []
+    if not stacks:
+        raise OpError(f"Texture set {tsn(ts)!r} has no stacks.", kind="no_stack")
+    return stacks[0]
 
 
 @op("channels.set")
@@ -175,7 +209,7 @@ def channels_set(params: dict[str, Any]) -> dict[str, Any]:
         f"Claude: {'remove' if remove else 'set'} channel {name}", not dry and len(sets) > 1
     ):
         for ts in sets:
-            stack = ts.get_stack(params.get("stack_name") or "")
+            stack = _first_stack(ts, params.get("stack_name"))
             row: dict[str, Any] = {"texture_set": tsn(ts)}
             if remove:
                 try:
@@ -220,8 +254,8 @@ def channels_usage(params: dict[str, Any]) -> dict[str, Any]:
     """Per texture set (``texture_set``: name, list or "*", default all) and channel: format,
     working memory, how many layers and content effects have it enabled, where it is hidden,
     and the channels no layer uses (candidates for removal: they still cost memory and export
-    time). A paint layer counts as using a channel when the channel is enabled on it, painted
-    or not."""
+    time). Fills and effects count for their enabled channels; a paint layer counts for every
+    channel ("paint_layers"), since the API cannot tell which ones hold paint."""
     out = []
     for ts in texture_sets(params.get("texture_set") or "*"):
         res = _try(ts.get_resolution)
@@ -234,18 +268,23 @@ def channels_usage(params: dict[str, Any]) -> dict[str, Any]:
                     "format": marshal.value(_try(ch.format)),
                     "mb": round(px * _channel_bytes(ch) / 2**20, 1),
                     "used_by": 0,
+                    "paint_layers": 0,
                     "hidden_on": [],
                 }
             for node, path, where in _walk(st):
                 if where == "mask":
                     continue
-                active = _try(lambda n=node: n.active_channels)
-                for ct in active or []:
+                used, maybe = _content_channels(node)
+                for ct in used:
                     c = chans.get(_cname(ct))
                     if c is None:
                         continue
                     c["used_by"] += 1
-                    if _mode(node, ct) == "Disable":
+                    if maybe:
+                        c["paint_layers"] += 1
+                for ct in _stack_channels(node):
+                    c = chans.get(_cname(ct))
+                    if c is not None and _mode(node, ct) == "Disable":
                         c["hidden_on"].append({"uid": node.uid(), "path": " / ".join(path)})
             unused = sorted(n for n, c in chans.items() if c["used_by"] == 0)
             row: dict[str, Any] = {
@@ -262,12 +301,17 @@ def channels_usage(params: dict[str, Any]) -> dict[str, Any]:
 
 
 _MEMO = "hidden_channel_blending"
-#: blending a channel gets back when no earlier mode was remembered (Painter's defaults for a
-#: new layer; Height adds rather than replaces)
-DEFAULT_BLEND = {"Height": "LinearDodge", "Displacement": "LinearDodge"}
+#: blending a channel gets back when no earlier mode was remembered: Painter's defaults for a
+#: new fill or paint layer (measured on 12.2: Height adds, Normal combines as a detail map)
+DEFAULT_BLEND = {
+    "Height": "LinearDodge",
+    "Displacement": "LinearDodge",
+    "Normal": "NormalMapDetail",
+}
 
 
-def _memo_load() -> dict[str, dict[str, str]]:
+def _memo_load() -> dict[str, dict[str, Any]]:
+    """{uid: {"texture_set", "layer", "modes": {channel: blending}}} from the project."""
     md = project.Metadata("claude")
     if _MEMO not in (_try(md.list) or []):
         return {}
@@ -277,36 +321,84 @@ def _memo_load() -> dict[str, dict[str, str]]:
             raw = json.loads(raw)
         except ValueError:
             return {}
-    return (
-        {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)}
-        if isinstance(raw, dict)
-        else {}
-    )
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for k, v in raw.items():
+        if isinstance(v, dict):
+            out[str(k)] = v if isinstance(v.get("modes"), dict) else {"modes": dict(v)}
+    return out
 
 
-def _memo_save(memo: dict[str, dict[str, str]]) -> None:
+def _memo_save(memo: dict[str, dict[str, Any]]) -> None:
     project.Metadata("claude").set(_MEMO, json.dumps(memo, sort_keys=True))
 
 
+def _fingerprint(node: Any) -> dict[str, Any]:
+    ts = _try(node.get_texture_set)
+    return {"texture_set": tsn(ts) if ts is not None else None, "layer": _try(node.get_name)}
+
+
+def _memo_entry(memo: dict[str, dict[str, Any]], node: Any) -> tuple[dict[str, str], bool]:
+    """The remembered modes of ``node`` and whether an entry under its uid was dropped because
+    it was written for another layer (uids are only trusted with the same set and name)."""
+    key = str(node.uid())
+    fp = _fingerprint(node)
+    entry = memo.get(key)
+    stale = False
+    if entry is not None and any(
+        entry.get(k) is not None and entry.get(k) != v for k, v in fp.items()
+    ):
+        entry, stale = None, True
+    if entry is None:
+        entry = {**fp, "modes": {}}
+        memo[key] = entry
+    entry.update(fp)
+    return entry["modes"], stale
+
+
 def _hidden(node: Any) -> list[str]:
-    return [str(_cname(ct)) for ct in _layer_channels(node) if _mode(node, ct) == "Disable"]
+    return [str(_cname(ct)) for ct in _stack_channels(node) if _mode(node, ct) == "Disable"]
 
 
-def _resolve(node: Any, names: Any) -> list[Any]:
+def _resolve(node: Any, names: Any, showing: bool = False) -> list[Any]:
     stack = node.get_stack()
     if isinstance(names, str) and names.strip().lower() in ("all", "*"):
+        if showing:  # every hidden channel, enabled or not
+            return [c for c in _stack_channels(node) if _mode(node, c) == "Disable"]
         return _layer_channels(node)
     return [channel_type(n, stack) for n in _listify(names)]
+
+
+def _check_layer(uid: int, solo: Any) -> Any:
+    node = _node(uid)
+    if _try(node.is_in_mask_stack):
+        raise OpError(
+            f"{uid} is in a mask stack: mask effects have one blending mode, no channels.",
+            kind="bad_node_type",
+        )
+    if not _try(node.has_blending):
+        raise OpError(f"{uid} has no per-channel blending.", kind="bad_node_type")
+    if solo:
+        keep = channel_type(solo, node.get_stack())
+        if keep not in _layer_channels(node):
+            raise OpError(
+                f"{_cname(keep)} is not enabled on {uid}; enable it first "
+                "(painter_set_layer active_channels).",
+                kind="bad_params",
+            )
+    return node
 
 
 @op("channels.layer")
 def channels_layer(params: dict[str, Any]) -> dict[str, Any]:
     """Hide, show or solo channels of layers or content effects (``uid`` or ``uids``) in one undo
-    step. ``hide``: channel names or "all"; ``show``: names, "all", or {channel: blending mode}
-    to choose the mode; ``solo``: one channel stays, the layer's others are hidden. A hidden
-    channel's blending is Disable, as in Painter's layer stack; the mode it had is remembered
-    in the project (metadata "claude") so ``show`` restores it, also after a reopen. With no
-    uids: every layer that has hidden channels (``texture_set`` limits the search)."""
+    step. ``hide``: channel names or "all"; ``show``: names, "all" (every hidden one), or
+    {channel: blending mode} to choose the mode; ``solo``: one channel stays, the layer's others
+    are hidden. A hidden channel's blending is Disable, as in Painter's layer stack; the mode it
+    had is remembered in the project (metadata "claude", with the layer's set and name) so
+    ``show`` restores it, else Painter's default for a new layer. With no uids: every layer
+    that has hidden channels (``texture_set`` limits the search)."""
     uids = params.get("uids")
     if uids is None and params.get("uid") is not None:
         uids = [params["uid"]]
@@ -323,12 +415,14 @@ def channels_layer(params: dict[str, Any]) -> dict[str, Any]:
                         continue
                     h = _hidden(node)
                     if h:
+                        entry = memo.get(str(node.uid())) or {}
+                        same = all(entry.get(k) in (None, v) for k, v in _fingerprint(node).items())
                         found.append(
                             {
                                 "uid": node.uid(),
                                 "path": " / ".join(path),
                                 "hidden": h,
-                                "remembered": memo.get(str(node.uid()), {}),
+                                "remembered": entry.get("modes", {}) if same else {},
                             }
                         )
         return {"layers_with_hidden_channels": found}
@@ -336,71 +430,66 @@ def channels_layer(params: dict[str, Any]) -> dict[str, Any]:
         raise OpError(
             "solo is on its own: it hides every other channel of the layer.", kind="bad_params"
         )
+    if not (hide or show or solo):
+        raise OpError("Give hide, show or solo.", kind="bad_params")
+    # check every layer before changing any
+    nodes = [(int(u), _check_layer(int(u), solo)) for u in _listify(uids)]
     out = []
-    with scope.modification("Claude: layer channels"):
-        for uid in [int(u) for u in _listify(uids)]:
-            node = _node(uid)
-            if _try(node.is_in_mask_stack):
-                raise OpError(
-                    f"{uid} is in a mask stack: mask effects have one blending mode, no channels.",
-                    kind="bad_node_type",
-                )
-            if not _try(node.has_blending):
-                raise OpError(f"{uid} has no per-channel blending.", kind="bad_node_type")
-            entry = memo.setdefault(str(uid), {})
-            to_hide: list[Any] = []
-            to_show: dict[Any, Any] = {}
-            if solo:
-                keep = channel_type(solo, node.get_stack())
-                if keep not in _layer_channels(node):
-                    raise OpError(
-                        f"{_cname(keep)} is not enabled on {uid}; enable it first "
-                        "(painter_set_layer active_channels).",
-                        kind="bad_params",
-                    )
-                to_hide = [c for c in _layer_channels(node) if c != keep]
-                to_show = {keep: None}
-            if hide:
-                to_hide = _resolve(node, hide)
-            if show:
-                if isinstance(show, dict):
-                    to_show = {channel_type(k, node.get_stack()): v for k, v in show.items()}
-                else:
-                    to_show = {c: None for c in _resolve(node, show)}
-            changed: dict[str, Any] = {}
-            for ct in to_hide:
-                name = str(_cname(ct))
-                cur = _mode(node, ct)
-                if cur is None:
-                    changed[name] = "skipped: the layer does not blend this channel"
-                    continue
-                if cur != "Disable":
-                    try:
-                        node.set_blending_mode(blending("Disable"), ct)
-                    except Exception as exc:  # noqa: BLE001 - e.g. a channel the layer does not use
-                        changed[name] = f"skipped: {exc}"
+    try:
+        with scope.modification("Claude: layer channels"):
+            for uid, node in nodes:
+                modes, stale = _memo_entry(memo, node)
+                to_hide: list[Any] = []
+                to_show: dict[Any, Any] = {}
+                if solo:
+                    keep = channel_type(solo, node.get_stack())
+                    to_hide = [c for c in _layer_channels(node) if c != keep]
+                    to_show = {keep: None}
+                if hide:
+                    to_hide = _resolve(node, hide)
+                if show:
+                    if isinstance(show, dict):
+                        to_show = {channel_type(k, node.get_stack()): v for k, v in show.items()}
+                    else:
+                        to_show = {c: None for c in _resolve(node, show, showing=True)}
+                changed: dict[str, Any] = {}
+                for ct in to_hide:
+                    name = str(_cname(ct))
+                    cur = _mode(node, ct)
+                    if cur is None:
+                        changed[name] = "skipped: the layer does not blend this channel"
                         continue
-                    entry[name] = str(cur)
-                    changed[name] = "hidden"
-            for ct, mode in to_show.items():
-                name = str(_cname(ct))
-                cur = _mode(node, ct)
-                if cur == "Disable":
-                    back = mode or entry.get(name) or DEFAULT_BLEND.get(name, "Normal")
-                    node.set_blending_mode(blending(back), ct)
-                    changed[name] = f"shown ({back})"
-                entry.pop(name, None)
-            if not entry:
-                memo.pop(str(uid), None)
-            out.append(
-                {
+                    if cur != "Disable":
+                        try:
+                            node.set_blending_mode(blending("Disable"), ct)
+                        except Exception as exc:  # noqa: BLE001 - e.g. a channel it does not use
+                            changed[name] = f"skipped: {exc}"
+                            continue
+                        modes[name] = str(cur)
+                        changed[name] = "hidden"
+                for ct, mode in to_show.items():
+                    name = str(_cname(ct))
+                    cur = _mode(node, ct)
+                    if cur == "Disable":
+                        back = mode or modes.get(name) or DEFAULT_BLEND.get(name, "Normal")
+                        node.set_blending_mode(blending(back), ct)
+                        changed[name] = f"shown ({back})"
+                    modes.pop(name, None)
+                if not modes:
+                    memo.pop(str(uid), None)
+                row = {
                     "uid": uid,
                     "name": _try(node.get_name),
                     "changed": changed,
                     "hidden": _hidden(node),
                 }
-            )
-    _memo_save(memo)
+                if stale:
+                    row["note"] = (
+                        "modes remembered under this uid were for another layer and were dropped"
+                    )
+                out.append(row)
+    finally:
+        _memo_save(memo)  # what was changed before a failure must still be restorable
     return {"layers": out}
 
 
@@ -522,6 +611,25 @@ def _step_to(combo: Any, idx: int, action: Any) -> bool:
     return combo.currentIndex() == idx
 
 
+#: the viewer's shortcut that cycles through each section of the menu
+_STEP_ACTION = {"channel": "DISPLAY_NEXT_CHANNEL", "mesh": "DISPLAY_NEXT_ADDITIONAL_MAP"}
+
+
+def _shortcut_to(combo: Any, items: list[str], idx: int, actions: dict[str, Any]) -> str | None:
+    """Reach entry ``idx`` with the viewer's own actions: M for Material, C cycles the
+    channels, B the mesh maps. Lighting has no shortcut."""
+    sec = {i: s for i, _n, s in view_items(items)}.get(idx)
+    if sec == "mode":
+        act = actions.get("DISPLAY_MATERIAL") if _norm(items[idx]) == "material" else None
+        if act is None:
+            return None
+        act.trigger()
+        _process_events()
+        return "shortcut" if combo.currentIndex() == idx else None
+    act = actions.get(_STEP_ACTION.get(sec, ""))
+    return "shortcut" if _step_to(combo, idx, act) else None
+
+
 @op("display.channel_view")
 def display_channel_view(params: dict[str, Any]) -> dict[str, Any]:
     """The 3D viewport's view (Painter's "Material" menu; shortcuts M, C, B): with ``view`` set it
@@ -552,7 +660,8 @@ def display_channel_view(params: dict[str, Any]) -> dict[str, Any]:
                 f"mesh maps (prefix mesh:): {choices['mesh']}.",
                 kind="bad_params",
             )
-        if combo.currentIndex() == idx:
+        orig = combo.currentIndex()
+        if orig == idx:
             how = "already"
         else:
             if method == "menu":
@@ -560,29 +669,17 @@ def display_channel_view(params: dict[str, Any]) -> dict[str, Any]:
                 combo.activated.emit(idx)  # the viewer may only listen to user activation
                 _process_events()
                 how = "menu"
-            if (
-                combo.currentIndex() != idx
-            ):  # not switched yet: step with the viewer's own shortcuts
-                sec = {i: s for i, _n, s in view_items(items)}.get(idx)
-                if (
-                    sec == "mode"
-                    and _norm(items[idx]) == "material"
-                    and actions.get("DISPLAY_MATERIAL")
-                ):
-                    actions["DISPLAY_MATERIAL"].trigger()
-                    _process_events()
-                    how = "shortcut"
-                else:
-                    act = actions.get(
-                        "DISPLAY_NEXT_CHANNEL"
-                        if sec == "channel"
-                        else "DISPLAY_NEXT_ADDITIONAL_MAP"
-                    )
-                    how = "shortcut" if _step_to(combo, idx, act) else None
+            if combo.currentIndex() != idx:  # not switched: step with the viewer's own shortcuts
+                how = _shortcut_to(combo, items, idx, actions)
             if combo.currentIndex() != idx:
+                shown = combo.currentText()
+                if combo.currentIndex() != orig:  # leave the view as it was
+                    combo.setCurrentIndex(orig)
+                    combo.activated.emit(orig)
+                    _process_events()
                 raise OpError(
-                    f"Painter did not switch the view to {items[idx]!r} (it shows "
-                    f"{combo.currentText()!r}).",
+                    f"Painter did not switch the view to {items[idx]!r} (it showed {shown!r}; "
+                    f"now {combo.currentText()!r}).",
                     kind="unsupported",
                 )
     out: dict[str, Any] = {"view": combo.currentText(), "choices": choices}
@@ -671,6 +768,7 @@ _q: dict[str, Any] = {
     "pending": [],
     "done": [],
     "current": None,
+    "ending": None,
     "stop": None,
     "connected": False,
     "usages": None,
@@ -680,6 +778,8 @@ _q: dict[str, Any] = {
     "skipped": [],
     "started": None,
     "finished": None,
+    "ui_before": None,
+    "ui_mode": None,
 }
 
 
@@ -689,20 +789,21 @@ def _bake_state() -> dict[str, Any]:
     return ops._bake_state
 
 
-def _override(ts: Any) -> dict[str, Any]:
-    """Apply this run's maps / size to one texture set; return what to put back."""
+def _override(ts: Any, saved: dict[str, Any]) -> None:
+    """Apply this run's maps / size to one texture set, noting in ``saved`` what to put back
+    as each setting changes (so a failure halfway still restores the first one)."""
     bp = baking.BakingParameters.from_texture_set(ts)
-    saved: dict[str, Any] = {}
     if _q["usages"] is not None:
-        saved["enabled"] = list(bp.get_enabled_bakers())
+        before = list(bp.get_enabled_bakers())
         bp.set_enabled_bakers(list(_q["usages"]))
+        saved["enabled"] = before
     if _q["size"] is not None:
         prop = bp.common().get("OutputSize")
         if prop is None:
             raise OpError("This Painter has no OutputSize baking parameter.", kind="unsupported")
-        saved["size"] = prop.value()
+        before = prop.value()
         baking.BakingParameters.set({prop: tuple(_q["size"])})
-    return saved
+        saved["size"] = before
 
 
 def _restore(name: str, saved: dict[str, Any] | None) -> Any:
@@ -720,14 +821,41 @@ def _restore(name: str, saved: dict[str, Any] | None) -> Any:
         return f"could not put the settings back: {exc}"
 
 
+def ui_mode() -> Any:
+    """Painter's UI mode (Edition, Visualisation, Baking), or None where the API has none."""
+    try:
+        import substance_painter.ui as spui
+
+        return spui.get_current_mode()
+    except Exception:  # noqa: BLE001 - older API, or no UI service
+        return None
+
+
+def return_ui_mode(before: Any) -> Any:
+    """Baking switches Painter to its Baking mode and leaves it there: go back to the mode
+    Painter was in before (unless that was Baking). Returns the mode now, or an error."""
+    if before is None:
+        return None
+    try:
+        import substance_painter.ui as spui
+
+        now = spui.get_current_mode()
+        if now != before and _cname(now) == "Baking" and _cname(before) != "Baking":
+            spui.switch_to_mode(before)
+            now = spui.get_current_mode()
+        return _cname(now)
+    except Exception as exc:  # noqa: BLE001 - report it, the bake itself is done
+        return f"could not leave the Baking mode: {exc}"
+
+
 def _bake_next() -> None:
     state = _bake_state()
     while _q["pending"]:
         name = _q["pending"].pop(0)
-        saved = None
+        saved: dict[str, Any] = {}
         try:
             ts = _texture_set(name)
-            saved = _override(ts)
+            _override(ts, saved)
             if _q["keep"]:
                 saved = {}
             _q["current"] = {"texture_set": name, "started": time.time(), "saved": saved}
@@ -749,27 +877,42 @@ def _bake_next() -> None:
     _q["stop"] = None
     if _q["started"] and not _q["finished"]:
         _q["finished"] = time.time()
+        if any(d.get("status") != "Error" for d in _q["done"]):
+            _q["ui_mode"] = return_ui_mode(_q.get("ui_before"))
 
 
 def _on_bake_end(evt: Any) -> None:
+    """BakingProcessEnded: note the result now, put settings back and start the next set once
+    Painter is no longer busy finishing the bake."""
     cur = _q.get("current")
     if cur is None:
         return
-    status = marshal.value(getattr(evt, "status", None))
-    _q["done"].append(
-        {
-            "texture_set": cur["texture_set"],
-            "status": status,
-            "seconds": round(time.time() - cur["started"], 1),
-            "restored": _restore(cur["texture_set"], cur.get("saved")),
-        }
-    )
+    _q["ending"] = {
+        **cur,
+        "status": marshal.value(getattr(evt, "status", None)),
+        "seconds": round(time.time() - cur["started"], 1),
+    }
     _q["current"] = None
     _q["stop"] = None
-    if "cancel" in str(status).lower() or _q["cancelled"]:
-        _q["skipped"] += _q["pending"]
-        _q["pending"] = []
-    project.execute_when_not_busy(_bake_next)
+    project.execute_when_not_busy(_after_bake)
+
+
+def _after_bake() -> None:
+    end = _q.get("ending")
+    if end is not None:
+        _q["ending"] = None
+        _q["done"].append(
+            {
+                "texture_set": end["texture_set"],
+                "status": end["status"],
+                "seconds": end["seconds"],
+                "restored": _restore(end["texture_set"], end.get("saved")),
+            }
+        )
+        if "cancel" in str(end["status"]).lower() or _q["cancelled"]:
+            _q["skipped"] += _q["pending"]
+            _q["pending"] = []
+    _bake_next()
 
 
 def _connect() -> None:
@@ -780,7 +923,7 @@ def _connect() -> None:
 
 def bake_status() -> dict[str, Any]:
     cur = _q["current"]
-    running = cur is not None or bool(_q["pending"])
+    running = cur is not None or bool(_q["pending"]) or _q.get("ending") is not None
     out: dict[str, Any] = {
         "running": running,
         "current": None
@@ -802,7 +945,14 @@ def bake_status() -> dict[str, Any]:
         out["skipped"] = list(_q["skipped"])
     if _q["started"] and not running and _q["finished"]:
         out["total_seconds"] = round(_q["finished"] - _q["started"], 1)
+        if _q.get("ui_mode"):
+            out["ui_mode"] = _q["ui_mode"]
     return out
+
+
+def queue_busy() -> bool:
+    """A queue is baking, waiting to start its next set, or finishing one."""
+    return _q["current"] is not None or bool(_q["pending"]) or _q.get("ending") is not None
 
 
 @op("bake.run")
@@ -811,11 +961,12 @@ def bake_run(params: dict[str, Any]) -> dict[str, Any]:
     these (AO, Curvature, Normal, WorldSpaceNormal, ID, Position, Thickness, Height, Opacity,
     BentNormals, or "all"); ``size``: output size (2048 or [w, h]). Both apply to this run
     only: each set's enabled maps and size are put back when its bake ends, unless
-    ``keep_settings``. No texture_sets: progress. ``cancel``: stop the running bake and skip
-    the rest (the stopped set's settings are put back too)."""
-    _require_project()
+    ``keep_settings``. When the queue ends Painter goes back to the UI mode it was in (baking
+    switches it to the Baking mode). No texture_sets: progress (no project needed).
+    ``cancel``: stop the running bake and skip the rest (the stopped set's settings are put
+    back too)."""
     if params.get("cancel"):
-        if _q["current"] is None and not _q["pending"]:
+        if not queue_busy():
             return {**bake_status(), "cancelled": False, "reason": "no bake queue is running"}
         _q["cancelled"] = True
         _q["skipped"] += _q["pending"]
@@ -826,8 +977,8 @@ def bake_run(params: dict[str, Any]) -> dict[str, Any]:
         return {"cancelled": True, **bake_status()}
     names = params.get("texture_sets")
     if not names:
-        return bake_status()
-    if _q["current"] is not None or _q["pending"]:
+        return bake_status()  # progress needs no project: the last run's result stays readable
+    if queue_busy():
         raise OpError(
             "A bake queue is already running; poll it, or cancel it first.", kind="bake_in_progress"
         )
@@ -842,6 +993,7 @@ def bake_run(params: dict[str, Any]) -> dict[str, Any]:
             "pending": [tsn(s) for s in sets],
             "done": [],
             "current": None,
+            "ending": None,
             "stop": None,
             "usages": usages,
             "size": size,
@@ -850,6 +1002,8 @@ def bake_run(params: dict[str, Any]) -> dict[str, Any]:
             "skipped": [],
             "started": time.time(),
             "finished": None,
+            "ui_before": ui_mode(),
+            "ui_mode": None,
         }
     )
     _bake_next()
@@ -1017,7 +1171,10 @@ def textureset_uv_tiles(params: dict[str, Any]) -> dict[str, Any]:
             "note": "This texture set does not use UV tiles (UDIM).",
         }
     changed = []
-    for attr, values in (("name", params.get("names")), ("description", params.get("descriptions"))):
+    for attr, values in (
+        ("name", params.get("names")),
+        ("description", params.get("descriptions")),
+    ):
         for k, v in (values or {}).items():
             _set_text(_tile(ts, k), attr, v)
             changed.append({"tile": str(k), attr: v})

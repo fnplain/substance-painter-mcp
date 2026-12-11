@@ -127,7 +127,7 @@ def test_solo_and_show_with_a_chosen_mode_and_defaults(P):
     uid = P.call("layers.insert_fill", name="Rough")["uid"]
     node = F.STATE["nodes"][uid]
     out = P.call("channels.layer", uid=uid, solo="roughness")
-    assert out["layers"][0]["hidden"] == ["BaseColor", "BaseMetalness", "Height", "Normal"]
+    assert sorted(out["layers"][0]["hidden"]) == ["BaseColor", "BaseMetalness", "Height", "Normal"]
     # hidden in Painter's own UI (nothing remembered): Height comes back adding, others Normal
     import substance_painter.project as pj
 
@@ -140,6 +140,78 @@ def test_solo_and_show_with_a_chosen_mode_and_defaults(P):
         P.call("channels.layer", uid=uid, solo="roughness", hide=["height"])
     with pytest.raises(P.OpError, match="Name the layers"):
         P.call("channels.layer", hide=["height"])
+
+
+def test_a_new_fill_with_no_channels_enabled_still_hides_and_shows(P):
+    # live 12.2: a new fill has no active channel but blends every channel of the stack
+    uid = P.call("layers.insert_fill", name="Empty fill")["uid"]
+    node = F.STATE["nodes"][uid]
+    node._active = set()
+    out = P.call("channels.layer", uid=uid, hide=["roughness", "height"])
+    assert sorted(out["layers"][0]["hidden"]) == ["Height", "SpecularRoughness"]
+    found = P.call("channels.layer")["layers_with_hidden_channels"]
+    assert found[0]["uid"] == uid and sorted(found[0]["hidden"]) == ["Height", "SpecularRoughness"]
+    back = P.call("channels.layer", uid=uid, show="all")["layers"][0]
+    assert back["changed"] == {"Height": "shown (Normal)", "SpecularRoughness": "shown (Normal)"}
+    assert back["hidden"] == []
+
+
+def test_show_falls_back_to_painters_defaults_for_a_new_layer(P):
+    import substance_painter.layerstack as ls
+
+    uid = P.call("layers.insert_paint", name="Paint")["uid"]
+    node = F.STATE["nodes"][uid]
+    for c in ("Normal", "Height"):
+        node.set_blending_mode(ls.BlendingMode.Disable, ct(c))  # hidden in Painter's own UI
+    P.call("channels.layer", uid=uid, show="all")
+    assert node.get_blending_mode(ct("Normal")).name == "NormalMapDetail"
+    assert node.get_blending_mode(ct("Height")).name == "LinearDodge"
+
+
+def test_paint_layers_count_for_every_channel(P):
+    uid = P.call("layers.insert_paint", name="Hand painted")["uid"]
+    b = P.call("channels.usage")["texture_sets"][0]
+    assert b["unused"] == [] and b["channels"]["BaseColor"]["paint_layers"] == 1
+    lost = P.call("channels.set", channel="height", remove=True, dry_run=True)["texture_sets"][0]
+    assert lost["content_lost_in"] == [
+        {"uid": uid, "path": "Hand painted", "hidden": False, "may_hold_paint": True}
+    ]
+
+
+def test_layers_are_checked_before_any_is_changed(P):
+    good = P.call("layers.insert_fill", name="Good")["uid"]
+    masked = P.call("layers.insert_fill", name="Masked")["uid"]
+    eff = P.call("effects.insert", kind="levels", uid=masked, stack="mask")["inserted"][0]["uid"]
+    with pytest.raises(P.OpError, match="mask stack"):
+        P.call("channels.layer", uids=[good, eff], hide="all")
+    assert P.call("channels.layer")["layers_with_hidden_channels"] == []
+
+
+def test_memory_of_another_layer_under_the_same_uid_is_not_used(P):
+    import substance_painter.layerstack as ls
+    import substance_painter.project as pj
+
+    uid = P.call("layers.insert_fill", name="Grime")["uid"]
+    node = F.STATE["nodes"][uid]
+    node.set_blending_mode(ls.BlendingMode.Multiply, ct("BaseColor"))
+    P.call("channels.layer", uid=uid, hide=["base color"])
+    memo = json.loads(pj.Metadata("claude").get("hidden_channel_blending"))
+    assert memo[str(uid)] == {
+        "layer": "Grime",
+        "texture_set": "Body",
+        "modes": {"BaseColor": "Multiply"},
+    }
+    memo[str(uid)]["layer"] = "Some other layer"  # e.g. uids handed out again after a reopen
+    pj.Metadata("claude").set("hidden_channel_blending", json.dumps(memo))
+    out = P.call("channels.layer", uid=uid, show=["base color"])["layers"][0]
+    assert out["changed"] == {"BaseColor": "shown (Normal)"} and "another layer" in out["note"]
+
+
+def test_layer_channels_on_a_layered_material_use_its_first_stack(P, monkeypatch):
+    t = body()
+    monkeypatch.setattr(t, "get_stack", lambda name="": (_ for _ in ()).throw(ValueError(name)))
+    out = P.call("channels.set", channel="Opacity", format="L8")
+    assert out["texture_sets"][0]["added"]
 
 
 def test_mask_effects_have_no_channels(P):
@@ -262,6 +334,16 @@ def test_channel_view_by_menu_and_by_shortcut(P, monkeypatch):
     monkeypatch.setattr(setops, "_view_widgets", lambda: (Combo(LIVE_ITEMS, follows=False), [], {}))
     with pytest.raises(P.OpError, match="did not switch"):
         P.call("display.channel_view", view="height")
+    # Lighting has no shortcut: the mesh-map one must not be pressed, the view stays as it was
+    stuck = Combo(LIVE_ITEMS, follows=False)
+    stuck.idx = 5
+    maps = StepAction(stuck, [12, 13])
+    monkeypatch.setattr(
+        setops, "_view_widgets", lambda: (stuck, [], {"DISPLAY_NEXT_ADDITIONAL_MAP": maps})
+    )
+    with pytest.raises(P.OpError, match="did not switch the view to 'Lighting'"):
+        P.call("display.channel_view", view="lighting")
+    assert stuck.currentText() == "Roughness"
     with pytest.raises(P.OpError, match="No view 'sparkle'"):
         P.call("display.channel_view", view="sparkle")
     monkeypatch.setattr(setops, "_view_widgets", lambda: (None, [], {}))
@@ -296,6 +378,58 @@ def test_bake_only_ao_at_4k_then_settings_come_back(P):
     assert all(d["status"] == "Success" and d["restored"] is True for d in st["done"])
     assert "total_seconds" in st
     assert F.STATE["bake"]["Wings"]["common"]["OutputSize"].value() == (11, 11)
+
+
+def test_the_queue_goes_back_to_the_painting_mode_when_it_ends(P):
+    P.call("bake.run", texture_sets="*", maps=["AO"])
+    assert F.STATE["ui_mode"] == "Baking"
+    F.fire("BakingProcessEnded", status="Success")
+    assert F.STATE["ui_mode"] == "Baking"  # still baking Wings
+    F.fire("BakingProcessEnded", status="Success")
+    st = P.call("bake.run")
+    assert F.STATE["ui_mode"] == "Edition" and st["ui_mode"] == "Edition"
+    assert ("switch_to_mode", "Edition") in F.STATE["log"]
+
+
+def test_a_single_bake_also_goes_back_and_waits_for_a_queue(P):
+    from substance_painter_mcp_bridge import ops, setops
+
+    ops._events_connected = False
+    ops.connect_events()  # the plugin does this when it starts
+    P.call("baking.bake", texture_set="Wings")
+    assert F.STATE["ui_mode"] == "Baking"
+    F.fire("BakingProcessEnded", status="Success")
+    assert F.STATE["ui_mode"] == "Edition"
+    assert P.call("baking.status")["ui_mode"] == "Edition"
+    # a queue between two sets (its next bake not started yet) is still busy
+    setops._q["ending"] = {"texture_set": "Body"}
+    try:
+        with pytest.raises(P.OpError, match="already running"):
+            P.call("baking.bake")
+    finally:
+        setops._q["ending"] = None
+
+
+def test_a_half_applied_override_is_put_back(P, monkeypatch):
+    import substance_painter.baking as bk
+
+    def refuse(values):
+        raise RuntimeError("OutputSize is locked")
+
+    monkeypatch.setattr(bk.BakingParameters, "set", staticmethod(refuse))
+    out = P.call("bake.run", texture_sets="Body", maps=["AO"], size=4096)
+    assert out["done"][0]["status"] == "Error" and out["done"][0]["restored"] is True
+    assert [u.name for u in F.STATE["bake"]["Body"]["enabled"]] == ["AO", "Curvature"]
+
+
+def test_progress_and_cancel_need_no_project(P, monkeypatch):
+    import substance_painter.project as pj
+
+    monkeypatch.setattr(pj, "is_open", lambda: False)
+    assert P.call("bake.run")["running"] is False
+    assert P.call("bake.run", cancel=True)["cancelled"] is False
+    with pytest.raises(P.OpError, match="No project"):
+        P.call("bake.run", texture_sets="*")
 
 
 def test_keep_settings_leaves_the_run_settings(P):
@@ -420,6 +554,29 @@ def test_rename_writes_description_and_reports_an_unsupported_name(P):
         P.call("textureset.rename", texture_set="Wings", name="Wing")
     with pytest.raises(P.OpError, match="already called"):
         P.call("textureset.rename", texture_set="Wings", name="Body")
+
+
+def test_names_are_written_through_a_property_as_on_12_2(P):
+    from substance_painter_mcp_bridge.setops import _set_text
+
+    class Tile:  # 12.2: TextureSet.name / description and UVTile.name are properties
+        def __init__(self):
+            self._name = "1001"
+
+        @property
+        def name(self):
+            return self._name
+
+        @name.setter
+        def name(self, v):
+            if not v:
+                raise ValueError("empty")
+            self._name = v
+
+    t = Tile()
+    assert _set_text(t, "name", "Wing left") == "property" and t.name == "Wing left"
+    with pytest.raises(P.OpError, match="refused"):
+        _set_text(t, "name", "")
 
 
 def test_mesh_reload_with_auto_unwrap(P, tmp_path, monkeypatch):
@@ -561,3 +718,58 @@ def test_tool_texture_set_actions_and_channels(tools):
     err = json.loads(tools.ch.painter_channels("hide", channels_json="roughness"))
     assert "uids_json" in err["error"]
     assert json.loads(tools.ch.painter_channels("view"))["error"]  # no viewport in the fake
+
+
+# ---------------------------------------------------------------------------
+# curves through levels
+# ---------------------------------------------------------------------------
+
+
+def test_a_curve_is_fitted_to_levels_settings(P):
+    from substance_painter_mcp_bridge.curves import fit_levels, levels_value
+
+    # a gamma curve with crushed blacks: levels can follow it exactly
+    want = {"input_min": 0.1, "input_max": 0.9, "gamma": 2.0, "output_min": 0.0, "output_max": 1.0}
+    pts = [[x / 10, levels_value(x / 10, want)] for x in range(11)]
+    fit = fit_levels(pts)
+    assert fit["max_error"] <= 0.01 and "note" not in fit
+    assert abs(fit["parameters"]["gamma"] - 2.0) < 0.1
+    # live 12.2: 0.25 with gamma 2 gives 0.0625
+    assert abs(levels_value(0.25, {**want, "input_min": 0, "input_max": 1}) - 0.0625) < 1e-9
+    s_curve = fit_levels(
+        [[0, 0], [0.1, 0.022], [0.2, 0.0676], [0.3, 0.1556], [0.4, 0.3029], [0.5, 0.5]]
+        + [[0.6, 0.6971], [0.7, 0.8444], [0.8, 0.9324], [0.9, 0.978], [1, 1]]
+    )
+    assert s_curve["max_error"] > 0.02 and "S-curve" in s_curve["note"]
+    # few points: the plainest settings (gamma 1, input range spanning the points)
+    assert fit_levels([[0, 0.2], [1, 0.8]])["parameters"]["gamma"] == 1.0
+    clip = fit_levels([[0.2, 0], [0.8, 1]])["parameters"]
+    assert (clip["input_min"], clip["input_max"], clip["gamma"]) == (0.2, 0.8, 1.0)
+    assert fit_levels([[0, 0], [0.5, 0.25], [1, 1]])["parameters"]["gamma"] == 2.0
+    down = fit_levels({0: 1, 1: 0})
+    assert down["inverted"] and down["max_error"] < 0.01
+    with pytest.raises(ValueError, match="two"):
+        fit_levels([[0.5, 0.5]])
+
+
+def test_levels_effect_by_curve(P):
+    uid = P.call("layers.insert_fill", name="Rough")["uid"]
+    out = P.call(
+        "effects.insert",
+        kind="levels",
+        uid=uid,
+        stack="content",
+        channel="roughness",
+        parameters={"curve": [[0, 0.2], [1, 0.8]], "clamp": True},
+    )
+    p = out["inserted"][0]["parameters"]
+    assert abs(p["output_min"] - 0.2) < 0.01 and abs(p["output_max"] - 0.8) < 0.01
+    assert out["curve_fit"]["max_error"] < 0.01
+    with pytest.raises(P.OpError, match="in and out go from 0 to 1"):
+        P.call(
+            "effects.insert",
+            kind="levels",
+            uid=uid,
+            stack="content",
+            parameters={"curve": [[0, 2], [1, 0]]},
+        )
