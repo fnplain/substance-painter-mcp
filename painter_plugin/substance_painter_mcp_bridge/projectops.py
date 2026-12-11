@@ -126,16 +126,37 @@ def _differs(have: Any, want: Any) -> bool:
 
 
 def _symmetry_action() -> Any:
-    from PySide6 import QtGui
+    """The paint tools' "Enable symmetry" action (objectName SYMMETRY). Confirmed live: it is
+    not a child of the main window, so every widget's actions are searched."""
+    from PySide6 import QtGui, QtWidgets
 
-    mw = _main_window()
-    for a in mw.findChildren(QtGui.QAction):
+    cached = _SYM.get("action")
+    try:
+        if cached is not None and cached.objectName() == "SYMMETRY":
+            return cached
+    except RuntimeError:
+        pass
+    candidates = []
+    try:
+        candidates += list(_main_window().findChildren(QtGui.QAction))
+    except Exception:  # noqa: BLE001
+        pass
+    for w in QtWidgets.QApplication.allWidgets():
         try:
-            if a.objectName() == "SYMMETRY":
+            candidates += list(w.actions())
+        except RuntimeError:
+            continue
+    for a in candidates:
+        try:
+            if a.objectName() == "SYMMETRY" and a.isCheckable():
+                _SYM["action"] = a
                 return a
         except RuntimeError:
             continue
     return None
+
+
+_SYM: dict[str, Any] = {}
 
 
 def _display_state(with_shaders: bool) -> dict[str, Any]:
@@ -362,6 +383,31 @@ def resource_update_outdated(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _exported(write, path: str, ext: str) -> dict[str, Any]:
+    """Run a smart-asset export and find the file it really wrote (the API's ``path`` may be
+    taken as the file or as its folder, and the extension may be added)."""
+    full = os.path.abspath(path)
+    if not full.lower().endswith(ext):
+        full += ext
+    folder = os.path.dirname(full)
+    os.makedirs(folder, exist_ok=True)
+    t0 = time.time() - 1.0
+
+    def fresh(d):
+        try:
+            return [os.path.join(d, f) for f in os.listdir(d) if f.lower().endswith(ext)
+                    and os.path.getmtime(os.path.join(d, f)) >= t0]
+        except OSError:
+            return []
+
+    write(full)
+    found = [full] if os.path.isfile(full) else fresh(folder) + (fresh(full) if os.path.isdir(full) else [])
+    if not found:
+        raise OpError(f"Painter reported no error but wrote no {ext} file at {full} or in {folder}.",
+                      kind="not_written")
+    return {"file": found[0], "exists": True, "bytes": os.path.getsize(found[0])}
+
+
 @op("resource.save_smart")
 def resource_save_smart(params: dict[str, Any]) -> dict[str, Any]:
     """Save a group as a smart material, or a layer's mask as a smart mask (``kind``:
@@ -376,8 +422,11 @@ def resource_save_smart(params: dict[str, Any]) -> dict[str, Any]:
                 "A smart material is made from a group (put the layers in one first).",
                 kind="bad_node_type",
             )
+        if not node.sub_layers():
+            raise OpError("The group is empty; Painter writes no smart material for it.",
+                          kind="empty_group")
         if path:
-            layerstack.export_as_smart_material(node, name, os.path.abspath(path))
+            return _exported(lambda p: layerstack.export_as_smart_material(node, name, p), path, ".spsm")
         else:
             res = layerstack.create_smart_material(node, name)
             return {"shelf_resource": marshal.value(res)}
@@ -387,18 +436,12 @@ def resource_save_smart(params: dict[str, Any]) -> dict[str, Any]:
                 "A smart mask is made from a layer that has a mask.", kind="bad_node_type"
             )
         if path:
-            layerstack.export_as_smart_mask(node, name, os.path.abspath(path))
+            return _exported(lambda p: layerstack.export_as_smart_mask(node, name, p), path, ".spmsk")
         else:
             res = layerstack.create_smart_mask(node, name)
             return {"shelf_resource": marshal.value(res)}
     else:
         raise OpError("kind: material or mask.", kind="bad_params")
-    full = os.path.abspath(path)
-    return {
-        "file": full,
-        "exists": os.path.isfile(full),
-        "bytes": _try(lambda: os.path.getsize(full)),
-    }
 
 
 @op("resource.import_shelf")
