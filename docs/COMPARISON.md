@@ -35,6 +35,10 @@ masks from a description; they hand the model Painter's raw calls.
 | Works with Painter minimised or behind other windows (Windows) | ✓ live | ✓ (no window needed) | ? |
 | One undo step per call, undo / redo, batch with dry run and rollback | ✓ live | ✓ | ~ (vvvssfffg) |
 | Engine export profiles with file check | ✓ live | ✓ | ✓ |
+| Export every texture set in one call: metal-rough and spec-gloss profiles, any Painter preset by name, or your own maps; size, format, bit depth, padding, dilation, UDIM tiles, dry run | ~ offline only | ✓ (one tool per setting) | ~ |
+| Save your own export preset into Painter (a real `.spexp` on the shelf, read back to verify) | ~ offline only (format decoded from Painter-written presets) | ✓ claimed ("tries known signatures") | ✗ |
+| Mesh export to FBX, OBJ, glTF, USD (also DAE, PLY; GLB packed here, with textures wired into glTF / GLB materials) | ~ offline only | ✓ OBJ / FBX / glTF / USD | ? |
+| Project settings at creation and on mesh reload (auto-unwrap, normal format, tangent space, UDIM, USD / glTF options) | ~ offline only | ~ (create project, settings not listed) | ~ |
 | Baking, bake preflight | ✓ live | ✓ | ✓ |
 | Baking several sets with linked settings, bake queue | ~ offline only | ✓ | ✗ |
 | Mesh reload | ~ offline only | ✓ | ✓ (dcc-mcp) |
@@ -44,7 +48,7 @@ masks from a description; they hand the model Painter's raw calls.
 | Events (poll / wait for bake, export, save, shelf ...) and background jobs (bake, export, save, any op) | ✓ live | ✓ | ✗ |
 | Validation (naming, budgets, required channels) and project audit | ✓ live | ✓ | ✗ |
 | ID map colours named by mesh part | ✓ live | ✗ | ✗ |
-| Tool profiles to cut context | ✓ (`PAINTER_MCP_PROFILE`: core 27, texturing 61, full 80) | ✓ | ✗ |
+| Tool profiles to cut context | ✓ (`PAINTER_MCP_PROFILE`: core 28, texturing 66, full 85) | ✓ | ✗ |
 | Sandboxed code execution, filesystem allowlists | ✗ | ? | ✓ (Navelol, vvvssfffg) |
 | No plugin to install | ✗ | ✓ | ✓ (vvvssfffg) |
 | macOS / Linux | ✗ untested | ? | ✓ (MrReverso: macOS) |
@@ -88,8 +92,8 @@ masks from a description; they hand the model Painter's raw calls.
 4. **Only Windows and Painter 12.2 tested**, on one project.
 5. **Unused project resources cannot be deleted** by anyone: no API. `painter_audit` counts
    them; File > Clean removes them.
-6. **Context cost.** The full set is 80 tools (about 90k characters of descriptions). Use
-   `PAINTER_MCP_PROFILE=texturing` (61) or `core` (27) when the paint and surface tools are
+6. **Context cost.** The full set is 85 tools (about 105k characters of descriptions and
+   parameters). Use `PAINTER_MCP_PROFILE=texturing` (66) or `core` (28) when the paint and surface tools are
    not needed; everything else stays reachable through `painter_call`.
 7. **Adobe Substance 3D Assets needs Painter running.** Adobe has no public API for the
    library and its terms (General Terms 6.6) allow access only through Adobe's own
@@ -108,6 +112,12 @@ masks from a description; they hand the model Painter's raw calls.
   API answers; the API shapes were checked live in a browser.
 
 * Bake queue, bake linking across sets, mesh reload.
+* Export tools (`painter_export`, `painter_export_presets`, `painter_export_mesh`) and the
+  project settings at creation and reload. Painter 12.2's API was read for every call they
+  make, but they have only run against the fake Painter so far. Saving a `.spexp` is the
+  riskiest part: the encoder reproduces Painter-written presets byte for byte, but whether
+  12.2 reads the self-describing layout, and the ids of sources not seen in those presets,
+  are measured in the running Painter on first use.
 * Offline previews of edge wear and dirt only approximate Painter's generators; use
   `painter_surface_build` and a read-back for the exact result.
 * Lines traced automatically from a reference are topologically clean but only as accurate
@@ -125,9 +135,9 @@ parameters, so "a rough red-brown fill, triplanar, scale 2, only on the canopy" 
 | Materials (15) | `painter_insert_smart_material`, `painter_set_fill`, `painter_assets(save_smart_material)`, `painter_stack_recipe` |
 | Channels & properties (13) | `painter_set_channel`, `painter_inspect_layer`, `painter_get_parameters` / `painter_set_parameters` |
 | Baking & mesh maps (11) | `painter_bake`, `painter_bake_sets`, `painter_bake_preflight`, `painter_texture_set_tools(mesh_map)` |
-| Engine export (16) | `painter_export_engine`, `painter_export_textures` |
+| Engine export (16) | `painter_export` (metal-rough, spec-gloss, engine profiles, any Painter preset or inline maps for every texture set, with size, format, bit depth, padding, dilation), `painter_export_presets` (save custom presets as `.spexp`), `painter_export_mesh` (FBX, OBJ, glTF / GLB, USD), `painter_jobs(kind="export")` for async export, `painter_export_engine`, `painter_export_textures` |
 | Texture sets & UV (10) | `painter_texture_sets`, `painter_set_resolution`, `painter_texture_set_tools` |
-| Project & search (14) | project tools, `painter_project_file`, `painter_find_layers` |
+| Project & search (14) | project tools (`painter_create_project` with auto-unwrap, normal format, tangent space, UDIM, USD / glTF options), `painter_project_file`, `painter_find_layers` |
 | Colour, shader & display (15) | `painter_display` (no exposure, renderer, MSAA: see above) |
 | Symmetry & selection (7) | `painter_display(painting_symmetry)`, `painter_set_fill(symmetry_json)`, `painter_set_layer(select)` |
 | Validation / QA (6) | `painter_validate`, `painter_audit` |

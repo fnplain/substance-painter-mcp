@@ -108,34 +108,74 @@ def painter_create_project(
     normal_map_format: str | None = None,
     import_cameras: bool | None = None,
     project_workflow: str | None = None,
+    tangent_space_mode: str | None = None,
+    mesh_unit_scale: float | None = None,
+    auto_unwrap_json: str | bool | dict | None = None,
+    usd_json: str | dict | None = None,
+    gltf_json: str | dict | None = None,
+    mesh_map_file_paths_json: str | list | None = None,
+    export_path: str | None = None,
+    default_save_path: str | None = None,
 ) -> str:
-    """Create a project from a mesh.
+    """Create a project from a mesh, with Painter's project settings.
 
     Args:
-        mesh_file_path: Absolute path to the low-poly mesh (fbx, obj, dae, ply, usd).
-        template_file_path: Optional .spt template.
-        default_texture_resolution: Texture set resolution in pixels, e.g. 4096.
+        mesh_file_path: Absolute path to the low-poly mesh (fbx, obj, dae, ply, abc, gltf, glb,
+            usd, usda, usdc, usdz).
+        template_file_path: Optional .spt template (these settings override it).
+        default_texture_resolution: Texture set size, a power of two from 128 to 8192.
         normal_map_format: "OpenGL" or "DirectX".
+        tangent_space_mode: "PerVertex" or "PerFragment" (per pixel).
         import_cameras: Import cameras from the mesh file.
         project_workflow: "UVTile" for a UDIM mesh (one texture set per material holding its
-            UV tiles; the surface engine paints each tile), "Default" otherwise. Can only be
-            chosen at creation.
+            UV tiles), "Default" otherwise, "TextureSetPerUVTile" (legacy). Only at creation.
+        mesh_unit_scale: Scale for meshes without units (.obj not in centimetres); 0 = the
+            file's own.
+        auto_unwrap_json: true, or options: {"recompute_seams", "recompute_uv_islands",
+            "recompute_packing", "margin_size" (0-20), "island_orientation" (RotateFreely,
+            AlignWith3DMesh, KeepOriginal), "avoid_elongated_uv_islands", "create_fewer_seams",
+            "uv_tiles": {"count": n} or {"texel_density": d, "reference_resolution": r}
+            (UDIM projects)}. Unwraps the mesh on import.
+        usd_json: USD import options {"scope_name": "/root/geo", "variants": [{"primPath",
+            "setName", "selectionName"}], "subdivision_level", "frame"}.
+        gltf_json: glTF import options {"invert_normal_maps": true}.
+        mesh_map_file_paths_json: Baked mesh map images to import with the mesh.
+        export_path: Default texture export folder of the project.
+        default_save_path: Default folder for saving the project.
     """
     params: dict[str, Any] = {"mesh_file_path": mesh_file_path}
-    if template_file_path:
-        params["template_file_path"] = template_file_path
-    if default_texture_resolution:
-        params["default_texture_resolution"] = default_texture_resolution
-    if normal_map_format:
-        params["normal_map_format"] = normal_map_format
-    if import_cameras is not None:
-        params["import_cameras"] = import_cameras
-    if project_workflow:
-        params["project_workflow"] = project_workflow
+    try:
+        for key, value in (("auto_unwrap", auto_unwrap_json), ("usd", usd_json), ("gltf", gltf_json),
+                           ("mesh_map_file_paths", mesh_map_file_paths_json)):
+            if value is None or value == "":
+                continue
+            if isinstance(value, str) and value.strip().lower() in ("true", "false"):
+                value = value.strip().lower() == "true"
+            params[key] = value if isinstance(value, (bool, dict, list)) else _json_arg(value, key)
+    except ValueError as exc:
+        return json.dumps({"error": str(exc)})
+    for key, value in (("template_file_path", template_file_path),
+                       ("default_texture_resolution", default_texture_resolution),
+                       ("normal_map_format", normal_map_format), ("import_cameras", import_cameras),
+                       ("project_workflow", project_workflow), ("tangent_space_mode", tangent_space_mode),
+                       ("mesh_unit_scale", mesh_unit_scale), ("export_path", export_path),
+                       ("default_save_path", default_save_path)):
+        if value is not None and value != "":
+            params[key] = value
     created = _call("project.create", params)
     if '"error"' in created:
         return created
-    return _wait_until_project_ready()
+    try:
+        applied = {k: v for k, v in json.loads(created).items() if k in ("settings", "notes")}
+    except ValueError:
+        applied = {}
+    ready = _wait_until_project_ready()
+    if not applied:
+        return ready
+    try:
+        return json.dumps({**json.loads(ready), **applied}, indent=2, default=str)
+    except ValueError:
+        return ready
 
 
 @mcp.tool()
@@ -1820,8 +1860,10 @@ def painter_surface_build(document_json: str | dict[str, Any], group: str = "Cla
 
 # tools_pro: texturing tools beyond plain wrappers (fills, effects, recipes, display, ...);
 # tools_assets: finding, downloading and applying materials (Painter may be closed, except
-# for apply); profiles: optional smaller tool set (PAINTER_MCP_PROFILE=core|texturing)
+# for apply); tools_events: events and background jobs; tools_export: export with any preset,
+# saved .spexp presets, mesh export; profiles: optional smaller tool set
+# (PAINTER_MCP_PROFILE=core|texturing)
 from . import profiles as _profiles  # noqa: E402
-from . import tools_assets, tools_events, tools_pro  # noqa: E402,F401
+from . import tools_assets, tools_events, tools_export, tools_pro  # noqa: E402,F401
 
 _profiles.apply(mcp)

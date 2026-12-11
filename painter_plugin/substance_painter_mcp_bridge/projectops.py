@@ -23,7 +23,7 @@ import substance_painter.project as project
 import substance_painter.resource as resource
 import substance_painter.textureset as textureset
 
-from . import marshal, scope
+from . import marshal, projectsettings, scope
 from .ops import _enum_member, _main_window, _node, _require_project, _texture_set, _try
 from .registry import OpError, op, require
 from .stackops import _norm, resource_id, tsn
@@ -251,8 +251,8 @@ def project_file(params: dict[str, Any]) -> dict[str, Any]:
     """action: save_copy (path: a backup .spp, the open project stays where it is),
     save_template (path .spt, texture_set), export_mesh (path .obj/.fbx/.gltf/.usd/.dae/.ply,
     mesh: base | triangulated | tessellated | tessellated_recompute_normals),
-    reload_mesh (path, preserve_strokes default true, import_cameras; asynchronous: poll
-    with action reload_status), reload_status."""
+    reload_mesh (path, preserve_strokes default true, import_cameras, auto_unwrap, usd;
+    asynchronous: poll with action reload_status), reload_status."""
     _require_project()
     action = _norm(require(params, "action"))
     path = params.get("path")
@@ -290,10 +290,16 @@ def project_file(params: dict[str, Any]) -> dict[str, Any]:
     if action == "reloadmesh":
         if _reload["running"]:
             raise OpError("A mesh reload is already running.", kind="busy")
-        settings = project.MeshReloadingSettings(
-            import_cameras=bool(params.get("import_cameras", False)),
-            preserve_strokes=bool(params.get("preserve_strokes", True)),
-        )
+        try:
+            settings, applied, notes = projectsettings.reload_settings(
+                project, require(params, "path"),
+                preserve_strokes=params.get("preserve_strokes", True),
+                import_cameras=params.get("import_cameras", False),
+                auto_unwrap=params.get("auto_unwrap"),
+                usd=params.get("usd"),
+            )
+        except projectsettings.SettingsError as exc:
+            raise OpError(str(exc), kind="bad_params") from exc
         _reload.update(
             {
                 "running": True,
@@ -301,6 +307,8 @@ def project_file(params: dict[str, Any]) -> dict[str, Any]:
                 "path": os.path.abspath(require(params, "path")),
                 "started": time.time(),
                 "seconds": None,
+                "settings": applied,
+                "notes": notes,
             }
         )
 

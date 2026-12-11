@@ -370,17 +370,22 @@ def painter_display(environment: str | None = None, color_lut: str | None = None
 @mcp.tool()
 def painter_project_file(action: str, path: str | None = None, texture_set: str | None = None,
                          mesh: str = "base", preserve_strokes: bool = True, import_cameras: bool = False,
-                         metadata_json: str | dict | None = None, wait: bool = True) -> str:
+                         metadata_json: str | dict | None = None, wait: bool = True,
+                         auto_unwrap_json: str | bool | dict | None = None,
+                         usd_json: str | dict | None = None) -> str:
     """Project file operations.
 
     action:
       save_copy      write a backup .spp to ``path`` (the open project stays where it is);
                      do this before risky work.
       save_template  ``path`` .spt from ``texture_set``'s stack (a reusable starting point).
-      export_mesh    ``path`` .obj / .fbx / .gltf / .usd / .dae / .ply; mesh: base,
-                     triangulated, tessellated, tessellated_recompute_normals.
+      export_mesh    ``path`` .obj / .fbx / .gltf / .glb / .usd / .dae / .ply; mesh: base,
+                     triangulated, tessellated, tessellated_recompute_normals
+                     (painter_export_mesh also wires textures into glTF / GLB).
       reload_mesh    replace the mesh with ``path`` keeping layers (and strokes when
-                     preserve_strokes); waits for it unless wait=false.
+                     preserve_strokes); auto_unwrap_json (true or options, as in
+                     painter_create_project) unwraps it; usd_json for USD files; waits for it
+                     unless wait=false.
       metadata       notes stored inside the .spp: metadata_json {key: value} to set; returns
                      all keys (survives save / reopen, e.g. the texturing brief).
     """
@@ -390,16 +395,25 @@ def painter_project_file(action: str, path: str | None = None, texture_set: str 
         except ValueError as exc:
             return _err(exc)
         return _call("project.metadata", {"set": md} if md else {})
+    if action == "export_mesh":
+        return _call("export.mesh", {"path": path, "mesh": mesh}, timeout=600)
     params: dict[str, Any] = {"action": action}
     if path:
         params["path"] = path
     if action == "save_template" and texture_set:
         params["texture_set"] = texture_set
-    if action == "export_mesh":
-        params["mesh"] = mesh
     if action == "reload_mesh":
         params["preserve_strokes"] = preserve_strokes
         params["import_cameras"] = import_cameras
+        try:
+            if auto_unwrap_json not in (None, "", False, "false"):
+                params["auto_unwrap"] = True if auto_unwrap_json in (True, "true") else (
+                    auto_unwrap_json if isinstance(auto_unwrap_json, dict) else _json_arg(auto_unwrap_json,
+                                                                                         "auto_unwrap_json"))
+            if usd_json:
+                params["usd"] = usd_json if isinstance(usd_json, dict) else _json_arg(usd_json, "usd_json")
+        except ValueError as exc:
+            return _err(exc)
     first = _call("project.file", params, timeout=600)
     if action != "reload_mesh" or not wait or '"error"' in first:
         return first

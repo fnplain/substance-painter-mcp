@@ -139,7 +139,9 @@ running with a project open.
 | `painter_paint_stroke`, `painter_paint_path` | Real brush strokes and paths |
 | `painter_capture_views`, `painter_draw` | Draw on a view of the model and it lands on the model |
 | `painter_surface_paint` | Paint from a description ([docs/SURFACE.md](docs/SURFACE.md)) |
-| `painter_bake`, `painter_export_textures` | Bake and export |
+| `painter_bake`, `painter_export` | Bake, and export every texture set with a ready-made profile (metal-rough, spec-gloss, Unreal, Unity, glTF), any Painter preset, or your own maps |
+| `painter_export_presets` | List and read export presets, and save your own as a Painter preset (`.spexp`) on the shelf |
+| `painter_export_mesh` | Export the mesh as FBX, OBJ, glTF / GLB (textures wired into the materials), USD, DAE or PLY |
 | `asset_search`, `asset_apply` | Find a material for a described surface (your library, Poly Haven, ambientCG) and put it on the model |
 | `painter_store_search`, `painter_store_item`, `painter_store_download` | Adobe's Substance 3D Assets store inside Painter: search, read an item and its cost, download with your OK |
 
@@ -147,9 +149,9 @@ running with a project open.
 
 Set `PAINTER_MCP_PROFILE` in the server's environment to send fewer tools to the model:
 
-* `core`: 27 tools (layers, wear, screenshots, export, finding materials)
-* `texturing`: 61 tools (adds baking, strokes, surface tools, Adobe's store)
-* `full` (default): all 80
+* `core`: 28 tools (layers, wear, screenshots, export, finding materials)
+* `texturing`: 66 tools (adds baking, strokes, surface tools, export presets, mesh export, Adobe's store)
+* `full` (default): all 85
 
 ## More
 

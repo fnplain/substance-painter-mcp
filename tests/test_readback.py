@@ -70,7 +70,8 @@ def test_profiles_pack_only_available_channels(profile):
     # no texture set has an emissive channel: the file is not written, and that is reported
     assert not any(n.lower().endswith(("emissive", "emission")) for n in names)
     assert any("emissive" in o for o in omitted["Body"])
-    assert any("metallic" in o for o in omitted["Glass"])
+    if any(src[2] == "metallic" for f in X.PROFILES[profile] for src in f[1]):
+        assert any("metallic" in o for o in omitted["Glass"])
     for p in cfg["exportPresets"]:
         for m in p["maps"]:
             dests = [c["destChannel"] for c in m["channels"]]
