@@ -5,7 +5,30 @@ build layer stacks, add wear, paint brush strokes, draw on the model, bake and e
 
 Written by Claude (Anthropic's AI) in Claude Code, building on
 [jwang47/substance-painter-mcp](https://github.com/jwang47/substance-painter-mcp).
-Compared with other Painter MCP servers in [docs/COMPARISON.md](docs/COMPARISON.md).
+
+## How it compares
+
+Compared with the other Painter MCP servers we know of (judged from their READMEs, not run
+here; details in [docs/COMPARISON.md](docs/COMPARISON.md)):
+
+What it does that the others don't:
+
+* **It paints.** Real brush strokes and Path-tool paths through Painter's own brush engine.
+  Measured on Painter 12.2, strokes land within about half a texel at 1024 px.
+* **Draw or describe, and it lands on the model.** Draw on a labelled view of the model, or
+  describe layers ("grey above this line, wear on these edges, panel lines here") and they
+  are placed on the mesh without breaks at UV seams.
+* **Wear in one call.** `painter_add_wear` builds edge wear, dirt, rust, dust and so on as a
+  normal Painter layer with its real sliders, instead of raw generator calls.
+* **It checks its own work.** It can read back what Painter actually computed and say which
+  layers don't look as planned.
+
+Where it is behind:
+
+* MCP Pro (paid) has many more tools (215 by its own count) and needs no plugin.
+* No sandbox: `painter_exec` runs any Python. Fine on your own machine, not for sharing.
+* Tested only on Windows with Painter 12.2, on one project. A few features (bake queue,
+  mesh reload) are covered by tests but not yet checked in Painter.
 
 ## Requirements
 
