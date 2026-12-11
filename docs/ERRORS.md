@@ -64,7 +64,7 @@ Painter's real textures. `scripts/anomaly_bench.py` runs a standard document on 
 | P14 | `HipolyMesh` silently ignored | needs a `file:///` URL | `ops._as_file_url`, bake preflight | `test_review::test_preflight_catches_silent_bake_failures` | fixed |
 | P15 | Dry run left layers behind when history was unreachable | applied before checking the stack | refuse up front | live | fixed |
 | P16 | `set_brush` size had no effect after relaunch | dead toolbar wrapper; read-back not compared | | | open |
-| P17 | Captures include grid, axis and HUD | not hidden during grab | | | open |
+| P17 | Captures include grid, axis and HUD | not hidden during grab | `capture.hud_hidden`: overlay widgets inside the viewport hidden for the grab (listed as `hud_hidden`) | | fixed offline, live check pending (grid and axis still drawn) |
 | P18 | Top/bottom view lines spill onto side-facing skin | no view ownership in engine tracing | bridge `own_dirs` (opt-in) | | open in the engine |
 | P19 | Side lines ~5 px off; perspective references | low-res, perspective drawing; affine registration only | | | open (needs pose solve) |
 

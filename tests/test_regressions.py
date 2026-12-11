@@ -436,3 +436,11 @@ def test_edge_wear_ignores_facets_of_smooth_curves(tmp_path):
     assert E.feature_edges(mesh, 35.0, "convex", respect_smoothing=False)      # the facets are 45°
     assert not E.feature_edges(mesh, 35.0, "convex", respect_smoothing=True)
 
+
+
+def test_capture_guards_minimised_stub_and_gives_focus_back():
+    src = (PLUGIN / "capture.py").read_text(encoding="utf-8")
+    body = src[src.index("def window_image"):src.index("def widget_image")]
+    assert "IsIconic" in body                  # live: a minimised window rendered a 160x28 stub
+    beh = src[src.index("def behind"):]
+    assert "SetForegroundWindow" in beh and "GetForegroundWindow" in beh
