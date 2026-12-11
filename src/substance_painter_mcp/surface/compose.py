@@ -355,6 +355,93 @@ class Compiler:
             surf = self.shared["linework_surface"] = LW.Surface(self.mesh, self.atlases)
         return surf
 
+    def _local_texel(self, pts, reach):
+        """The largest texel size of the surface near each point, over every texture set (both
+        sides of a UV seam), so a size chosen from it is the same on both sides."""
+        surf = self._surface()
+        tx = self.shared.get("linework_surface_texel")
+        if tx is None:
+            tx = self.shared["linework_surface_texel"] = np.concatenate([a.TEX for a in self.atlases.values()])
+        if not len(pts):
+            return np.zeros(0)
+        _, j = surf.tree.query(np.asarray(pts, np.float64), k=16, distance_upper_bound=reach, workers=-1)
+        ok = j < len(tx)
+        loc = np.where(ok, tx[np.where(ok, j, 0)], 0).max(axis=1)
+        return np.where(ok.any(1), loc, surf.texel)
+
+    def _width_groups(self, chains, w, min_texels, max_grow=4.0):
+        """Line pieces grouped by painted width: at least ``min_texels`` texels of the surface
+        under them (a line under ~1.5 texels beads into dots: Suzanne's stretched UVs), at
+        most ``max_grow`` times the width at a typical texel. Each segment takes the larger
+        need of its two ends; runs of segments with the same width become one polyline."""
+        surf = self._surface()
+        base = max(w, min_texels * surf.texel)
+        groups: dict = {}
+        short = 0
+        for pl in chains:
+            P = np.asarray(pl["points"], np.float64).reshape(-1, 3)
+            if pl.get("closed") and len(P) > 2:
+                P = np.vstack([P, P[:1]])
+            nr = pl.get("normals")
+            N = None
+            if nr is not None and len(nr) == len(pl["points"]) and all(x is not None for x in nr):
+                N = np.asarray(nr, np.float64).reshape(-1, 3)
+                if len(N) < len(P):
+                    N = np.vstack([N, N[:1]])
+            if len(P) < 2:
+                groups.setdefault(0, []).append(pl)
+                continue
+            want = np.maximum(w, min_texels * self._local_texel(P, base * 2))
+            need = np.minimum(want, base * max_grow)
+            short += int((want > need * 1.05).sum())
+            b = np.ceil(np.log(np.maximum(need / w, 1.0)) / np.log(1.1) - 1e-9).astype(int)
+            seg = np.maximum(b[:-1], b[1:])
+            i0 = 0
+            for i in range(1, len(seg) + 1):
+                if i == len(seg) or seg[i] != seg[i0]:
+                    piece = {"points": P[i0:i + 1].tolist()}
+                    if N is not None:
+                        piece["normals"] = N[i0:i + 1].tolist()
+                    groups.setdefault(int(seg[i0]), []).append(piece)
+                    i0 = i
+        return [(w * 1.1 ** k, v) for k, v in sorted(groups.items())], short
+
+    def _rivet_groups(self, rivets, r, min_texels, max_grow=4.0):
+        """Rivets grouped by painted diameter: at least ``min_texels`` texels of the surface
+        where each one sits (the largest texel size near it on any texture set, so both
+        sides of a UV seam agree). A dot under ~2.5 texels flickers, drops out at distance
+        and breaks at seams; a median texel size missed stretched UVs (Suzanne: 72 dots).
+        Rivets grow to at most ``max_grow`` times their size at a typical texel; where the UVs are stretched
+        further than that the rivets are listed in ``self.adjusted`` instead (the texture
+        cannot hold them there: more resolution or better UVs)."""
+        surf = self._surface()
+        if not rivets:
+            return [], None
+        C = np.array([np.mean(np.asarray(pl["points"], np.float64).reshape(-1, 3), 0) for pl in rivets])
+        loc = self._local_texel(C, max(2 * r, min_texels * surf.texel) * 2)
+        want = np.maximum(2 * r, min_texels * loc)
+        base = max(2 * r, min_texels * surf.texel)          # the size at a typical texel
+        need = np.minimum(want, base * max_grow)
+        short = np.nonzero(want > need * 1.05)[0]
+        note = None
+        if len(short):
+            note = ({
+                "count": int(len(short)), "texels_across_min": round(float((need[short] / loc[short]).min()), 2),
+                "look_at": np.round(C[short[:8]], 4).tolist(),
+                "why": "the UVs are stretched there: rivets stay under the minimum even at "
+                       f"{max_grow:g}x their typical size; raise resolution or relax the UVs"})
+        # 10 % steps: a handful of groups, sizes within 10 % of what each rivet needs
+        step = np.ceil(np.log(np.maximum(need / (2 * r), 1.0)) / np.log(1.1) - 1e-9).astype(int)
+        groups = []
+        for b in np.unique(step):
+            idx = np.nonzero(step == b)[0]
+            dg = 2 * r * 1.1 ** int(b)
+            sm = F.Samples([rivets[i] for i in idx], F.curve_spacing(dg, self.mesh.diag))
+            sm.part = self._sample_parts(sm)
+            sm.n_rivets = len(idx)
+            groups.append((float(dg), sm))
+        return groups, note
+
     def _samples(self, spec, spacing, split=True, prune=0.0, repair=True):
         chains = self._chains(spec, split, prune, repair)
         key = ("chains", id(chains), spacing)
@@ -498,29 +585,51 @@ class Compiler:
             return self._noise(a, at, dom)
         if op == "curves":
             w = float(a.get("width", 1.5))
-            smp = self._samples(a["chains"], F.curve_spacing(w, self.mesh.diag), bool(a.get("split_chords", True)),
-                                float(a.get("min_isolated", 8 * w)), bool(a.get("repair", True)))
-            return F.curves_v(at, dom, smp, w, float(a.get("gate_cos", 0.0)))
+            gate = float(a.get("gate_cos", 0.0))
+            mt, grow = float(a.get("min_texels", 1.5)), float(a.get("max_grow", 4.0))
+            chains = self._chains(a["chains"], bool(a.get("split_chords", True)), float(a.get("min_isolated", 8 * w)),
+                                  bool(a.get("repair", True)))
+            key = ("curve_widths", id(chains), w, mt, grow)
+            got = self.shared.get(key)
+            if got is None:
+                groups, short = self._width_groups(chains, w, mt, grow)
+                got = self.shared[key] = ([(wg, F.Samples(pl, F.curve_spacing(wg, self.mesh.diag)))
+                                           for wg, pl in groups], short)
+            groups, short = got
+            if len(groups) > 1 or (groups and groups[0][0] > w):
+                self.adjusted.setdefault("lines", {})[f"width {w:g}"] = {
+                    "painted_width_max": round(max(wg for wg, _ in groups), 4),
+                    "why": f"thinner than {mt:g} texels where the UVs are sparse (it would bead into dots)"}
+            if short:
+                self.adjusted.setdefault("lines", {})["too_thin_for_uvs"] = {
+                    "points": short, "why": f"UVs stretched beyond {grow:g}x: raise resolution or relax the UVs"}
+            return np.maximum.reduce([F.curves_v(at, dom, sm, wg, gate) for wg, sm in groups]
+                                     + [np.zeros(len(F._dom(at, dom)), np.float32)])
         if op == "rivets":
             from . import chains as CH
 
             r = float(a.get("radius", 0.25))
             src = self._chains(a["chains"], bool(a.get("split_chords", True)), float(a.get("min_isolated", 12.0)),
                                bool(a.get("repair", True)))
-            key = ("rivets", id(src), float(a.get("pitch", 4.0)), float(a.get("offset", 1.2)), a.get("sides", "both"))
-            smp = self.shared.get(key)
-            if smp is None:
-                pts = CH.rivets(src, key[2], key[3], key[4])
-                smp = self.shared[key] = F.Samples(pts, F.curve_spacing(2 * r, self.mesh.diag))
-                smp.part = self._sample_parts(smp)
-            # a dot under ~2.5 texels across flickers, drops out at distance and breaks at UV
-            # seams (measured on a real read-back): never paint one smaller than that
-            d = max(2 * r, float(a.get("min_texels", 2.5)) * float(at.tex_med))
-            if d > 2 * r + 1e-9:
+            mt = float(a.get("min_texels", 2.5))
+            key = ("rivets", id(src), float(a.get("pitch", 4.0)), float(a.get("offset", 1.2)), a.get("sides", "both"),
+                   r, mt, float(a.get("max_grow", 4.0)))
+            got = self.shared.get(key)
+            if got is None:
+                got = self.shared[key] = self._rivet_groups(CH.rivets(src, key[2], key[3], key[4]), r, mt,
+                                                            float(a.get("max_grow", 4.0)))
+            groups, note = got
+            if note:
+                self.adjusted["rivets_too_small_for_uvs"] = note
+            if any(dg > 2 * r + 1e-9 for dg, _ in groups):
+                big = [dg for dg, sm in groups if dg > 2 * r + 1e-9]
                 self.adjusted.setdefault("rivets", {})[at.material if hasattr(at, "material") else "?"] = {
-                    "asked_diameter": round(2 * r, 3), "painted_diameter": round(d, 3),
-                    "why": "smaller than 2.5 texels at this resolution"}
-            return F.curves_v(at, dom, smp, d, float(a.get("gate_cos", 0.3)))
+                    "asked_diameter": round(2 * r, 3), "painted_diameter_max": round(max(big), 3),
+                    "enlarged": int(sum(sm.n_rivets for dg, sm in groups if dg > 2 * r + 1e-9)),
+                    "why": f"smaller than {mt:g} texels where they sit (local texel size)"}
+            gate = float(a.get("gate_cos", 0.3))
+            return np.maximum.reduce([F.curves_v(at, dom, sm, dg, gate) for dg, sm in groups]
+                                     + [np.zeros(len(F._dom(at, dom)), np.float32)])
         if op == "band":
             r = float(a["radius"])
             smp = self._samples(a["chains"], F.band_spacing(r, self.mesh.diag), bool(a.get("split_chords", True)))

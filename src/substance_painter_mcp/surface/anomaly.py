@@ -221,7 +221,11 @@ def _checks_image(at, v: np.ndarray, kind: str, out: _Out, ts: str, stats: dict,
     # edge length; a hard (aliased) edge crosses none. Island borders are excluded (a
     # boundary may lie on a seam), and so are edges on the grid's own axes (exact 0 | 1).
     ang = np.degrees(np.arctan2(np.abs(gy), np.abs(gx)))
-    edge = full & (grad > 0.05) & (ang > 15) & (ang < 75)
+    # two texels in from the border: the Sobel window of a texel next to the outermost row
+    # sees that row's ramp (a boundary on a UV seam is anti-aliased there) but not its
+    # partial values, which read as a hard edge (fox halfspace on its mirror seam: 1,506)
+    deep = ndimage.minimum_filter(ins.astype(np.uint8), size=5, mode="constant") > 0
+    edge = deep & (grad > 0.05) & (ang > 15) & (ang < 75)
     run = float(grad[edge].sum())
     if run > 50:
         partial = float(((v[edge] > 0.1) & (v[edge] < 0.9)).sum()) / run
