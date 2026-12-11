@@ -13,7 +13,7 @@ authors = [{ name = "Jiahua Wang" }]
 keywords = ["mcp", "substance-painter", "texturing", "pbr", "3d"]
 
 dependencies = [
-    "mcp>=1.0.0,<2",
+    "mcp>=1.0.0,<3",
 ]
 
 [project.optional-dependencies]

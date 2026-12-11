@@ -225,7 +225,12 @@ def _set_slider(slider: QtWidgets.QWidget, value: float) -> float | None:
 def _toolbar() -> QtWidgets.QWidget:
     tb = _live_child(main_window(), QtWidgets.QWidget, "paint_editor_toolbar_current_tool")
     if tb is None:
-        raise NativeError("Tool toolbar not found; select a painting tool first.")
+        # Painter builds this toolbar only while a paint layer or a mask is selected AND a
+        # painting tool is active: with a fill layer selected there is nothing to set (seen
+        # live on 12.2; this was the "brush size has no effect after relaunch" report)
+        raise NativeError("The brush toolbar does not exist right now. Painter shows it only while a paint "
+                          "layer or a mask is selected and a painting tool is active: pass layer_uid "
+                          "(and target 'mask' for a mask), or select a paint layer first.", "no_paint_target")
     return tb
 
 
@@ -341,6 +346,9 @@ def set_brush(params: dict[str, Any]) -> dict[str, Any]:
     """Apply brush settings. Keys: size, flow, opacity, spacing, color, colors{}, channels{},
     grayscale (mask painting; a ``color`` is converted to grey when a mask is selected)."""
     applied: dict[str, Any] = {}
+    if params.get("layer_uid") is not None:
+        _select_target(params)                  # the toolbar exists only for a paintable target
+        pump(150)
     if params.get("grayscale") is not None:
         applied["grayscale"] = set_grayscale(params["grayscale"])
     elif params.get("color") and not params.get("colors") and _grayscale_slider() is not None \

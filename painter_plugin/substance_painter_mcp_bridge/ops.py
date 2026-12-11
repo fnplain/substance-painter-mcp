@@ -8,6 +8,7 @@ holding a Python object.
 from __future__ import annotations
 
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -814,6 +815,16 @@ def _tunable_source(node: Any) -> Any:
     return source
 
 
+def _fresh_name(params: dict[str, Any]) -> str | None:
+    """Resource name for an import. Re-importing under a name the project already holds left
+    the new layer on a spinner (P10), so a given name gets a millisecond suffix unless
+    ``keep_name`` is true. No name: Painter derives one from the file."""
+    name = params.get("name")
+    if not name or params.get("keep_name"):
+        return name
+    return f"{name}_{int(time.time() * 1000)}"
+
+
 @op("resource.import")
 def resource_import(params: dict[str, Any]) -> dict[str, Any]:
     """Import a file into the project as a resource.
@@ -828,7 +839,7 @@ def resource_import(params: dict[str, Any]) -> dict[str, Any]:
 
     session = bool(params.get("session", False))
     importer = resource.import_session_resource if session else resource.import_project_resource
-    imported = importer(file_path, usage, params.get("name"), params.get("group"))
+    imported = importer(file_path, usage, _fresh_name(params), params.get("group"))
     return marshal.resource_obj(imported)
 
 
@@ -872,7 +883,7 @@ def layers_set_fill_source(params: dict[str, Any]) -> dict[str, Any]:
             resource.Usage, params.get("usage", "TEXTURE").upper(), "resource usage"
         )
         imported = resource.import_project_resource(
-            params["file_path"], usage, params.get("name"), params.get("group")
+            params["file_path"], usage, _fresh_name(params), params.get("group")
         )
         source = imported.identifier()
     else:
@@ -1648,6 +1659,8 @@ def paint_select_tool(params: dict[str, Any]) -> dict[str, Any]:
 
 @op("paint.set_brush")
 def paint_set_brush(params: dict[str, Any]) -> dict[str, Any]:
+    if params.get("layer_uid") is not None:
+        _native(native._select_target, params)   # the brush toolbar needs a paintable target
     if params.get("tool"):
         _native(native.select_tool, params["tool"])
     return _native(native.set_brush, params)

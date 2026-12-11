@@ -11,7 +11,11 @@ import json
 import time
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP, Image
+try:                                    # mcp 1.x
+    from mcp.server.fastmcp import FastMCP, Image
+except ModuleNotFoundError:             # mcp 2.x renamed FastMCP to MCPServer
+    from mcp.server.mcpserver import Image
+    from mcp.server.mcpserver import MCPServer as FastMCP
 
 from .bridge import BridgeError, PainterBridge
 
@@ -497,7 +501,9 @@ def painter_import_resource(
     Args:
         file_path: File to import.
         usage: e.g. TEXTURE, ALPHA, ENVIRONMENT, SMART_MATERIAL.
-        name: Override the resource name (defaults to the file name).
+        name: Override the resource name (defaults to the file name). A millisecond suffix
+            is added, since re-importing under a name the project holds leaves layers
+            that use it on a spinner; the result carries the final name and URL.
     """
     params: dict[str, Any] = {"file_path": file_path, "usage": usage}
     if name:
@@ -842,10 +848,17 @@ def painter_set_brush(
     color: str | None = None,
     colors_json: str | dict[str, Any] | None = None,
     channels_json: str | dict[str, Any] | None = None,
+    layer_uid: int | None = None,
+    target: str | None = None,
 ) -> str:
     """Set the active painting tool's brush and material, like the toolbar/properties UI.
 
+    Painter has brush settings only while a paint layer or a mask is selected and a painting
+    tool is active; with a fill layer selected the call fails with kind "no_paint_target".
+    Pass layer_uid to select the paint layer first.
+
     Args:
+        layer_uid: paint layer (or masked layer) to select first; target "content" | "mask".
         tool: optionally switch tool first ("paint", "eraser", "path", "path_fill", ...).
         size, flow, opacity (stroke opacity), spacing: toolbar values (0-100).
         color: base colour as hex, e.g. "#C03020".
@@ -869,6 +882,8 @@ def painter_set_brush(
         ("color", color),
         ("colors", colors),
         ("channels", channels),
+        ("layer_uid", layer_uid),
+        ("target", target),
     ):
         if value is not None:
             params[key] = value

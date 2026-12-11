@@ -168,7 +168,7 @@ Either way the log window should show:
 
 ```bash
 python -m venv .venv
-.venv/Scripts/python -m pip install -e .     # .venv/bin/python on macOS/Linux
+.venv/Scripts/python -m pip install -e ".[surface]"     # .venv/bin/python on macOS/Linux; [surface] adds numpy, scipy, Pillow for the surface engine
 ```
 
 ### 4. Register it with your MCP client

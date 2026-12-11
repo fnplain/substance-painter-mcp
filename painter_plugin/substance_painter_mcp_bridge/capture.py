@@ -98,6 +98,8 @@ def window_image(widget):
 
     ctypes, wintypes, u, g = _api()
     hwnd = top_hwnd(widget)
+    if u.IsIconic(hwnd):
+        return None          # a minimised window renders only its 160x28 caption stub: use behind()
     r = wintypes.RECT()
     if not u.GetWindowRect(hwnd, ctypes.byref(r)):
         return None
@@ -176,8 +178,11 @@ def behind(widget, pump: Any = None, settle_ms: float = 400):
         yield False
         return
     ctypes, wintypes, u, _ = _api()
+    u.GetForegroundWindow.restype = wintypes.HWND
+    u.SetForegroundWindow.argtypes = [wintypes.HWND]
     hwnd = top_hwnd(widget)
     was_min = bool(u.IsIconic(hwnd))
+    fg = u.GetForegroundWindow()
     if was_min:
         SW_SHOWNOACTIVATE, HWND_BOTTOM = 4, 1
         u.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
@@ -189,3 +194,47 @@ def behind(widget, pump: Any = None, settle_ms: float = 400):
     finally:
         if was_min:
             u.ShowWindow(hwnd, 7)    # SW_SHOWMINNOACTIVE
+            # never keep the keyboard: give the foreground back to the person's window
+            if fg and fg != hwnd and u.GetForegroundWindow() != fg:
+                u.SetForegroundWindow(fg)
+
+
+@contextlib.contextmanager
+def hud_hidden(viewer, max_share: float = 0.25):
+    """Hide Painter's overlay widgets drawn over the 3D view (colour-profile and channel
+    dropdowns, P17) for a capture, then show them again. Overlays are visible widgets of
+    the window, other than the viewer and its ancestors, lying inside the viewer's rect
+    and smaller than ``max_share`` of it. Yields the hidden widgets' descriptions."""
+    from PySide6 import QtWidgets
+
+    top = viewer.window()
+    vr = viewer.rect().translated(viewer.mapTo(top, viewer.rect().topLeft()))
+    anc = set()
+    w = viewer
+    while w is not None:
+        anc.add(id(w))
+        w = w.parentWidget()
+    hidden = []
+    for w in top.findChildren(QtWidgets.QWidget):
+        try:
+            if id(w) in anc or not w.isVisible() or w.isWindow():
+                continue
+            p = w.parentWidget()
+            if p is not None and id(p) not in anc:
+                continue          # only direct overlays: children of the viewer or its ancestors
+            r = w.rect().translated(w.mapTo(top, w.rect().topLeft()))
+            if not vr.contains(r) or r.width() * r.height() > max_share * vr.width() * vr.height():
+                continue
+            hidden.append(w)
+        except RuntimeError:
+            continue
+    for w in hidden:
+        w.setVisible(False)
+    try:
+        yield [f"{type(w).__name__}:{w.objectName()}" for w in hidden]
+    finally:
+        for w in hidden:
+            try:
+                w.setVisible(True)
+            except RuntimeError:
+                pass
