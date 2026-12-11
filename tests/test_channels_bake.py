@@ -457,25 +457,62 @@ def test_keep_settings_leaves_the_run_settings(P):
     assert [u.name for u in F.STATE["bake"]["Wings"]["enabled"]] == ["Curvature"]
 
 
-def test_cancel_stops_the_bake_skips_the_rest_and_restores(P):
+def test_cancel_lets_the_running_set_finish_and_skips_the_rest(P):
     P.call("bake.run", texture_sets=["Body", "Wings"], maps="all")
     assert len(F.STATE["bakes"][0]["enabled"]) == 10
     out = P.call("bake.run", cancel=True)
-    assert (
-        out["cancelled"]
-        and out["skipped"] == ["Wings"]
-        and ("request_stop", "Body") in F.STATE["log"]
-    )
-    F.fire("BakingProcessEnded", status="Cancel")
+    assert out["cancelled"] and out["skipped"] == ["Wings"]
+    assert "finishes" in out["current"]["note"]
+    assert ("request_stop", "Body") not in F.STATE["log"]
+    F.fire("BakingProcessEnded", status="Success")
     st = P.call("bake.run")
-    assert (
-        not st["running"]
-        and st["done"][0]["status"] == "Cancel"
-        and st["done"][0]["restored"] is True
-    )
+    assert not st["running"] and st["done"][0]["status"] == "Success"
+    assert st["done"][0]["restored"] is True and "stop_answers" not in st["done"][0]
     assert [u.name for u in F.STATE["bake"]["Body"]["enabled"]] == ["AO", "Curvature"]
     assert len(F.STATE["bakes"]) == 1
     assert P.call("bake.run", cancel=True)["cancelled"] is False
+
+
+def test_a_stop_is_only_sent_once_painter_has_started_the_bake(P):
+    # live 12.2: request_stop in the same call as bake_async wedged the bake for good
+    qtimer = sys.modules["PySide6"].QtCore.QTimer
+    qtimer.singleShot.reset_mock()
+    P.call("bake.run", texture_sets="*", maps=["AO"])
+    out = P.call("bake.run", cancel=True, stop_running=True)
+    assert out["current"]["stop"] == "held until Painter has started the bake"
+    assert ("request_stop", "Body") not in F.STATE["log"]
+    F.fire("BakingProcessAboutToStart", stop_source=None)  # started: wait STOP_SETTLE
+    assert ("request_stop", "Body") not in F.STATE["log"]
+    ms, again = qtimer.singleShot.call_args[0]
+    assert 0 < ms <= 1000
+    from substance_painter_mcp_bridge import setops
+
+    setops._live["began"] -= setops.STOP_SETTLE  # a moment later, the timer fires
+    again()
+    assert ("request_stop", "Body") in F.STATE["log"]
+    cur = P.call("bake.run")["current"]
+    assert cur["stop"] == "sent" and cur["answers"] == [True]
+    F.fire("BakingProcessEnded", status="Cancel")
+    st = P.call("bake.run")
+    assert st["done"][0]["stop_answers"] == [True] and st["skipped"] == ["Wings"]
+    assert not st["running"] and st["done"][0]["restored"] is True
+
+
+def test_progress_from_painter_lets_the_stop_go_at_once(P):
+    P.call("bake.run", texture_sets=["Body"], maps=["AO"])
+    P.call("bake.run", cancel=True, stop_running=True)
+    F.fire("BakingProcessProgress", progress=0.25)
+    assert ("request_stop", "Body") in F.STATE["log"]
+    assert P.call("bake.run")["current"]["progress"] == 0.25
+
+
+def test_a_single_bake_is_stopped_the_same_way(P):
+    P.call("baking.bake", texture_set="Wings")
+    out = P.call("baking.cancel")
+    assert out["cancelled"] and out["stop"] == "held until Painter has started the bake"
+    assert ("request_stop", "Wings") not in F.STATE["log"]
+    F.fire("BakingProcessProgress", progress=0.1)
+    assert ("request_stop", "Wings") in F.STATE["log"]
 
 
 def test_a_set_that_cannot_start_is_reported_and_the_queue_goes_on(P):

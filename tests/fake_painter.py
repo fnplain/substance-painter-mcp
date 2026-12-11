@@ -1132,6 +1132,7 @@ def build() -> dict[str, types.ModuleType]:
         def request_stop(self):
             self.stopped = True
             STATE["log"].append(("request_stop", self.name))
+            return True
 
     def bake_async(tset):
         if tset.name() in STATE.get("bake_refuse", ()):

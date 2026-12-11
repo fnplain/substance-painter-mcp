@@ -114,9 +114,11 @@ masks from a description; they hand the model Painter's raw calls.
   download and staging from Poly Haven and ambientCG were checked offline against recorded
   API answers; the API shapes were checked live in a browser.
 
-* Channels, bakes and texture sets: cancelling a running bake (the test bakes finished
-  before the cancel arrived; a cancel check is pending) and UDIM tile names (no UDIM
-  project). The queue, linking, mesh
+* Channels, bakes and texture sets: stopping a running bake, and UDIM tile names (no UDIM
+  project). A stop sent in the same call that started a bake wedged Painter 12.2's bake for
+  good (even Painter's own Cancel button could not end it), so a cancel now lets the
+  running set finish and skips the rest; stopping the running set is opt-in and is only
+  sent once Painter has started the bake, which has not been tried live. The queue, linking, mesh
   reload, the viewport view, batch resolution, renaming, hide / show / solo, the return
   from Baking mode and levels by curve were run live.
 * Offline previews of edge wear and dirt only approximate Painter's generators; use

@@ -892,6 +892,7 @@ def _bake_next() -> None:
                 saved = {}
             _q["current"] = {"texture_set": name, "started": time.time(), "saved": saved}
             state.update({"running": True, "progress": 0.0, "status": None, "texture_set": name})
+            bake_starting()
             _q["stop"] = baking.bake_async(ts)
             return
         except Exception as exc:  # noqa: BLE001 - a set that cannot start is reported, the rest go on
@@ -916,6 +917,9 @@ def _bake_next() -> None:
 def _on_bake_end(evt: Any) -> None:
     """BakingProcessEnded: note the result now, put settings back and start the next set once
     Painter is no longer busy finishing the bake."""
+    stop = dict(_stop)
+    _stop.clear()
+    _live["began"] = None
     cur = _q.get("current")
     if cur is None:
         return
@@ -923,6 +927,7 @@ def _on_bake_end(evt: Any) -> None:
         **cur,
         "status": marshal.value(getattr(evt, "status", None)),
         "seconds": round(time.time() - cur["started"], 1),
+        "stop_answers": stop.get("answers") if stop.get("sent") else None,
     }
     _q["current"] = None
     _q["stop"] = None
@@ -933,24 +938,149 @@ def _after_bake() -> None:
     end = _q.get("ending")
     if end is not None:
         _q["ending"] = None
-        _q["done"].append(
-            {
-                "texture_set": end["texture_set"],
-                "status": end["status"],
-                "seconds": end["seconds"],
-                "restored": _restore(end["texture_set"], end.get("saved")),
-            }
-        )
+        row = {
+            "texture_set": end["texture_set"],
+            "status": end["status"],
+            "seconds": end["seconds"],
+            "restored": _restore(end["texture_set"], end.get("saved")),
+        }
+        if end.get("stop_answers") is not None:
+            row["stop_answers"] = end["stop_answers"]
+        _q["done"].append(row)
         if "cancel" in str(end["status"]).lower() or _q["cancelled"]:
             _q["skipped"] += _q["pending"]
             _q["pending"] = []
     _bake_next()
 
 
+#: a stop for a running bake is only sent once Painter has said the bake started
+#: (BakingProcessAboutToStart) and it has run this long, or once it has reported progress.
+#: Live on 12.2, a stop requested in the same call as bake_async wedged the bake at 0 %: it
+#: never ended, and even Painter's own "Cancel bake" button could not end it.
+STOP_SETTLE = 1.0
+
+#: the bake Painter is running now, from its events (queue or painter_bake)
+_live: dict[str, Any] = {"began": None, "progress": 0.0, "progress_events": 0, "last": None}
+#: a stop waiting to be sent: {"sources": [StopSource], "sent": time or None, "answers": [...]}
+_stop: dict[str, Any] = {}
+
+
+def _later(seconds: float, fn: Any) -> bool:
+    """Run ``fn`` on Painter's main thread after ``seconds``; False when there is no Qt."""
+    try:
+        from PySide6 import QtCore
+
+        QtCore.QTimer.singleShot(max(0, int(seconds * 1000)), fn)
+        return True
+    except Exception:  # noqa: BLE001 - no Qt (tests)
+        return False
+
+
+def bake_starting() -> None:
+    """Forget the previous bake's events before a new bake_async."""
+    _live.update({"began": None, "progress": 0.0, "progress_events": 0, "last": None})
+    _live.pop("event_stop", None)
+    _stop.clear()
+
+
+def request_stop(source: Any) -> dict[str, Any]:
+    """Stop the running bake through ``source`` (and the stop source of Painter's
+    BakingProcessAboutToStart event), once Painter has really started it."""
+    _connect()
+    if not _stop:
+        _stop.update({"sources": [source], "sent": None, "answers": None, "asked": time.time()})
+    _schedule_stop()
+    return stop_out() or {}
+
+
+def stop_out() -> dict[str, Any] | None:
+    if not _stop:
+        return None
+    if _stop.get("sent"):
+        return {"stop": "sent", "answers": _stop.get("answers")}
+    return {"stop": "held until Painter has started the bake"}
+
+
+def _send_stop() -> None:
+    if not _stop or _stop.get("sent"):
+        return
+    answers, seen = [], []
+    for src in (_live.get("event_stop"), *_stop["sources"]):
+        if src is None or any(src is x for x in seen):
+            continue
+        seen.append(src)
+        try:
+            answers.append(bool(src.request_stop()))  # True: "the stop request was possible"
+        except Exception as exc:  # noqa: BLE001
+            answers.append(f"refused: {exc}")
+    _stop.update({"sent": time.time(), "answers": answers})
+
+
+def _schedule_stop() -> None:
+    if not _stop or _stop.get("sent"):
+        return
+    if _live["progress_events"]:
+        _send_stop()
+        return
+    if _live["began"] is None:
+        return  # held: _on_bake_start comes back here once Painter has started the bake
+    wait = STOP_SETTLE - (time.time() - _live["began"])
+    if wait <= 0 or not _later(wait, _schedule_stop):
+        _send_stop()
+
+
+def _on_bake_start(evt: Any) -> None:
+    _live.update({"began": time.time(), "progress": 0.0, "progress_events": 0, "last": None})
+    src = getattr(evt, "stop_source", None)
+    if src is not None:
+        _live["event_stop"] = src
+    _schedule_stop()
+
+
+def _on_bake_progress(evt: Any) -> None:
+    _live["progress"] = float(getattr(evt, "progress", 0.0) or 0.0)
+    _live["progress_events"] += 1
+    _live["last"] = time.time()
+    _schedule_stop()
+
+
 def _connect() -> None:
     if not _q["connected"]:
         spevent.DISPATCHER.connect_strong(spevent.BakingProcessEnded, _on_bake_end)
+        for name, fn in (
+            ("BakingProcessAboutToStart", _on_bake_start),
+            ("BakingProcessProgress", _on_bake_progress),
+        ):
+            cls = getattr(spevent, name, None)
+            if cls is not None:
+                spevent.DISPATCHER.connect_strong(cls, fn)
         _q["connected"] = True
+
+
+def live_out(started: float) -> dict[str, Any]:
+    """Progress of the running bake from Painter's events."""
+    now = time.time()
+    out: dict[str, Any] = {
+        "progress": _live["progress"],
+        "seconds_since_progress": round(now - (_live["last"] or started), 1),
+    }
+    if not _live["progress_events"] and now - started > 300:
+        out["note"] = (
+            "Painter has reported no progress for 5 minutes; if its bake log does not move "
+            "either, the bake may be stuck"
+        )
+    held = stop_out()
+    if held:
+        out.update(held)
+    return out
+
+
+def _current_out(cur: dict[str, Any]) -> dict[str, Any]:
+    out = {"texture_set": cur["texture_set"], "seconds": round(time.time() - cur["started"], 1)}
+    out.update(live_out(cur["started"]))
+    if _q.get("cancelled") and not _stop:
+        out["note"] = "cancelled: this set finishes, the rest are skipped"
+    return out
 
 
 def bake_status() -> dict[str, Any]:
@@ -958,13 +1088,7 @@ def bake_status() -> dict[str, Any]:
     running = cur is not None or bool(_q["pending"]) or _q.get("ending") is not None
     out: dict[str, Any] = {
         "running": running,
-        "current": None
-        if cur is None
-        else {
-            "texture_set": cur["texture_set"],
-            "seconds": round(time.time() - cur["started"], 1),
-            "progress": _bake_state().get("progress"),
-        },
+        "current": None if cur is None else _current_out(cur),
         "pending": list(_q["pending"]),
         "done": list(_q["done"]),
     }
@@ -995,17 +1119,17 @@ def bake_run(params: dict[str, Any]) -> dict[str, Any]:
     only: each set's enabled maps and size are put back when its bake ends, unless
     ``keep_settings``. When the queue ends Painter goes back to the UI mode it was in (baking
     switches it to the Baking mode). No texture_sets: progress (no project needed).
-    ``cancel``: stop the running bake and skip the rest (the stopped set's settings are put
-    back too)."""
+    ``cancel``: skip the sets not started yet; the running set finishes and its settings are
+    put back. With ``stop_running`` the running set is also asked to stop, but only once
+    Painter has really started it (a stop sent at once wedged Painter 12.2's bake)."""
     if params.get("cancel"):
         if not queue_busy():
             return {**bake_status(), "cancelled": False, "reason": "no bake queue is running"}
         _q["cancelled"] = True
         _q["skipped"] += _q["pending"]
         _q["pending"] = []
-        stop = _q.get("stop")
-        if stop is not None:
-            stop.request_stop()
+        if params.get("stop_running") and _q["current"] is not None and _q.get("stop"):
+            request_stop(_q["stop"])
         return {"cancelled": True, **bake_status()}
     names = params.get("texture_sets")
     if not names:

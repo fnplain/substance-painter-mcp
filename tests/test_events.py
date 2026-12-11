@@ -134,14 +134,30 @@ def test_bake_job_follows_the_queue_until_every_set_ends(P):
     assert st["state"] == "done" and st["ended_sets"] == ["Success", "Success"]
 
 
-def test_cancel_running_bake_stops_painter(P):
+def test_cancel_running_bake_skips_the_rest(P):
     from substance_painter_mcp_bridge import setops
 
     job = P.call("jobs.start", kind="bake")
     P.run_jobs()
     stop = setops._q["stop"]
     out = P.call("jobs.cancel", id=job["id"])
-    assert out["cancel_requested"] and stop.stopped and setops._q["pending"] == []
+    # the set Painter is baking finishes (a stop sent too early wedged Painter 12.2's bake)
+    assert out["cancel_requested"] and not stop.stopped and setops._q["pending"] == []
+    P.fire("BakingProcessEnded", status="Success")
+    st = P.call("jobs.status", id=job["id"])
+    assert st["state"] == "cancelled" and ("bake", "Wings") not in F.STATE["log"]
+
+
+def test_cancel_with_stop_running_stops_painter_once_the_bake_runs(P):
+    from substance_painter_mcp_bridge import setops
+
+    job = P.call("jobs.start", kind="bake")
+    P.run_jobs()
+    stop = setops._q["stop"]
+    P.call("jobs.cancel", id=job["id"], stop_running=True)
+    assert not stop.stopped  # held: Painter has not said the bake started
+    P.fire("BakingProcessProgress", progress=0.2)
+    assert stop.stopped
     P.fire("BakingProcessEnded", status="Cancel")
     assert P.call("jobs.status", id=job["id"])["state"] == "cancelled"
 

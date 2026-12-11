@@ -540,7 +540,7 @@ def baking_bake(params: dict[str, Any]) -> dict[str, Any]:
     """Start an asynchronous bake. Poll ``baking.status`` for completion."""
     global _bake_stop_source
 
-    from .setops import queue_busy, ui_mode
+    from .setops import _connect, bake_starting, queue_busy, ui_mode
 
     if _bake_state["running"] or queue_busy():
         raise OpError(
@@ -554,6 +554,8 @@ def baking_bake(params: dict[str, Any]) -> dict[str, Any]:
     )
     _bake_state.pop("ui_mode", None)
     _bake_ui_mode["before"] = ui_mode()
+    _connect()  # follows the bake's start and progress, for a later cancel
+    bake_starting()
     try:
         _bake_stop_source = baking.bake_async(ts)
     except Exception:
@@ -570,10 +572,13 @@ def baking_status(params: dict[str, Any]) -> dict[str, Any]:
 
 @op("baking.cancel")
 def baking_cancel(params: dict[str, Any]) -> dict[str, Any]:
+    """Stop the running painter_bake. The stop is sent once Painter has really started the
+    bake (a stop sent at once wedged Painter 12.2's bake for good)."""
     if not _bake_state["running"] or _bake_stop_source is None:
         return {"cancelled": False, "reason": "no bake running"}
-    _bake_stop_source.request_stop()
-    return {"cancelled": True}
+    from .setops import request_stop
+
+    return {"cancelled": True, **request_stop(_bake_stop_source)}
 
 
 # ---------------------------------------------------------------------------

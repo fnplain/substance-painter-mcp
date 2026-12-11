@@ -627,6 +627,14 @@ Scripts: `channels-bake/probe_channels_bake.py`, `channels-bake/live_channels_ba
   mode with `substance_painter.ui.get_current_mode()` before a bake and goes back with
   `switch_to_mode(...)` (UIMode: Edition, Visualisation, Baking) once Painter is not busy;
   checked live: Baking while the queue ran, Edition after it.
+* **A bake stopped at once wedges.** `bake_async(...)` then `request_stop()` in the same
+  Python call (before Painter had run anything): Painter showed the bake running in its
+  Baking mode at 0 % for over 10 minutes, `stop_requested()` was True, a second
+  `request_stop()` changed nothing, and clicking Painter's own "Cancel bake" button
+  (`QPushButton` `bake_button`) only greyed it out. `BakingProcessEnded` never came and
+  `project.is_busy()` stayed False. `ui.switch_to_mode(Edition)` worked at once, and closing
+  and reopening the project recovered. `StopSource` has `request_stop()`, `stop_requested()`
+  and `stop_source`; `BakingProcessAboutToStart` carries the bake's `stop_source`.
 * A layer uid goes stale after an undo; Painter then raises "This node is not valid". Ops
   that take a list of uids skip such a uid and report it.
 * `MeshReloadingSettings(import_cameras, preserve_strokes, mesh_settings,

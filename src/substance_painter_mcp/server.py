@@ -316,15 +316,21 @@ def painter_bake(
 
 
 @mcp.tool()
-def painter_baking_status(cancel: bool = False) -> str:
+def painter_baking_status(cancel: bool = False, stop_running: bool = False) -> str:
     """Progress of the current or most recent bake (painter_bake) and bake queue
     (painter_bake_sets): running, progress, sets done with their status and time, sets
-    pending. cancel=true stops the running bake and skips the queued sets; settings a queue
-    changed for its run are put back."""
+    pending.
+
+    cancel=true on a queue skips the sets not started; the set Painter is baking finishes and
+    the settings the queue changed are put back. stop_running=true also stops that set (and
+    a single painter_bake is always stopped): the stop is sent once Painter has really
+    started the bake, because a stop sent at once wedged Painter 12.2's bake for good.
+    """
     out: dict[str, Any] = {}
     stop_single = cancel
     try:
-        out["queue"] = _bridge.call("bake.run", {"cancel": True} if cancel else {}, timeout=15)
+        params = {"cancel": True, "stop_running": stop_running} if cancel else {}
+        out["queue"] = _bridge.call("bake.run", params, timeout=15)
         stop_single = cancel and not out["queue"].get("cancelled")
     except BridgeError as exc:  # e.g. a bridge without the queue: still report the single bake
         out["queue"] = {"error": str(exc), "kind": exc.kind}

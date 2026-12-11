@@ -538,7 +538,7 @@ def painter_bake_sets(texture_sets_json: str | list[str] = "*", maps_json: str |
     Painter switches to its Baking mode to bake; it is put back in the mode it was in
     ("ui_mode") when the queue ends.
     Returns each set's status, time and whether its settings were put back. Cancel with
-    painter_baking_status(cancel=true). painter_texture_set_tools(action="mesh_maps") lists
+    painter_baking_status(cancel=true): the running set finishes, the rest are skipped. painter_texture_set_tools(action="mesh_maps") lists
     what is baked."""
     try:
         sets = _names(texture_sets_json, "texture_sets_json")

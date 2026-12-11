@@ -388,6 +388,11 @@ python scripts/smoke_test.py --mesh mesh.fbx --force   # also create a project
 * **Baking switches Painter to its Baking mode** and leaves it there. `painter_bake` and
   `painter_bake_sets` put Painter back in the mode it was in when the bake or the queue
   ends.
+* **Cancelling a bake queue lets the running set finish** and skips the rest.
+  `painter_baking_status(cancel=true, stop_running=true)` also stops that set, but only once
+  Painter has started the bake: on 12.2 a stop sent in the same call that started a bake
+  wedged it for good (no end event; Painter's own Cancel button could not end it either).
+  Leaving the Baking mode and reopening the project recovered.
 * **Hidden channels are blending "Disable".** That is what the layer stack's menu does in
   Painter. `painter_channels` remembers the mode a channel had in the project's metadata
   (with the layer's texture set and name, so it is never applied to another layer), so
