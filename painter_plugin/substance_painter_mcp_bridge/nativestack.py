@@ -74,7 +74,7 @@ def build(params: dict[str, Any]) -> dict[str, Any]:
     with scope.modification(params.get("undo_name", f"Claude: build {group_name}"),
                             params.get("scoped", True)) as one:
         for L in params["layers"]:
-            made = {}
+            made, skipped = {}, set()
             for tsn in L.get("texture_sets") or [s.name() for s in ts.all_texture_sets()]:
                 stack = ts.TextureSet.from_name(tsn).get_stack()
                 g = _group(stack, group_name)
@@ -112,10 +112,12 @@ def build(params: dict[str, Any]) -> dict[str, Any]:
                             eff.set_name("shape (bitmap)")
                         elif k == "generator":
                             eff = ls.insert_generator_effect(mpos, _res("generator", e["resource"]))
-                            _set_params(eff.get_source(), e.get("params", {}), e.get("colors", ()))
+                            skipped.update(f"{e['resource']}.{k}" for k in _set_params(
+                                eff.get_source(), e.get("params", {}), e.get("colors", ())))
                         elif k == "filter":
                             eff = ls.insert_filter_effect(mpos, _res("filter", e["resource"]))
-                            _set_params(eff.get_source(), e.get("params", {}))
+                            skipped.update(f"{e['resource']}.{k}" for k in _set_params(
+                                eff.get_source(), e.get("params", {})))
                         elif k == "anchor_ref":
                             a = anchors.get((tsn, e["anchor"]))
                             if a is None:
@@ -133,9 +135,14 @@ def build(params: dict[str, Any]) -> dict[str, Any]:
                             eff.set_opacity(float(e["opacity"]))
                     for f in L.get("filters") or []:
                         eff = ls.insert_filter_effect(mpos, _res("filter", f["resource"]))
-                        _set_params(eff.get_source(), f.get("params", {}))
+                        skipped.update(f"{f['resource']}.{k}" for k in _set_params(
+                            eff.get_source(), f.get("params", {})))
                     if L.get("anchor"):
                         anchors[(tsn, L["anchor"])] = ls.insert_anchor_point_effect(mpos, L["anchor"])
                 made[tsn] = node.uid()
-            out.append({"name": L["name"], "layers": made})
+            entry = {"name": L["name"], "layers": made}
+            if skipped:
+                # parameter names this Painter does not have: reported, never silently dropped
+                entry["unknown_params"] = sorted(skipped)
+            out.append(entry)
     return {"layers": out, "seconds": round(time.time() - t0, 2), "single_undo_step": bool(one)}
