@@ -9,9 +9,10 @@ The file is Painter's own binary serialisation (little endian), in one of two la
 
 * layout 0 (written by Painter up to 10.0): self-describing. Every value carries a type byte;
   objects carry their class name, field names and the file offset where they end.
-* layout 1 (written by later versions): each class is described once, the first time it
-  appears, and values follow without names. Painter versions that predate it refuse it
-  ("Don't know how to read this version"), while newer versions still read layout 0.
+* layout 1 (written by Painter 10.1 and later): each class is described once, the first time
+  it appears, and values follow without names. Painter versions that predate it refuse it
+  ("Don't know how to read this version"). Whether newer versions still read layout 0 is not
+  confirmed, so :mod:`exportops` writes layout 1 for them.
 
 Classes: ``DataExportPreset {maps, uid}``, ``DataExportMap {bitdepth, channels, dithering,
 fileformat, path, uid}`` and ``DataExportChannel {channelSrc, mapId, mapIdType}``. A map's
@@ -20,9 +21,12 @@ fileformat, path, uid}`` and ``DataExportChannel {channelSrc, mapId, mapIdType}`
 QVariant (big endian): a number for a document channel, a string for other maps.
 ``mapIdType`` says which kind of map it names.
 
-How document channels are numbered, and which ``mapIdType`` means mesh maps, is not
-published; :mod:`exportops` measures it in the running Painter by writing probe presets and
-reading them back with Painter's own reader (``ResourceExportPreset.list_output_maps``).
+How document channels are numbered is not published. The ids in :data:`KNOWN_IDS` come from
+presets Painter wrote; in those, ``mapIdType`` is 1 (document channel, id a single bit as
+QVariant UInt or ULongLong), 2 (converted map, id its name) or 3 (mesh map, id a UInt), and
+``bitdepth`` is always 0. Painter's reader may crash rather than raise on values it never
+writes, so :mod:`exportops` writes nothing else, and finds other ids only on request
+(opt-in calibration, one journalled probe at a time).
 """
 from __future__ import annotations
 

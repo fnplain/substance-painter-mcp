@@ -187,28 +187,36 @@ painter_export_mesh("C:/out/crate.glb", textures=True)  -> one file, textured in
 | Tool | What it does |
 | -- | -- |
 | `painter_export` | Exports every texture set (or some) with a profile, any Painter preset, or maps you list. Profiles are built from the channels each set really has: `pbr_metal_rough`, `pbr_spec_gloss` (from a spec-gloss set, or converted from metal-rough), `unreal`, `unity_urp`, `unity_hdrp`, `godot`, `gltf`, `document_channels`, `mesh_maps`. Size, format, bit depth (checked against the format), padding (infinite, passthrough, transparent, colour, diffusion), dilation, dithering, UDIM tiles, a subset of the preset's files, shader parameters. `dry_run` lists what Painter would write. Returns the files per set, missing or empty files, and channels a set lacks. |
-| `painter_export_presets` | `list` Painter's presets and the profiles; `show` one in the same form `maps_json` takes, so it can be copied and edited; `save` writes a real Painter `.spexp` onto your shelf (and optionally a file to share), then reads it back with Painter's own reader to verify it; `read` a `.spexp` file; `calibrate`. |
+| `painter_export_presets` | `list` Painter's presets and the profiles; `show` one in the same form `maps_json` takes, so it can be copied and edited; `save` writes a real Painter `.spexp` onto your shelf (and optionally a file to share), only after Painter has read it back correctly in this session; `read` a `.spexp` file; `calibrate` (opt-in, see below). |
 | `painter_export_mesh` | Mesh export to FBX, OBJ, glTF, GLB, USD, DAE or PLY: base, triangulated or tessellated (with the shader's displacement). With `textures` (glTF / GLB), each texture set is exported in the glTF layout and wired into the matching material; `.glb` packs mesh and textures into one file. Lists every file written. |
 | `painter_create_project` | Project settings at creation: normal map format, tangent space (per vertex / per fragment), UDIM workflow, resolution, unit scale, cameras, auto-unwrap (seams, islands, packing, margin, orientation, UV tile count or texel density), USD and glTF import options, mesh maps to import, export and save folders. |
 | `painter_project_file` | `reload_mesh` takes the same auto-unwrap and USD options. |
 | `painter_jobs` | `kind="export"` and `kind="export_mesh"` run these in the background. |
 
 How saving a preset works. Painter's API can import an export preset but has no call to
-write one, so the server writes the `.spexp` itself. The format is Painter's private
-binary serialisation; it was decoded from presets Painter wrote (both the self-describing
-layout and the compact layout Painter 10.1 and later write), and the encoder reproduces
-those files byte for byte. Channel sources are stored as numeric ids: the ids of base
-colour, metallic, roughness, opacity, emissive, diffuse, specular, glossiness, user0,
-user1, ambient occlusion and the baked ambient occlusion map come from those presets. Any
-other source is measured once in the running Painter: probe presets are imported for the
-session only (nothing stays on the shelf), read back with Painter's own reader, and the
-ids are cached per Painter version (`$PAINTER_MCP_DATA` or `~/.substance_painter_mcp/`). If
-Painter cannot place a source, the save stops and says to export with inline maps instead.
+write one, so the server writes the `.spexp` itself. The format is Painter's private binary
+serialisation; it was decoded from presets Painter wrote, and the encoder reproduces those
+files byte for byte. A saved preset contains only values seen in those files: the layout
+Painter 10.1 and later write, channel sources as numeric ids of the kinds Painter uses, and
+no bit depth (the format's default; pass `bit_depth` when exporting with it). Before the
+file goes onto a shelf or to `path`, Painter reads it in this session, and it is saved only
+if Painter reads exactly what was asked. Each such read is journalled on disk first
+(`$PAINTER_MCP_DATA` or `~/.substance_painter_mcp/`): if Painter ever dies while reading a
+file written here, the next call says so, and saving stays off for that Painter version
+until you pass `force`.
+
+Without calibration a saved preset can hold base colour, metallic, roughness, opacity,
+emissive, diffuse, specular, glossiness, user0, user1, ambient occlusion, the baked ambient
+occlusion map and any converted (`virtual:`) map. `painter_export_presets(action="calibrate")`
+is opt-in and finds the other channels and mesh maps. It feeds Painter one-map test presets,
+one per call, for the session only, and reads them back. It refuses while the project has
+unsaved changes, because a test preset Painter cannot handle could crash it. A probe
+Painter stopped on is recorded and never sent again.
 
 Limits, honestly:
 
-* A saved preset has one source per channel and fills R, G and B (use `black` or `white`
-  for one you do not need). Inline maps in `painter_export` can say "a, else b".
+* A saved preset has one source per channel, fills R, G and B, and cannot hold `black` or
+  `white`. Inline maps in `painter_export` have none of these limits.
 * Painter's API exports meshes as .usd, .obj, .fbx, .dae, .ply and .gltf. `.glb` is packed
   here from Painter's glTF. Painter writes no textures into a mesh file, so for FBX, OBJ
   and USD export the textures with `painter_export` next to it. glTF / GLB textures are

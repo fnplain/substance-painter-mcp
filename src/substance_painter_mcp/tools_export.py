@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from .server import _call, _json_arg, mcp
+from .server import _bridge, _call, _json_arg, mcp
 
 
 def _err(exc: Exception) -> str:
@@ -89,10 +89,36 @@ def painter_export(preset: str | None = "pbr_metal_rough", out_dir: str | None =
     return _call("export.run", params, timeout=3600)
 
 
+def calibrate_steps(call, force: bool = False, allow_unsaved: bool = False,
+                    max_calls: int = 100) -> dict[str, Any]:
+    """Run export.spexp_calibrate one probe per call until it is complete. If Painter stops
+    answering, say which probe it was reading (the bridge journals it and skips it next time)."""
+    last: dict[str, Any] = {}
+    params: dict[str, Any] = {"force": force, "allow_unsaved": allow_unsaved, "max_probes": 0}
+    for _ in range(max_calls):
+        try:
+            last = call("export.spexp_calibrate", params)
+        except Exception as exc:  # noqa: BLE001 - Painter may be gone: report, don't raise
+            kind = getattr(exc, "kind", None) or "connection_lost"
+            out: dict[str, Any] = {"error": str(exc) or type(exc).__name__, "kind": kind}
+            if last.get("next") and kind in ("not_connected", "connection_lost", "timeout"):
+                out["painter_may_have_stopped_on"] = last["next"]
+                out["note"] = ("If Painter crashed, restart it; that probe is recorded and "
+                               "skipped from then on. Calibrate again to go on.")
+            if last:
+                out["progress"] = {k: last.get(k) for k in ("left", "crashed", "rejected")}
+            return out
+        if last.get("complete"):
+            return last
+        params = {"allow_unsaved": allow_unsaved, "max_probes": 1}
+    return {**last, "note": "Not finished yet; call calibrate again to go on."}
+
+
 @mcp.tool()
 def painter_export_presets(action: str = "list", name: str | None = None, maps_json: str | list | None = None,
                            path: str | None = None, shelf: str | None = None, to_shelf: bool = True,
-                           overwrite: bool = False, force: bool = False) -> str:
+                           overwrite: bool = False, force: bool = False,
+                           allow_unsaved: bool = False) -> str:
     """Export presets: list, look inside, and SAVE NEW ONES INTO PAINTER.
 
     action:
@@ -101,17 +127,22 @@ def painter_export_presets(action: str = "list", name: str | None = None, maps_j
                  so it can be copied, edited and saved under a new name.
       save       ``name`` + ``maps_json`` (same form as painter_export's): writes a real
                  Painter .spexp onto the user's shelf (or ``shelf``), so it appears in
-                 Painter's Export window and every project, then reads it back with
-                 Painter's own reader ("verified"). ``path`` also writes the .spexp file
-                 there (to share it); to_shelf=false writes only the file. ``overwrite``
-                 replaces a preset of the same name. A saved preset fills R, G and B (use
-                 "black" / "white" for an unused one) and has one source per channel.
-                 Sources never seen in Painter-written presets are first measured in the
-                 running Painter (a few seconds, once per Painter version; session-only probe
-                 presets, nothing stays on the shelf).
+                 Painter's Export window and every project. Painter reads it in this session
+                 first, and only a file Painter read exactly as asked is saved. ``path`` also
+                 writes the .spexp file there (to share it); to_shelf=false writes only the
+                 file. ``overwrite`` replaces a preset of the same name. A saved preset has
+                 one source per channel and fills R, G and B; bit depth stays the format's
+                 default (pass bit_depth when exporting). It can hold base colour,
+                 metallic, roughness, opacity, emissive, diffuse, specular, glossiness,
+                 user0, user1, ambientOcclusion, mesh:ambient_occlusion and any virtual:
+                 map; other sources only after calibrate. Use painter_export maps_json for
+                 anything else.
       read       ``path``: what a .spexp file contains.
-      calibrate  measure now how this Painter numbers sources in .spexp files (``force``
-                 measures again).
+      calibrate  OPT-IN. Finds the .spexp ids of the other channels and mesh maps by
+                 feeding Painter one-map test presets (session only) and reading them back.
+                 A malformed preset could crash Painter, so it refuses while the project has
+                 unsaved changes (``allow_unsaved`` overrides). Each probe is journalled, and
+                 one Painter stopped on is skipped from then on. ``force`` starts over.
     Export with a saved preset: painter_export(preset="<name>").
     """
     try:
@@ -137,7 +168,9 @@ def painter_export_presets(action: str = "list", name: str | None = None, maps_j
                 return _err(ValueError("read needs a path to a .spexp file"))
             return _call("export.preset_read", {"path": path, "painter": True})
         if action == "calibrate":
-            return _call("export.spexp_calibrate", {"force": force}, timeout=600)
+            result = calibrate_steps(lambda o, p: _bridge.call(o, p, timeout=300), force,
+                                     allow_unsaved)
+            return json.dumps(result, indent=2, default=str)
     except ValueError as exc:
         return _err(exc)
     return _err(ValueError("action: list, show, save, read, calibrate"))

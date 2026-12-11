@@ -9,8 +9,10 @@ PLY).
 * ``export.presets``: list Painter's presets and the built-in profiles, or show one preset's
   output maps.
 * ``export.preset_save``: write a preset as a .spexp onto a shelf (it then appears in
-  Painter's Export window and in every project) and read it back with Painter's own reader.
-* ``export.spexp_calibrate``: measure how this Painter numbers map sources in .spexp files.
+  Painter's Export window and in every project), after Painter has read it correctly in
+  this session.
+* ``export.spexp_calibrate``: opt-in, step by step: measure the .spexp ids of sources that
+  Painter-written presets never showed.
 * ``export.preset_read``: read a .spexp file.
 * ``export.mesh``: export the mesh, with a check of what was written.
 """
@@ -54,8 +56,8 @@ def _painter_presets() -> list[dict[str, Any]]:
                     "kind": "predefined", "_obj": p})
     for p in _try(export.list_resource_export_presets) or []:
         rid = getattr(p, "resource_id", None)
-        if rid is None:
-            continue
+        if rid is None or str(getattr(rid, "name", "")).startswith("mcp_"):
+            continue                    # no id, or a session-only test read made here
         out.append({"name": str(getattr(rid, "name", "")), "url": str(_try(rid.url) or ""), "kind": "shelf",
                     "shelf": str(getattr(rid, "context", "")), "_obj": p})
     return out
@@ -323,39 +325,98 @@ def export_presets(params: dict[str, Any]) -> dict[str, Any]:
 
 # ---------------------------------------------------------------------------------------------
 # .spexp: ids, calibration, saving
+#
+# Everything written here mirrors what Painter itself writes in the presets this was decoded
+# from: layout 1 (Painter 10.1 and later), mapIdType 1 (document channel), 2 (converted map) or
+# 3 (mesh map), ids as QVariant UInt, bitdepth 0 (the format's default). A value Painter never
+# writes can crash its reader instead of raising, so nothing else is written, and every read
+# of a file built here is journalled on disk first: if Painter dies while reading it, the next
+# call names that file and never feeds it to Painter again.
 # ---------------------------------------------------------------------------------------------
-def _cache_file() -> str:
-    base = (os.environ.get("PAINTER_MCP_DATA")
+def _data_dir() -> str:
+    return (os.environ.get("PAINTER_MCP_DATA")
             or os.path.join(os.path.expanduser("~"), ".substance_painter_mcp"))
-    return os.path.join(base, "spexp_ids.json")
+
+
+def _cache_file() -> str:
+    return os.path.join(_data_dir(), "spexp_ids.json")
+
+
+def _journal_file() -> str:
+    return os.path.join(_data_dir(), "spexp_journal.json")
 
 
 def _version() -> str:
     return str(_try(application.version) or "unknown")
 
 
-def _load_cache() -> dict[str, Any]:
+def _default_layout() -> int:
+    """Layout 1 is what Painter writes since 10.1; older versions only read layout 0."""
+    nums = [int(n) for n in re.findall(r"\d+", _version())[:2]]
+    return 0 if nums and tuple(nums + [0])[:2] < (10, 1) else 1
+
+
+def _read_json(path: str) -> dict[str, Any]:
     try:
-        with open(_cache_file(), encoding="utf-8") as fh:
-            return json.load(fh)
+        with open(path, encoding="utf-8") as fh:
+            got = json.load(fh)
+        return got if isinstance(got, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
+def _write_json(path: str, data: dict[str, Any]) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=1)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def _load_cache() -> dict[str, Any]:
+    return _read_json(_cache_file())
+
+
+def _journal() -> dict[str, Any]:
+    """This Painter version's journal; a read left pending (Painter died in it) becomes
+    ``crashed``."""
+    data = _read_json(_journal_file())
+    j = data.setdefault(_version(), {})
+    j.setdefault("probes", {})
+    j.setdefault("crashed", [])
+    if j.get("pending"):
+        j["crashed"].append(j["pending"])
+        j["last_crash"] = j.pop("pending")
+        _write_json(_journal_file(), data)
+        j["_just_crashed"] = j["last_crash"]
+    return j
+
+
+def _journal_save(j: dict[str, Any]) -> None:
+    data = _read_json(_journal_file())
+    data[_version()] = {k: v for k, v in j.items() if not k.startswith("_")}
+    _write_json(_journal_file(), data)
+
+
 def id_table() -> dict[str, Any]:
-    """Ids to write: the known ones, overridden by this Painter version's calibration."""
-    table: dict[str, Any] = {"layout": 0, "number_type": spexp.QV_ULONGLONG, "calibrated": False,
+    """Ids to write: the ones Painter-written presets use, plus this version's calibration."""
+    table: dict[str, Any] = {"layout": _default_layout(), "calibrated": False,
                              "documentMap": dict(spexp.KNOWN_IDS["documentMap"]),
-                             "meshMap": dict(spexp.KNOWN_IDS["meshMap"]), "defaultMap": {}, "bit_depths": {}}
+                             "meshMap": dict(spexp.KNOWN_IDS["meshMap"])}
     cal = _load_cache().get(_version())
     if cal:
-        for key in ("documentMap", "meshMap", "defaultMap", "bit_depths"):
-            table[key].update(cal.get(key) or {})
-        for key in ("layout", "number_type", "mesh_ids_are_names"):
-            if key in cal:
-                table[key] = cal[key]
+        for key in ("documentMap", "meshMap"):
+            table[key].update({k: int(v) for k, v in (cal.get(key) or {}).items()
+                               if isinstance(v, int)})
         table["calibrated"] = True
     return table
+
+
+def saveable_sources(table: dict[str, Any]) -> list[str]:
+    return (sorted(table["documentMap"]) + [f"mesh:{n}" for n in sorted(table["meshMap"])]
+            + ["virtual:<converted map>"])
 
 
 class NeedsCalibration(Exception):
@@ -364,10 +425,12 @@ class NeedsCalibration(Exception):
         self.what = what
 
 
-def _encode_files(files: list[exportcfg.FileSpec], table: dict[str, Any]) -> spexp.Obj:
+def _encode_files(files: list[exportcfg.FileSpec],
+                  table: dict[str, Any]) -> tuple[spexp.Obj, list[str]]:
+    """The preset as Painter would write it, and notes on what it leaves to Painter."""
     missing: list[str] = []
+    notes: list[str] = []
     maps = []
-    nt = int(table.get("number_type", spexp.QV_ULONGLONG))
     for f in files:
         entries: dict[str, tuple] = {}
         for dest, alts, comp in f.channels:
@@ -376,6 +439,10 @@ def _encode_files(files: list[exportcfg.FileSpec], table: dict[str, Any]) -> spe
                 raise ValueError(f"{f.label}.{dest}: a saved preset holds one source per channel, "
                                  f"not alternatives ({names})")
             kind, name = alts[0]
+            if kind == "default":
+                raise ValueError(f"{f.label}.{dest}: black and white cannot go into a saved preset "
+                                 "(Painter-written presets never hold them); use a real source, "
+                                 "or painter_export maps")
             grey = exportcfg.is_grey(kind, name)
             for d in (list(dest) if dest in ("RGB", "RGBA") else [dest]):
                 entries[d] = (kind, name, comp or ("L" if grey or d in ("L", "A") else d))
@@ -385,45 +452,30 @@ def _encode_files(files: list[exportcfg.FileSpec], table: dict[str, Any]) -> spe
             gap = [c for c in "RGB" if c not in entries]
             if gap:
                 raise ValueError(f"{f.label}: a saved preset fills R, G and B (missing "
-                                 f"{', '.join(gap)}); use black or white for a channel you do "
-                                 "not need")
+                                 f"{', '.join(gap)})")
             order = ["R", "G", "B"] + (["A"] if "A" in entries else [])
         chans = []
         for d in order:
             kind, name, comp = entries[d]
             if kind == "virtual":
                 chans.append(spexp.channel(comp, name, spexp.MAP_ID_TYPE["virtualMap"]))
-            elif kind == "doc":
-                mid = table["documentMap"].get(name)
-                if mid is None:
-                    missing.append(name)
-                    continue
-                chans.append(spexp.channel(comp, int(mid), spexp.MAP_ID_TYPE["documentMap"], nt))
-            elif kind == "mesh":
-                mid = table["meshMap"].get(name)
-                if mid is None:
-                    missing.append(f"mesh:{name}")
-                    continue
-                chans.append(spexp.channel(comp, mid if isinstance(mid, str) else int(mid),
-                                           spexp.MAP_ID_TYPE["meshMap"], nt))
+            elif kind == "doc" and name in table["documentMap"]:
+                chans.append(spexp.channel(comp, int(table["documentMap"][name]),
+                                           spexp.MAP_ID_TYPE["documentMap"], spexp.QV_UINT))
+            elif kind == "mesh" and name in table["meshMap"]:
+                chans.append(spexp.channel(comp, int(table["meshMap"][name]),
+                                           spexp.MAP_ID_TYPE["meshMap"], spexp.QV_UINT))
             else:
-                hit = table["defaultMap"].get(name)
-                if hit is None:
-                    missing.append(f"default:{name}")
-                    continue
-                chans.append(spexp.channel(comp, hit[1], int(hit[0]), nt))
-        bits = f.params.get("bitDepth")
-        depth = 0
-        if bits:
-            if str(bits) not in table["bit_depths"]:
-                missing.append(f"bit depth {bits}")
-            else:
-                depth = int(table["bit_depths"][str(bits)])
-        maps.append(spexp.export_map(f.template, chans, f.params.get("fileFormat") or "png", depth,
+                missing.append(exportcfg.source_name(kind, name))
+        if f.params.get("bitDepth") and f.params.get("bitDepth") != "8":
+            notes.append(f"{f.label}: saved at the format's default bit depth (Painter-written "
+                         f"presets store none); pass bit_depth when exporting for "
+                         f"{f.params['bitDepth']}-bit")
+        maps.append(spexp.export_map(f.template, chans, f.params.get("fileFormat") or "png", 0,
                                      bool(f.params.get("dithering", False))))
     if missing:
         raise NeedsCalibration(sorted(set(missing)))
-    return spexp.preset(maps)
+    return spexp.preset(maps), notes
 
 
 def _tmpdir() -> str:
@@ -438,28 +490,19 @@ def _read_preset_file(path: str) -> list[dict[str, Any]]:
     return _maps_of(export.ResourceExportPreset(res.identifier()).list_output_maps())
 
 
-def _probe(probes: list[tuple[str, spexp.Obj]], layout: int, budget: list[int],
-           failures: list[str]) -> dict[str, dict[str, Any]]:
-    """Painter's reading of each probe map (keyed by its file name); a probe Painter rejects
-    is isolated by halving the batch."""
-    if budget[0] <= 0:
-        failures += [k for k, _ in probes]
-        return {}
-    budget[0] -= 1
-    path = os.path.join(_tmpdir(), f"mcp_probe_{uuid.uuid4().hex[:10]}.spexp")
+def _guarded_read(j: dict[str, Any], key: str, data: bytes) -> list[dict[str, Any]]:
+    """Painter's reading of ``data``, with ``key`` journalled as pending while it reads."""
+    path = os.path.join(_tmpdir(), f"mcp_{re.sub(r'[^A-Za-z0-9_]', '_', key)[:40]}_"
+                                   f"{uuid.uuid4().hex[:8]}.spexp")
     with open(path, "wb") as fh:
-        fh.write(spexp.encode(spexp.preset([m for _, m in probes]), layout))
+        fh.write(data)
+    j["pending"] = key
+    _journal_save(j)
     try:
-        got = _read_preset_file(path)
-        return {str(m.get("fileName")): m for m in got}
-    except Exception:  # noqa: BLE001 - one unreadable entry can spoil the batch
-        if len(probes) == 1:
-            failures.append(probes[0][0])
-            return {}
-        mid = len(probes) // 2
-        a = _probe(probes[:mid], layout, budget, failures)
-        return {**a, **_probe(probes[mid:], layout, budget, failures)}
+        return _read_preset_file(path)
     finally:
+        j.pop("pending", None)
+        _journal_save(j)
         try:
             os.remove(path)
         except OSError:
@@ -471,109 +514,110 @@ def _first(m: dict[str, Any] | None) -> dict[str, Any] | None:
     return chans[0] if chans else None
 
 
-def calibrate(layout: int | None = None, budget: int = 300) -> dict[str, Any]:
-    """Write probe presets, read them back with Painter's own reader, and record which id
-    means which map in this Painter version."""
-    t0 = time.time()
+#: highest document-channel bit and mesh-map index probed (Painter-written presets use bits
+#: up to 24 and mesh map 1; beyond these Painter has no channels to name)
+DOC_BITS, MESH_IDS = 32, 16
+
+
+def _probe_list(table: dict[str, Any]) -> list[tuple[str, spexp.Obj]]:
+    """One map per probe, safest first: a copy of what Painter writes, then unknown ids."""
     known = spexp.KNOWN_IDS["documentMap"]
-    probes: list[tuple[str, spexp.Obj]] = []
+    probes = [("baseline", spexp.export_map("mcpprobe_baseline", [
+        spexp.channel(c, known["basecolor"], 1, spexp.QV_UINT) for c in "RGB"]))]
+    have_doc = set(table["documentMap"].values())
+    have_mesh = set(table["meshMap"].values())
+    for bit in range(DOC_BITS):
+        if 1 << bit not in have_doc:
+            probes.append((f"doc_{bit}", spexp.export_map(
+                f"mcpprobe_doc_{bit}", [spexp.channel("L", 1 << bit, 1, spexp.QV_UINT)])))
+    for i in range(MESH_IDS):
+        if i not in have_mesh:
+            probes.append((f"mesh_{i}", spexp.export_map(
+                f"mcpprobe_mesh_{i}", [spexp.channel("L", i, 3, spexp.QV_UINT)])))
+    return probes
 
-    def add(key: str, chans: list[spexp.Obj], **kw) -> None:
-        probes.append((key, spexp.export_map(key, chans, **kw)))
 
-    for bit in range(64):
-        add(f"mcpprobe_doc_{bit}", [spexp.channel("L", 1 << bit, 1)])
-    for i in range(32):
-        add(f"mcpprobe_mesh_{i}", [spexp.channel("L", i, 3)])
-    for name in exportcfg.MESH_MAPS:
-        add(f"mcpprobe_meshname_{name}", [spexp.channel("L", name, 3)])
-    for t in (0, 3, 4, 5, 6):
-        for v in ("black", "white"):
-            add(f"mcpprobe_default_{t}_{v}", [spexp.channel("L", v, t)])
-    add("mcpprobe_rgba", [spexp.channel("R", known["basecolor"], 1),
-                          spexp.channel("G", known["basecolor"], 1),
-                          spexp.channel("B", known["basecolor"], 1),
-                          spexp.channel("L", known["opacity"], 1)])
-    add("mcpprobe_la", [spexp.channel("L", known["roughness"], 1), spexp.channel("L", known["opacity"], 1)])
-    for depth in (8, 16, 32):
-        add(f"mcpprobe_depth_{depth}", [spexp.channel("L", known["roughness"], 1)], bitdepth=depth)
-    add("mcpprobe_format_exr", [spexp.channel("L", known["roughness"], 1)], fileformat="exr", bitdepth=32)
-
-    tried: list[dict[str, Any]] = []
-    got: dict[str, dict[str, Any]] = {}
-    used_layout = None
-    for lay in ([layout] if layout is not None else [0, 1]):
-        failures: list[str] = []
-        left = [budget]
-        got = _probe(probes, lay, left, failures)
-        tried.append({"layout": lay, "read": len(got), "rejected": len(failures),
-                      "imports": budget - left[0]})
-        if got:
-            used_layout = lay
-            break
-    if used_layout is None:
-        raise OpError("Painter read none of the probe presets in either .spexp layout, so presets cannot be "
-                      f"saved as files on this version ({_version()}). Export with inline maps instead.",
-                      kind="unsupported")
-
-    doc, mesh, default, depths = {}, {}, {}, {}
-    for bit in range(64):
-        ch = _first(got.get(f"mcpprobe_doc_{bit}"))
-        if ch and ch.get("srcMapType") == "documentMap" and ch.get("srcMapName"):
-            doc[exportcfg.doc_map_name(ch["srcMapName"])] = 1 << bit
-    for i in range(32):
-        ch = _first(got.get(f"mcpprobe_mesh_{i}"))
-        if ch and ch.get("srcMapType") == "meshMap" and ch.get("srcMapName"):
-            mesh.setdefault(str(ch["srcMapName"]), i)
-    names_ok = []
-    for name in exportcfg.MESH_MAPS:
-        ch = _first(got.get(f"mcpprobe_meshname_{name}"))
-        if ch and ch.get("srcMapType") == "meshMap" and ch.get("srcMapName") == name:
-            names_ok.append(name)
-    for t in (0, 3, 4, 5, 6):
-        for v in ("black", "white"):
-            ch = _first(got.get(f"mcpprobe_default_{t}_{v}"))
-            if ch and ch.get("srcMapType") == "defaultMap" and str(ch.get("srcMapName", "")).lower() == v:
-                default.setdefault(v, [t, v])
-    for depth in (8, 16, 32):
-        m = got.get(f"mcpprobe_depth_{depth}") or {}
-        b = (m.get("parameters") or {}).get("bitDepth")
-        if b not in (None, ""):
-            depths.setdefault(str(b), depth)
-    rgba = got.get("mcpprobe_rgba") or {}
-    structure = [(c.get("destChannel"), c.get("srcChannel")) for c in rgba.get("channels") or []]
-    la = [(c.get("destChannel"), c.get("srcChannel"))
-          for c in (got.get("mcpprobe_la") or {}).get("channels") or []]
-    disagree = {n: [v, doc[n]] for n, v in known.items() if n in doc and doc[n] != v}
-    result = {"painter": _version(), "layout": used_layout, "number_type": spexp.QV_ULONGLONG,
-              "documentMap": doc, "meshMap": mesh, "mesh_ids_are_names": names_ok,
-              "defaultMap": default, "bit_depths": depths,
-              "structure_rgba": structure, "structure_la": la,
-              "structure_ok": structure == [("R", "R"), ("G", "G"), ("B", "B"), ("A", "L")],
-              "known_ids_disagree": disagree, "tried": tried, "seconds": round(time.time() - t0, 1)}
-    if names_ok and not mesh:
-        result["meshMap"] = {n: n for n in names_ok}
+def _finish_calibration(j: dict[str, Any], layout: int) -> dict[str, Any]:
+    doc: dict[str, int] = {}
+    mesh: dict[str, int] = {}
+    for key, got in j["probes"].items():
+        if not isinstance(got, dict):
+            continue
+        if key.startswith("doc_") and got.get("srcMapType") == "documentMap":
+            doc[exportcfg.doc_map_name(got["srcMapName"])] = 1 << int(key[4:])
+        elif key.startswith("mesh_") and got.get("srcMapType") == "meshMap":
+            mesh.setdefault(str(got["srcMapName"]), int(key[5:]))
     cache = _load_cache()
-    keep = ("layout", "number_type", "documentMap", "meshMap", "defaultMap", "bit_depths")
-    cache[_version()] = {k: result[k] for k in keep}
-    os.makedirs(os.path.dirname(_cache_file()), exist_ok=True)
-    with open(_cache_file(), "w", encoding="utf-8") as fh:
-        json.dump(cache, fh, indent=1)
-    result["saved_to"] = _cache_file()
-    return result
+    cache[_version()] = {"layout": layout, "documentMap": doc, "meshMap": mesh}
+    _write_json(_cache_file(), cache)
+    return {"documentMap": doc, "meshMap": mesh, "saved_to": _cache_file()}
 
 
 @op("export.spexp_calibrate")
 def export_spexp_calibrate(params: dict[str, Any]) -> dict[str, Any]:
-    """Measure how this Painter numbers map sources in .spexp files (probe presets imported
-    for this session only, read back with Painter's own reader). Cached per Painter version;
-    ``force`` measures again. Needed only for sources not seen in Painter-written presets."""
-    if not params.get("force"):
-        cached = _load_cache().get(_version())
-        if cached:
-            return {"cached": True, "painter": _version(), **cached}
-    layout = params.get("layout")
-    return calibrate(None if layout is None else int(layout))
+    """Opt-in: find the .spexp ids of sources that Painter-written presets never showed, so
+    presets using them can be saved. Each probe is a one-map preset imported for this session
+    only and read back with Painter's own reader, journalled on disk first; a probe Painter
+    died on is skipped from then on. Runs at most ``max_probes`` (default 6; 0 only reports,
+    with ``next`` naming the probe to run next) per call: call again until ``complete``.
+    ``force`` starts over (crashed probes stay skipped). Refuses while the project has unsaved
+    changes unless ``allow_unsaved``."""
+    j = _journal()
+    if params.get("force"):
+        j["probes"] = {k: v for k, v in j["probes"].items() if v == "crashed"}
+        cache = _load_cache()
+        if cache.pop(_version(), None) is not None:
+            _write_json(_cache_file(), cache)
+    for key in j["crashed"]:
+        j["probes"][key] = "crashed"
+    table = id_table()
+    probes = _probe_list({**table, "documentMap": dict(spexp.KNOWN_IDS["documentMap"]),
+                          "meshMap": dict(spexp.KNOWN_IDS["meshMap"])})
+    left = [(k, m) for k, m in probes if k not in j["probes"]]
+    out: dict[str, Any] = {"painter": _version(), "layout": table["layout"]}
+    if j.get("_just_crashed"):
+        out["painter_stopped_on"] = j["_just_crashed"]
+    if j["probes"].get("baseline") in ("crashed", "rejected"):
+        _journal_save(j)
+        raise OpError("Painter could not read a preset written exactly like its own "
+                      f"(baseline probe {j['probes']['baseline']}), so saving presets is off on "
+                      f"this version ({_version()}). Export with inline maps instead.",
+                      kind="unsupported")
+    if left and not params.get("allow_unsaved"):
+        from substance_painter import project
+
+        if _try(project.is_open) and _try(project.needs_saving):
+            raise OpError("Save the project first: calibration feeds Painter test presets, and if "
+                          "one crashes Painter, unsaved work is lost. Or pass allow_unsaved.",
+                          kind="unsaved_project")
+    batch = max(0, min(50, int(params.get("max_probes", 6))))
+    ran = []
+    for key, m in left[:batch]:
+        try:
+            got = _guarded_read(j, key, spexp.encode(spexp.preset([m]), table["layout"]))
+            ch = _first(got[0] if got else None)
+            j["probes"][key] = ({"srcMapType": ch.get("srcMapType"),
+                                 "srcMapName": str(ch.get("srcMapName") or "")}
+                                if ch and ch.get("srcMapName") else "empty")
+        except Exception as exc:  # noqa: BLE001 - a refused probe is a result
+            j["probes"][key] = "rejected"
+            j.setdefault("errors", {})[key] = str(exc)[:200]
+        ran.append(key)
+        _journal_save(j)
+        if key == "baseline" and j["probes"][key] in ("rejected", "empty"):
+            raise OpError("Painter could not read a preset written exactly like its own, so "
+                          f"saving presets is off on this version ({_version()}).",
+                          kind="unsupported")
+    remaining = [k for k, _ in left[batch:]]
+    out.update({"ran": ran, "left": len(remaining), "complete": not remaining,
+                "crashed": sorted(j["crashed"]),
+                "rejected": sorted(k for k, v in j["probes"].items() if v == "rejected")})
+    if remaining:
+        out["next"] = remaining[0]
+    else:
+        out.update(_finish_calibration(j, table["layout"]))
+        out["saveable"] = saveable_sources(id_table())
+    return out
 
 
 def _compare(want: list[dict[str, Any]], got: list[dict[str, Any]]) -> list[str]:
@@ -615,47 +659,63 @@ def _safe_name(name: str) -> str:
 def export_preset_save(params: dict[str, Any]) -> dict[str, Any]:
     """Save ``maps`` as a Painter export preset called ``name``: a .spexp imported onto a shelf
     (``shelf``, default the user's; ``to_shelf`` false skips it) and/or written to ``path``.
-    The shelf copy is read back with Painter's own reader and compared with what was asked
-    (``verified``). Sources never seen in Painter-written presets are measured first
-    (export.spexp_calibrate) unless ``calibrate`` is false. ``overwrite`` replaces a preset of
-    the same name on that shelf."""
+    Painter first reads the file in this session only and it is compared with what was asked;
+    only a file Painter read correctly goes onto the shelf or to ``path``. ``overwrite``
+    replaces a preset of the same name."""
     name = str(require(params, "name"))
     safe = _safe_name(name)
     try:
         files = exportcfg.maps_to_files(require(params, "maps"))
     except ValueError as exc:
         raise _bad(exc) from exc
+    j = _journal()
+    if j["probes"].get("baseline") in ("crashed", "rejected", "empty") or any(
+            k == "baseline" or k.startswith("save:") for k in j["crashed"]):
+        if not params.get("force"):
+            raise OpError(f"Painter {_version()} failed to read a preset written here before "
+                          f"({j.get('last_crash') or 'baseline'}), so saving is off on this "
+                          "version. Export with inline maps (painter_export maps) instead.",
+                          kind="unsupported")
     table = id_table()
-    calibration = None
     try:
-        doc = _encode_files(files, table)
+        doc, notes = _encode_files(files, table)
     except ValueError as exc:
         raise _bad(exc) from exc
     except NeedsCalibration as need:
-        if params.get("calibrate") is False or table.get("calibrated"):
-            raise OpError(f"This Painter's .spexp ids for {', '.join(need.what)} are not known"
-                          + (" (calibration did not find them)" if table.get("calibrated") else
-                             "; run export.spexp_calibrate or leave calibrate on")
-                          + ". Export with inline maps (painter_export maps) instead, or leave "
-                          "these sources out.", kind="unknown_ids") from None
-        calibration = calibrate()
-        table = id_table()
-        try:
-            doc = _encode_files(files, table)
-        except NeedsCalibration as still:
-            raise OpError(f"Painter did not recognise {', '.join(still.what)} in any probe, so "
-                          "these cannot be saved in a .spexp on this version. Export with "
-                          "inline maps instead.",
-                          kind="unknown_ids") from None
-    layout = int(params.get("layout", table.get("layout", 0)))
+        raise OpError(f"A saved preset cannot hold {', '.join(need.what)} yet: no Painter-written "
+                      "preset showed how Painter numbers "
+                      + ("it" if len(need.what) == 1 else "them")
+                      + ". It can hold " + ", ".join(saveable_sources(table))
+                      + ". Export with inline maps (painter_export maps) for the rest"
+                      + ("" if table["calibrated"] else
+                         ", or run the opt-in calibration (painter_export_presets "
+                         "action=calibrate) once")
+                      + ".", kind="unknown_ids") from None
+    layout = int(params.get("layout", table["layout"]))
     data = spexp.encode(doc, layout)
     out: dict[str, Any] = {"name": name, "maps": len(files), "layout": layout, "bytes": len(data)}
-    if calibration:
-        out["calibrated"] = {k: calibration[k] for k in ("documentMap", "meshMap", "defaultMap", "layout")}
+    if notes:
+        out["notes"] = notes
+    want = []
+    for f in files:
+        chans, _, _ = f.resolve(exportcfg.everything([f]))
+        want.append({"fileName": f.template, "channels": chans,
+                     "parameters": {"fileFormat": f.params.get("fileFormat") or "png"}})
+    try:
+        got = _guarded_read(j, f"save:{safe}", data)
+    except Exception as exc:  # noqa: BLE001
+        raise OpError(f"Painter could not read the preset, so nothing was saved: {exc}",
+                      kind="unreadable") from exc
+    diffs = _compare(want, got)
+    if diffs:
+        raise OpError("Painter reads the preset differently from what was asked, so nothing was "
+                      "saved: " + "; ".join(diffs), kind="mismatch")
+    out["verified"] = True
     if params.get("path"):
         target = os.path.abspath(str(params["path"]))
         if not target.lower().endswith(".spexp"):
-            target = os.path.join(target, safe + ".spexp") if os.path.isdir(target) else target + ".spexp"
+            target = (os.path.join(target, safe + ".spexp") if os.path.isdir(target)
+                      else target + ".spexp")
         if os.path.exists(target) and not params.get("overwrite"):
             raise OpError(f"{target} exists; pass overwrite=true to replace it.", kind="exists")
         os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -668,36 +728,23 @@ def export_preset_save(params: dict[str, Any]) -> dict[str, Any]:
         shelf = resource.Shelves.user_shelf() if not shelf_name else next(
             (s for s in shelves if s.name() == shelf_name), None)
         if shelf is None or not shelf.can_import_resources():
-            raise OpError(f"Shelf {shelf_name!r} is missing or read-only. Writable: "
-                          f"{[s.name() for s in shelves if _try(s.can_import_resources)]}", kind="bad_params")
+            writable = [s.name() for s in shelves if _try(s.can_import_resources)]
+            raise OpError(f"Shelf {shelf_name!r} is missing or read-only. Writable: {writable}",
+                          kind="bad_params")
         clash = [p for p in _painter_presets() if p["kind"] == "shelf" and p["name"] == name
                  and p.get("shelf") == shelf.name()]
         if clash and not params.get("overwrite"):
-            raise OpError(f"Shelf {shelf.name()!r} already has an export preset called {name!r}; pass "
-                          "overwrite=true or choose another name.", kind="exists")
+            raise OpError(f"Shelf {shelf.name()!r} already has an export preset called {name!r}; "
+                          "pass overwrite=true or choose another name.", kind="exists")
         tmp = os.path.join(tempfile.mkdtemp(prefix="mcp_spexp_"), safe + ".spexp")
         with open(tmp, "wb") as fh:
             fh.write(data)
         res = shelf.import_resource(tmp, resource.Usage.EXPORT, name)
         rid = res.identifier()
-        out["resource"] = {"name": str(rid.name), "url": str(_try(rid.url) or ""), "shelf": shelf.name()}
+        out["resource"] = {"name": str(rid.name), "url": str(_try(rid.url) or ""),
+                           "shelf": shelf.name()}
         if clash:
             out["replaced"] = [c["url"] for c in clash]
-        if params.get("verify", True):
-            want = []
-            for f in files:
-                chans, _, _ = f.resolve(exportcfg.everything([f]))
-                want.append({"fileName": f.template, "channels": chans,
-                             "parameters": {"fileFormat": f.params.get("fileFormat") or "png"}})
-            try:
-                got = _maps_of(export.ResourceExportPreset(rid).list_output_maps())
-                diffs = _compare(want, got)
-                out["verified"] = not diffs
-                if diffs:
-                    out["differences"] = diffs
-            except Exception as exc:  # noqa: BLE001
-                out["verified"] = False
-                out["differences"] = [f"Painter could not read the saved preset back: {exc}"]
         shutil.rmtree(os.path.dirname(tmp), ignore_errors=True)
     if "file" not in out and "resource" not in out:
         raise OpError("Nothing written: give a path, or leave to_shelf on.", kind="bad_params")
@@ -707,16 +754,17 @@ def export_preset_save(params: dict[str, Any]) -> dict[str, Any]:
 @op("export.preset_read")
 def export_preset_read(params: dict[str, Any]) -> dict[str, Any]:
     """Read a .spexp file (``path``): its maps with raw ids, named where the ids are known.
-    ``painter`` true also asks Painter to read it (session import) for the definitive names."""
+    ``painter`` true also asks Painter to read it (session import) for the definitive names;
+    a file is never given to Painter after Painter failed on it once."""
     path = os.path.abspath(str(require(params, "path")))
     try:
         with open(path, "rb") as fh:
-            doc = spexp.decode(fh.read())
+            raw = fh.read()
+        doc = spexp.decode(raw)
     except (OSError, spexp.SpexpError) as exc:
         raise OpError(f"Cannot read {path}: {exc}", kind="bad_params") from exc
     table = id_table()
-    back = {kind: {v if not isinstance(v, list) else tuple(v): k for k, v in table[kind].items()}
-            for kind in ("documentMap", "meshMap")}
+    back = {kind: {v: k for k, v in table[kind].items()} for kind in ("documentMap", "meshMap")}
     type_kind = {v: k for k, v in spexp.MAP_ID_TYPE.items()}
     maps = spexp.describe(doc)
     for m in maps:
@@ -726,7 +774,14 @@ def export_preset_read(params: dict[str, Any]) -> dict[str, Any]:
             c["kind"] = kind
     out: dict[str, Any] = {"path": path, "layout": doc.layout, "maps": maps}
     if params.get("painter"):
-        out["painter_maps"] = exportcfg.friendly(_read_preset_file(path))
+        import hashlib
+
+        key = "read:" + hashlib.sha1(raw).hexdigest()[:16]
+        j = _journal()
+        if key in j["crashed"]:
+            raise OpError("Painter stopped while reading this file before; it is not given to "
+                          "Painter again.", kind="unreadable")
+        out["painter_maps"] = exportcfg.friendly(_guarded_read(j, key, raw))
     return out
 
 

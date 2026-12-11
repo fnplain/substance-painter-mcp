@@ -143,31 +143,132 @@ def test_save_preset_with_known_ids_needs_no_calibration(P):
     assert again["replaced"] == ["resource://user/Game ORM"] and again["verified"]
 
 
-def test_save_preset_calibrates_unknown_ids_then_caches(P):
+def _journal(P):
+    path = P.tmp / "data" / "spexp_journal.json"
+    return json.loads(path.read_text())["12.2.0"] if path.exists() else {}
+
+
+def _write_journal(P, **entry):
+    path = P.tmp / "data" / "spexp_journal.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"12.2.0": entry}))
+
+
+def test_saved_files_hold_only_what_painter_writes(P):
+    out = P.call("export.preset_save", name="Plain", maps=ORM, path=str(P.tmp / "p.spexp"),
+                 to_shelf=False)
+    import sys
+
+    sp = sys.modules["substance_painter_mcp_bridge.spexp"]
+    doc = sp.decode(Path(out["file"]).read_bytes())
+    assert doc.layout == 1                                   # what Painter 10.1+ writes
+    for m in doc.root.get("maps"):
+        assert m.get("bitdepth") == 0
+        for c in m.get("channels"):
+            qtype = int.from_bytes(c.get("mapId")[:4], "big")
+            assert (c.get("mapIdType"), qtype) in {(1, 3), (2, 10), (3, 3)}
+    assert "pending" not in _journal(P)
+    # Painter read it before it was written anywhere
+    assert any(n.startswith("mcp_save_Plain") for n in P.state["session_imports"])
+
+
+def test_save_never_calibrates_and_says_what_it_cannot_hold(P):
     maps = [{"file": "$textureSet_HN", "channels": {"RGB": "virtual:Normal_OpenGL", "A": "height"}},
-            {"file": "$textureSet_Curv", "channels": {"L": "mesh:curvature"}, "bit_depth": "16"},
-            {"file": "$textureSet_Pad", "channels": {"R": "black", "G": "user3", "B": "ior"}}]
-    out = P.call("export.preset_save", name="Probe me", maps=maps)
-    assert out["verified"] is True, out.get("differences")
-    cal = out["calibrated"]
-    assert cal["documentMap"]["height"] == 1 << 1 and cal["documentMap"]["ior"] == 1 << 27
-    assert cal["meshMap"]["curvature"] == 3 and cal["defaultMap"]["black"] == [FE.DEFAULT_TYPE, "black"]
-    cache = json.loads((P.tmp / "data" / "spexp_ids.json").read_text())
-    assert cache["12.2.0"]["bit_depths"] == {"8": 8, "16": 16, "32f": 32}
-    # the second save reuses the measurement
-    out = P.call("export.preset_save", name="Probe again", maps=maps)
-    assert "calibrated" not in out and out["verified"]
-    got = P.call("export.spexp_calibrate")
-    assert got["cached"] and got["documentMap"]["user3"] == 1 << 17
+            {"file": "$textureSet_Curv", "channels": {"L": "mesh:curvature"}},
+            {"file": "$textureSet_Pad", "channels": {"R": "roughness", "G": "user3", "B": "ior"}}]
+    with pytest.raises(P.OpError, match="cannot hold height, ior, mesh:curvature, user3") as e:
+        P.call("export.preset_save", name="Probe me", maps=maps)
+    assert "calibrate" in str(e.value) and "roughness" in str(e.value)
+    assert P.state["session_imports"] == []                 # nothing was fed to Painter
+    assert not (P.tmp / "data" / "spexp_ids.json").exists()
+    with pytest.raises(P.OpError, match="black and white cannot"):
+        P.call("export.preset_save", name="Pad", maps=[
+            {"file": "$textureSet_Pad", "channels": {"R": "black", "G": "roughness", "B": "metallic"}}])
+    deep = [{"file": "$textureSet_Rough", "channels": {"L": "roughness"}, "bit_depth": "16"}]
+    out = P.call("export.preset_save", name="Deep", maps=deep)
+    assert out["verified"] and "bit_depth when exporting" in out["notes"][0]
 
 
-def test_calibration_isolates_entries_painter_rejects(P):
-    out = P.call("export.spexp_calibrate", force=True)
-    # bits past the fake's 28 channels are refused one by one, the rest read in halves
-    assert out["layout"] == 0 and len(out["documentMap"]) == len(FE.ORDER)
-    assert out["structure_ok"] and out["structure_la"] == [("L", "L"), ("A", "L")]
-    assert out["known_ids_disagree"] == {}
-    assert out["tried"][0]["rejected"] > 0
+def test_calibration_is_opt_in_stepwise_and_unlocks_more_sources(P):
+    P.state["dirty"] = True
+    with pytest.raises(P.OpError, match="Save the project first"):
+        P.call("export.spexp_calibrate")
+    P.state["dirty"] = False
+    first = P.call("export.spexp_calibrate", max_probes=0)
+    assert first["next"] == "baseline" and not first["complete"] and P.state["session_imports"] == []
+    steps = 0
+    while True:
+        out = P.call("export.spexp_calibrate", max_probes=5)
+        steps += 1
+        assert len(out["ran"]) <= 5
+        if out["complete"]:
+            break
+    assert steps > 3
+    assert out["documentMap"]["height"] == 1 << 1 and out["documentMap"]["ior"] == 1 << 27
+    assert out["meshMap"]["curvature"] == 3 and "mesh_15" in out["rejected"]
+    assert {"doc_28", "doc_31"} <= set(out["rejected"]) and "mesh:curvature" in out["saveable"]
+    # one map per import, never a value Painter does not write (the fake asserts that)
+    assert len(P.state["session_imports"]) == 1 + 21 + 15
+    saved = P.call("export.preset_save", name="Now possible", maps=[
+        {"file": "$textureSet_Mix", "channels": {"R": "user3", "G": "ior", "B": "mesh:curvature"}}])
+    assert saved["verified"]
+
+
+def test_a_probe_painter_died_on_is_never_fed_again(P):
+    _write_journal(P, pending="doc_5", probes={"baseline": {"srcMapType": "documentMap",
+                                                            "srcMapName": "basecolor"}})
+    out = P.call("export.spexp_calibrate", max_probes=50)
+    assert out["painter_stopped_on"] == "doc_5" and out["crashed"] == ["doc_5"]
+    while not out["complete"]:
+        out = P.call("export.spexp_calibrate", max_probes=50)
+    assert not any(n.startswith("mcp_doc_5_") for n in P.state["session_imports"])
+    assert "displacement" not in out["documentMap"]           # bit 5, never read
+    again = P.call("export.spexp_calibrate", force=True, max_probes=0)
+    assert again["crashed"] == ["doc_5"] and "painter_stopped_on" not in again
+
+
+def test_a_save_painter_died_on_turns_saving_off(P):
+    _write_journal(P, pending="save:Studio")
+    with pytest.raises(P.OpError, match="saving is off"):
+        P.call("export.preset_save", name="Other", maps=ORM)
+    assert P.call("export.preset_save", name="Other", maps=ORM, force=True)["verified"]
+
+
+def test_baseline_painter_cannot_read_turns_saving_off(P, monkeypatch):
+    def refuse(data):
+        raise ValueError("Don't know how to read this version")
+
+    monkeypatch.setattr(FE, "read_spexp", refuse)
+    with pytest.raises(P.OpError, match="written exactly like its own"):
+        P.call("export.spexp_calibrate", max_probes=3)
+    with pytest.raises(P.OpError, match="saving is off"):
+        P.call("export.preset_save", name="x", maps=ORM)
+
+
+def test_a_preset_painter_reads_differently_is_not_saved(P, monkeypatch):
+    monkeypatch.setitem(FE.TRUTH_DOC, 1 << 7, "glossiness")   # this Painter numbers differently
+    with pytest.raises(P.OpError, match="reads the preset differently"):
+        P.call("export.preset_save", name="Wrong", maps=ORM, path=str(P.tmp / "w.spexp"))
+    assert not (P.tmp / "w.spexp").exists()
+    assert not any(r.identifier().name == "Wrong" for r in P.state["shelf"])
+
+
+def test_calibrate_tool_names_the_probe_painter_stopped_on():
+    from substance_painter_mcp.bridge import NotConnectedError
+    from substance_painter_mcp.tools_export import calibrate_steps
+
+    calls = []
+
+    def call(op, params):
+        calls.append(params)
+        if len(calls) == 3:
+            raise NotConnectedError("Painter is not reachable", kind="not_connected")
+        return {"complete": False, "next": f"doc_{len(calls)}", "left": 9, "crashed": [],
+                "rejected": []}
+
+    out = calibrate_steps(call)
+    assert out["painter_may_have_stopped_on"] == "doc_2" and out["kind"] == "not_connected"
+    assert calls[0]["max_probes"] == 0 and calls[1]["max_probes"] == 1
 
 
 def test_saving_refuses_what_a_preset_cannot_hold(P):
@@ -175,9 +276,8 @@ def test_saving_refuses_what_a_preset_cannot_hold(P):
         P.call("export.preset_save", name="x", maps=[{"file": "a", "channels": {"R": "roughness", "G": "metallic"}}])
     with pytest.raises(P.OpError, match="alternatives"):
         P.call("export.preset_save", name="x", maps=[{"file": "a", "channels": {"L": "glossiness|virtual:Glossiness"}}])
-    with pytest.raises(P.OpError, match="not known"):
-        P.call("export.preset_save", name="x", calibrate=False,
-               maps=[{"file": "a", "channels": {"L": "mesh:thickness"}}])
+    with pytest.raises(P.OpError, match="cannot hold mesh:thickness"):
+        P.call("export.preset_save", name="x", maps=[{"file": "a", "channels": {"L": "mesh:thickness"}}])
     with pytest.raises(P.OpError, match="Nothing written"):
         P.call("export.preset_save", name="x", maps=ORM, to_shelf=False)
 
@@ -185,7 +285,7 @@ def test_saving_refuses_what_a_preset_cannot_hold(P):
 def test_read_a_spexp_file(P):
     saved = P.call("export.preset_save", name="Readable", maps=ORM, path=str(P.tmp / "r.spexp"), to_shelf=False)
     out = P.call("export.preset_read", path=saved["file"], painter=True)
-    assert out["layout"] == 0
+    assert out["layout"] == 1
     base = out["maps"][0]["channels"]
     assert [(c["dest"], c["source"]) for c in base] == [("R", "basecolor"), ("G", "basecolor"), ("B", "basecolor"),
                                                          ("A", "opacity")]

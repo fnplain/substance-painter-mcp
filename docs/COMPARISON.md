@@ -115,9 +115,11 @@ masks from a description; they hand the model Painter's raw calls.
 * Export tools (`painter_export`, `painter_export_presets`, `painter_export_mesh`) and the
   project settings at creation and reload. Painter 12.2's API was read for every call they
   make, but they have only run against the fake Painter so far. Saving a `.spexp` is the
-  riskiest part: the encoder reproduces Painter-written presets byte for byte, but whether
-  12.2 reads the self-describing layout, and the ids of sources not seen in those presets,
-  are measured in the running Painter on first use.
+  riskiest part. A first live run of the old calibration, which fed Painter 12.2 about 110
+  test presets in one call including values Painter never writes, crashed Painter. Saving
+  now writes only values seen in Painter-written presets and has Painter read each file in
+  the session before it reaches a shelf. Calibration is opt-in, one journalled probe per call.
+  This version has not run live yet.
 * Offline previews of edge wear and dirt only approximate Painter's generators; use
   `painter_surface_build` and a read-back for the exact result.
 * Lines traced automatically from a reference are topologically clean but only as accurate

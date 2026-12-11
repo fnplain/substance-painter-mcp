@@ -26,8 +26,6 @@ ORDER = ["basecolor", "height", "specular", "opacity", "emissive", "displacement
 TRUTH_DOC = {1 << i: n for i, n in enumerate(ORDER)}
 TRUTH_MESH = {0: "normal_base", 1: "ambient_occlusion", 2: "id", 3: "curvature", 4: "position",
               5: "world_space_normals", 6: "thickness", 7: "height", 8: "bent_normals", 9: "opacity"}
-DEFAULT_TYPE = 4
-DEPTH = {0: None, 8: "8", 16: "16", 32: "32f"}
 STARTER = {"PBR Metallic Roughness": [
     {"fileName": "$mesh_$textureSet_BaseColor", "channels": [
         {"destChannel": c, "srcChannel": c, "srcMapType": "documentMap", "srcMapName": "basecolor"} for c in "RGB"],
@@ -59,15 +57,15 @@ def read_spexp(data: bytes) -> list[dict[str, Any]]:
                 kind, name = "virtualMap", mid
             elif t == 3 and mid in TRUTH_MESH:
                 kind, name = "meshMap", TRUTH_MESH[mid]
-            elif t == DEFAULT_TYPE and mid in ("black", "white"):
-                kind, name = "defaultMap", mid
+            elif t not in (1, 2, 3):
+                raise AssertionError(f"wrote mapIdType {t}, which Painter never writes")
             else:
                 raise ValueError(f"Unknown map id {mid!r} of type {t}")
             chans.append({"destChannel": c["dest"], "srcChannel": c["component"], "srcMapType": kind,
                           "srcMapName": name})
+        if m["bitdepth"] != 0:
+            raise AssertionError(f"wrote bitdepth {m['bitdepth']}, which Painter never writes")
         params = {"fileFormat": m["fileformat"], "dithering": m["dithering"]}
-        if DEPTH.get(m["bitdepth"]):
-            params["bitDepth"] = DEPTH[m["bitdepth"]]
         out.append({"fileName": m["path"], "channels": chans, "parameters": params})
     return out
 
@@ -81,6 +79,9 @@ def install() -> dict[str, Any]:
     S.update({"presets": {}, "exports": [], "triangulated": False, "tessellation": False, "created": None,
               "open": True, "default_export": None, "gltf_materials": None})
     pj.is_open = lambda: S["open"]
+    S["dirty"] = False
+    S["session_imports"] = []
+    pj.needs_saving = lambda: S["dirty"]
 
     # ---- presets on shelves, in the session, built in
     ex.ExportStatus = enum.Enum("ExportStatus", "Success Cancelled Warning Error")
@@ -122,6 +123,7 @@ def install() -> dict[str, Any]:
     ex.list_resource_export_presets = resource_presets
 
     def session_import(path, usage, name=None, group=None):
+        S["session_imports"].append(Path(path).name)
         rid = rs.ResourceID("session", name or Path(path).stem)
         if usage == rs.Usage.EXPORT:
             S["presets"][rid.url()] = Path(path).read_bytes()
@@ -305,5 +307,4 @@ def install() -> dict[str, Any]:
     pj.reload_mesh = reload_mesh
     pj.file_path = lambda: None
     pj.last_imported_mesh_path = lambda: S["created"]["mesh"] if S["created"] else None
-    pj.needs_saving = lambda: False
     return S
