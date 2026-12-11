@@ -329,3 +329,47 @@ def test_rivets_paint_their_skin_not_a_parallel_one(tmp_path):
     assert tagged[part("C")].max() == 0                    # the parallel skin a texel away
     assert tagged[part("B")].max() > 0.9                   # the flush neighbour: not cut in half
     assert tagged[part("A")].max() > 0.9
+
+
+# -- Suzanne: rivets were sized from the median texel, so on stretched UVs they were 1-texel dots
+def _stretched(tmp_path):
+    """Two quads like _quads, the Right island 4x sparser in texels."""
+    vt = [(0.05, 0.05), (0.45, 0.05), (0.45, 0.45), (0.05, 0.45),          # Left: dense
+          (0.55, 0.55), (0.65, 0.55), (0.65, 0.65), (0.55, 0.65)]          # Right: 4x sparser
+    L = ["v -10 0 0", "v 0 0 0", "v 0 0 10", "v -10 0 10", "v 10 0 0", "v 10 0 10"]
+    L += [f"vt {u} {v}" for u, v in vt] + ["vn 0 1 0", "g Left", "usemtl M", "f 1/1/1 3/3/1 2/2/1",
+                                           "f 1/1/1 4/4/1 3/3/1", "g Right", "f 2/5/1 6/7/1 5/6/1",
+                                           "f 2/5/1 3/8/1 6/7/1"]
+    p = tmp_path / "s.obj"
+    p.write_text("\n".join(L) + "\n")
+    mesh = load_obj(str(p))
+    return mesh, {"M": Atlas(mesh, "M", 256, pad=6)}
+
+
+def test_rivets_hold_their_size_in_texels_on_stretched_uvs(tmp_path):
+    mesh, at = _stretched(tmp_path)
+    ch = [{"points": [[x, 0, 5] for x in np.linspace(-9, 9, 37)], "normals": [[0, 1, 0]] * 37}]
+    comp = C.Compiler(mesh, at)
+    res = comp.compile({"layers": [{"name": "R", "mask": {"rivets": {"chains": ch, "radius": 0.15, "pitch": 1.5,
+                                                                     "offset": 1.0, "repair": False}}}]},
+                       str(tmp_path / "o"))
+    r = A.inspect(mesh, at, res["layers"][0]["masks"])
+    assert "subtexel_dots" not in r["issues"], r["issues"]
+    assert "speck" not in r["issues"], r["issues"]
+    assert res["adjusted"]["rivets"]["M"]["painted_diameter_max"] >= 2.5 * 10 / (0.1 * 256) * 0.95
+    assert "rivets_too_small_for_uvs" not in res["adjusted"]
+
+
+def test_lines_hold_their_width_in_texels_on_stretched_uvs(tmp_path):
+    mesh, at = _stretched(tmp_path)
+    ch = [{"points": [[x, 0, 3 + x / 9] for x in np.linspace(-9, 9, 37)], "normals": [[0, 1, 0]] * 37}]
+    res = C.Compiler(mesh, at).compile({"layers": [{"name": "L", "mask": {"curves": {
+        "chains": ch, "width": 0.25, "repair": False}}}]}, str(tmp_path / "o"))
+    r = A.inspect(mesh, at, res["layers"][0]["masks"])
+    assert not {"subtexel_dots", "speck", "thin_lines", "beading"} & set(r["issues"]), r["issues"]
+    v = A._as_float(res["layers"][0]["masks"]["M"])[0]
+    left = at["M"].part == mesh.parts.index("Left")
+    assert v[left].max() > 0.99                            # the dense side keeps the asked width
+    right = at["M"].part == mesh.parts.index("Right")
+    # 0.64 texels wide there before: it never reached full strength and beaded into dots
+    assert v[right].max() > 0.99
