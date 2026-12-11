@@ -202,9 +202,121 @@ def _resource_from_params(params: dict[str, Any], key: str) -> Any:
 # ---------------------------------------------------------------------------
 
 
+def _features() -> list[str]:
+    """What this plugin build offers beyond plain ops, so a client can adapt to an older one."""
+    import importlib.util
+
+    feats = ["restrict", "policy", "reload", "unsupported_errors"]
+    for name in ("sandbox", "selftest"):
+        try:
+            if importlib.util.find_spec(f"{__package__}.{name}") is not None:
+                feats.append(name)
+        except (ImportError, ValueError):
+            pass
+    return feats
+
+
 @op("bridge.ping")
 def bridge_ping(params: dict[str, Any]) -> dict[str, Any]:
-    return {"pong": True, "ops": op_names()}
+    return {"pong": True, "ops": op_names(), "features": _features()}
+
+
+# ---------------------------------------------------------------------------
+# safety policy: what this connection may do (see policy.py)
+# ---------------------------------------------------------------------------
+
+
+@op("bridge.restrict")
+def bridge_restrict(params: dict[str, Any]) -> dict[str, Any]:
+    """Tighten this connection's policy (never loosen it): ``exec`` off | restricted | full,
+    ``read_roots`` / ``write_roots`` lists of folders ("<project>", "<temp>", "<mcp_home>"
+    and "~" allowed). A part that would loosen the policy is ignored and listed."""
+    from . import policy
+
+    session = policy.current_session()
+    if session is None:
+        raise OpError("bridge.restrict applies to a client connection; none is active.",
+                      kind="bad_request")
+    try:
+        wanted = policy.from_params({"exec": params.get("exec"),
+                                     "read_roots": params.get("read_roots"),
+                                     "write_roots": params.get("write_roots")})
+    except policy.PolicyError as exc:
+        raise OpError(str(exc), kind=exc.kind) from exc
+    before = session.policy
+    after = before.tighten(wanted)
+    ignored = []
+    rank = policy.EXEC_MODES.index
+    if params.get("exec") and rank(wanted.exec_mode) > rank(before.exec_mode):
+        ignored.append(f"exec {wanted.exec_mode} (this connection is already {before.exec_mode})")
+    for label, asked, now in (("read_roots", wanted.read_roots, after.read_roots),
+                              ("write_roots", wanted.write_roots, after.write_roots)):
+        for root in asked or ():
+            if now is not None and root not in now:
+                ignored.append(f"{label} {root} (only the part inside the folders "
+                               "already allowed applies)")
+    session.policy = after
+    return {"effective": after.describe(), "ignored": ignored}
+
+
+@op("bridge.policy")
+def bridge_policy(params: dict[str, Any]) -> dict[str, Any]:
+    """The plugin's base policy and the one this connection runs under."""
+    from . import policy
+
+    out = {"base": policy.base().describe(), "effective": policy.effective().describe()}
+    try:
+        from . import sinks
+
+        out["sinks"] = sinks.describe()  # Painter functions whose file arguments are checked
+    except ImportError:
+        pass
+    return out
+
+
+@op("bridge.reload")
+def bridge_reload(params: dict[str, Any]) -> dict[str, Any]:
+    """Reload the plugin from disk (after reinstalling it), without python.exec. Scheduled on a
+    timer because the reload tears down the server answering this request; reconnect after.
+    The reload waits until no request is running: one that lets Qt run timers (a bake, a
+    paint pump) must finish under the plugin and policy it started with."""
+    from PySide6 import QtCore
+
+    from . import policy
+
+    give_up = time.monotonic() + RELOAD_WAIT_SECONDS
+
+    def _reload() -> None:
+        if policy.current_session() is not None:
+            if time.monotonic() < give_up:
+                QtCore.QTimer.singleShot(200, _reload)
+            else:
+                _log_warning("bridge.reload gave up: a request was still running after "
+                             f"{RELOAD_WAIT_SECONDS:.0f} s. Call bridge.reload again.")
+            return
+
+        import importlib
+
+        import substance_painter_plugins
+
+        module = importlib.import_module(__package__)
+        substance_painter_plugins.reload_plugin(module)
+
+    QtCore.QTimer.singleShot(200, _reload)
+    return {"scheduled": True}
+
+
+#: How long a scheduled reload waits for running requests to finish before it gives up.
+RELOAD_WAIT_SECONDS = 300.0
+
+
+def _log_warning(message: str) -> None:
+    try:
+        import substance_painter.logging as splog
+
+        splog.warning(f"[substance_painter_mcp_bridge] {message}")
+    except Exception:  # noqa: BLE001 - logging must never fail the caller
+        print(f"[substance_painter_mcp_bridge] {message}")
 
 
 @op("app.info")
@@ -1236,13 +1348,25 @@ def bridge_batch(params: dict[str, Any]) -> dict[str, Any]:
     before = review.flatten(_all_trees()) if want_diff and project.is_open() else None
     results: list[Any] = []
     failure = None
+    from . import policy
+
+    # every call runs under this connection's session, whatever happens around it
+    session = policy.current_session()
     with scope.modification(params.get("name", "Claude: batch"), params.get("scoped", True)) as one:
         for i, call in enumerate(calls):
             try:
                 name = call["op"]
                 if name == "bridge.batch":
                     raise OpError("batches cannot be nested", kind="bad_params")
-                results.append(dispatch(name, exportcfg.substitute(call.get("params") or {}, results)))
+                if name == "bridge.reload":
+                    raise OpError("bridge.reload cannot run inside a batch; call it on its own",
+                                  kind="bad_params")
+                call_params = exportcfg.substitute(call.get("params") or {}, results)
+                if session is not None:
+                    with policy.active(session):
+                        results.append(dispatch(name, call_params))
+                else:
+                    results.append(dispatch(name, call_params))
             except Exception as exc:  # noqa: BLE001 - report which call failed
                 failure = {"failed_at": i, "op": call.get("op") if isinstance(call, dict) else None,
                            "error": str(exc), "not_run": len(calls) - i - 1}
@@ -1618,12 +1742,22 @@ def ui_screenshot(params: dict[str, Any]) -> dict[str, Any]:
 
 @op("python.exec")
 def python_exec(params: dict[str, Any]) -> dict[str, Any]:
-    """Execute arbitrary Python inside Painter.
+    """Execute Python inside Painter, as the connection's exec mode allows: "full" runs any
+    Python, "restricted" runs it in ``sandbox.py`` (Painter's API only: no files, processes,
+    imports outside a short list or Python internals), "off" refuses (the guard already does).
+    ``timeout`` (seconds, restricted mode) stops runaway Python loops.
 
     Deliberately last-resort: anything used more than once should become a
     first-class op so it is validated and discoverable.
     """
+    from . import policy
+
     code = require(params, "code")
+    mode = policy.effective().exec_mode
+    if mode == "off":
+        raise OpError("python.exec is turned off for this connection.", kind="exec_disabled")
+    if mode == "restricted":
+        return _python_exec_restricted(code, params.get("timeout", 30))
     scope: dict[str, Any] = {
         "substance_painter": __import__("substance_painter"),
         "project": project,
@@ -1634,7 +1768,38 @@ def python_exec(params: dict[str, Any]) -> dict[str, Any]:
         "export": export,
     }
     exec(compile(code, "<mcp>", "exec"), scope)  # noqa: S102 - intentional escape hatch
-    return {"result": marshal.value(scope.get("result"))}
+    return {"result": marshal.value(scope.get("result")), "mode": "full"}
+
+
+#: Longest a restricted run may take: Painter's UI is frozen while Python runs on its thread.
+_RESTRICTED_MAX_SECONDS = 120.0
+
+
+def _python_exec_restricted(code: str, timeout: Any) -> dict[str, Any]:
+    try:
+        from . import sandbox
+    except ImportError as exc:
+        raise OpError("restricted exec needs sandbox.py, which this plugin install lacks; reinstall "
+                      "the plugin (scripts/install_plugin.py)", kind="unsupported") from exc
+    try:
+        seconds = float(timeout)
+    except (TypeError, ValueError) as exc:
+        raise OpError("timeout must be a number of seconds", kind="bad_params") from exc
+    if not 0 < seconds <= _RESTRICTED_MAX_SECONDS:  # also refuses NaN; the caller can't lift the cap
+        raise OpError(f"timeout must be between 0 and {_RESTRICTED_MAX_SECONDS:g} seconds",
+                      kind="bad_params")
+    try:
+        api = sandbox.painter_api(__import__("substance_painter"))
+        out = sandbox.run(code, api, timeout=seconds)
+    except sandbox.SandboxTimeout as exc:
+        raise OpError(f"restricted Python stopped after {seconds:g} s: {exc}",
+                      kind="timeout") from exc
+    except sandbox.SandboxError as exc:
+        problems = getattr(exc, "problems", None) or [str(exc)]
+        raise OpError("restricted Python refused: " + "; ".join(str(p) for p in problems),
+                      kind="sandbox_refused") from exc
+    return {"result": marshal.value(out.get("result")), "output": out.get("output", ""),
+            "mode": "restricted"}
 
 
 def _tsname(ts) -> str:
@@ -1873,12 +2038,21 @@ def surface_scene(params: dict[str, Any]) -> dict[str, Any]:
 from . import displayops, eventops, exportops, projectops, stackops, storeops, wearops  # noqa: E402,F401
 from . import setops  # noqa: E402,F401  (channels, bake queue, texture sets)
 
+try:  # smoke tests, capabilities report: optional, and never allowed to stop the bridge loading
+    from . import selftest  # noqa: F401
+except Exception:  # noqa: BLE001
+    selftest = None
+
 try:
     from . import paramcheck, registry
 
     _known: dict = {}
-    for _mod in (__file__, stackops.__file__, projectops.__file__, wearops.__file__, storeops.__file__,
-                 eventops.__file__, displayops.__file__, exportops.__file__, setops.__file__):
+    _sources = [__file__, stackops.__file__, projectops.__file__, wearops.__file__,
+                storeops.__file__, eventops.__file__, displayops.__file__, exportops.__file__,
+                setops.__file__]
+    if selftest is not None:
+        _sources.append(selftest.__file__)
+    for _mod in _sources:
         with open(_mod, encoding="utf-8") as _fh:
             _known.update(paramcheck.known_params(_fh.read()))
     registry.set_known_params(_known)

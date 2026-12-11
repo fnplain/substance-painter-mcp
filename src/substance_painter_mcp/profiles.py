@@ -4,7 +4,8 @@ smaller set costs less context and leaves the model fewer near-duplicates to cho
 PAINTER_MCP_PROFILE = core | texturing | full (default full). PAINTER_MCP_TOOLS adds
 comma-separated tool names on top of a profile. Anything outside the profile is still
 reachable through painter_call (any bridge op by name), and workflow steps and painter-cli
-can run the hidden tools themselves.
+can run the hidden tools themselves. painter_exec is in no profile, and with
+PAINTER_MCP_EXEC=off it is not offered at all (see safety.py).
 """
 from __future__ import annotations
 
@@ -41,6 +42,9 @@ TEXTURING = CORE + [
     "asset_download", "asset_library", "painter_store_status", "painter_store_search",
     "painter_store_item", "painter_store_download",
     "painter_shader", "painter_symmetry", "painter_color_management", "painter_viewport_settings",
+    # what works on this machine (read-only); the smoke test, undo check and API probe are
+    # diagnostics and stay in the full set
+    "painter_capabilities",
     # record / replay workflows (painter-cli runs them too)
     "painter_workflow_record", "painter_workflow_run", "painter_workflows",
 ]

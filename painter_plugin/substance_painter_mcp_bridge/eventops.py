@@ -199,7 +199,20 @@ KINDS = {
     "bake": "baking.queue",
     "op": None,
 }
-NO_JOB_OPS = {"jobs.start", "jobs.status", "jobs.cancel", "events.poll"}
+NO_JOB_OPS = {"jobs.start", "jobs.status", "jobs.cancel", "events.poll", "bridge.reload"}
+
+
+def _dispatch_as(session: Any, name: str, params: dict[str, Any]) -> Any:
+    """Dispatch under the session of the connection that queued the job. A job runs from a
+    Qt timer after that request has been answered, when no session is active, so without this
+    it would run under the plugin's base policy and skip the connection's restrictions
+    (exec mode, allowed folders) and the file checks in sinks.py."""
+    from . import policy
+
+    if session is None:
+        return dispatch(name, params)
+    with policy.active(session):
+        return dispatch(name, params)
 
 
 def _job_out(job: dict[str, Any]) -> dict[str, Any]:
@@ -217,7 +230,7 @@ def _run(job_id: int) -> None:
         return
     job["state"], job["started"] = "running", time.time()
     try:
-        result = dispatch(job["op"], job["_params"])
+        result = _dispatch_as(job.get("_session"), job["op"], job["_params"])
     except Exception as exc:  # noqa: BLE001 - the job reports the error instead
         job.update(state="failed", ended=time.time(),
                    error=str(exc), error_kind=getattr(exc, "kind", type(exc).__name__))
@@ -267,16 +280,21 @@ def jobs_start(params: dict[str, Any]) -> dict[str, Any]:
     if op_name not in op_names():
         raise OpError(f"No op {op_name!r}.", kind="unknown_op")
     job_params = dict(params.get("params") or {})
+    from . import policy, registry
+
+    session = policy.current_session()
+    # refuse now what the job would be refused when it runs, under the same session
+    registry.precheck(op_name, job_params)
     if kind == "bake":
         if any(j["kind"] == "bake" and j["state"] in ("queued", "running") for j in st["jobs"].values()):
             raise OpError("A bake job is already running.", kind="bake_in_progress")
         job_params.setdefault("texture_sets", "*")
     if job_params.get("dry_run"):
-        return {"dry_run": True, "result": dispatch(op_name, job_params)}
+        return {"dry_run": True, "result": _dispatch_as(session, op_name, job_params)}
     st["job_seq"] += 1
     job_id = st["job_seq"]
     job = {"id": job_id, "kind": kind, "op": op_name, "state": "queued", "queued": time.time(),
-           "_params": job_params}
+           "_params": job_params, "_session": session}
     if kind == "bake":
         sets = job_params["texture_sets"]
         import substance_painter.textureset as textureset

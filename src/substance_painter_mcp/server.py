@@ -17,6 +17,7 @@ except ModuleNotFoundError:             # mcp 2.x renamed FastMCP to MCPServer
     from mcp.server.mcpserver import Image
     from mcp.server.mcpserver import MCPServer as FastMCP
 
+from . import safety
 from .bridge import BridgeError, PainterBridge
 
 mcp = FastMCP(
@@ -33,7 +34,21 @@ mcp = FastMCP(
         "Anything without a tool: painter_list_ops then painter_call."
     ),
 )
-_bridge = PainterBridge()
+# Every new connection first applies this server's safety settings in the plugin
+# (bridge.restrict); an older plugin that cannot is checked here instead (safety.py).
+_bridge = PainterBridge(restrictions=safety.restrict_params(), precheck=safety.precheck)
+
+
+def _project_dir() -> str | None:
+    """The open project's folder (for the "<project>" folder in the safety settings)."""
+    import os
+
+    info = _bridge.call("project.info", {}, timeout=10)
+    path = (info or {}).get("file_path")
+    return os.path.dirname(os.path.abspath(path)) if path else None
+
+
+safety.P.project_dir_lookup = _project_dir  # for the "<project>" folder, asked only when set
 
 
 def _call(op: str, params: dict[str, Any] | None = None, timeout: float | None = None) -> str:
@@ -58,9 +73,17 @@ def painter_status() -> str:
     """Check whether Substance Painter is reachable and report versions.
 
     Call this first if anything else fails — it distinguishes "Painter isn't
-    running" from "the operation was invalid".
+    running" from "the operation was invalid". Also reports the safety settings (exec mode,
+    allowed folders) and whether the Painter plugin enforces them.
     """
-    return _call("app.info", timeout=10)
+    text = _call("app.info", timeout=10)
+    try:
+        out = json.loads(text)
+    except ValueError:
+        return text
+    if isinstance(out, dict):
+        out["safety"] = safety.describe(_bridge)
+    return json.dumps(out, indent=2, default=str)
 
 
 @mcp.tool()
@@ -74,7 +97,8 @@ def painter_call(op: str, params_json: str = "{}") -> str:
     """Invoke any bridge operation directly.
 
     Escape hatch for operations without a dedicated tool. Use painter_list_ops
-    to discover names.
+    to discover names. The safety settings apply here too: "python.exec" follows the exec
+    mode, and file paths in params are checked (painter_status shows the settings).
 
     Args:
         op: Operation name, e.g. "layers.tree".
@@ -86,7 +110,14 @@ def painter_call(op: str, params_json: str = "{}") -> str:
         return json.dumps({"error": f"params_json is not valid JSON: {exc}"})
     if not isinstance(params, dict):
         return json.dumps({"error": "params_json must be a JSON object"})
+    if op == "bridge.reload":
+        return json.dumps({"error": _RELOAD_REFUSED})
     return _call(op, params)
+
+
+_RELOAD_REFUSED = ("bridge.reload is not available through the MCP tools: it would restart the "
+                   "plugin under requests that are still running. Run scripts/reload_plugin.py, "
+                   "or turn the plugin off and on again in Painter's Python menu.")
 
 
 # ---------------------------------------------------------------------------
@@ -1295,14 +1326,18 @@ def painter_add_reference(
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool()
-def painter_exec(code: str) -> str:
-    """Execute Python inside Substance Painter.
+def painter_exec(code: str, timeout: float = 30) -> str:
+    params: dict[str, Any] = {"code": code}
+    if safety.POLICY.exec_mode == "restricted":
+        params["timeout"] = timeout
+    return _call("python.exec", params, timeout=max(60.0, float(timeout) + 30.0))
 
-    Last resort for things no tool covers. Assign to a variable named `result`
-    to return a value. The substance_painter modules are already in scope.
-    """
-    return _call("python.exec", {"code": code})
+
+# The description says what the exec mode allows; with PAINTER_MCP_EXEC=off the tool is not
+# offered at all (python.exec through painter_call / painter_batch is refused too).
+painter_exec.__doc__ = safety.EXEC_DOCS.get(safety.POLICY.exec_mode, safety.EXEC_DOCS["full"])
+if safety.POLICY.exec_mode != "off":
+    mcp.tool()(painter_exec)
 
 
 def main() -> None:
@@ -1464,6 +1499,9 @@ def painter_batch(calls_json: str | list[Any], name: str = "Claude: batch", dry_
         calls = _json_arg(calls_json, "calls_json")
     except ValueError as exc:
         return json.dumps({"error": str(exc)})
+    if isinstance(calls, list) and any(isinstance(c, dict) and c.get("op") == "bridge.reload"
+                                       for c in calls):
+        return json.dumps({"error": _RELOAD_REFUSED})
     return _call("bridge.batch", {"calls": calls, "name": name, "dry_run": dry_run, "rollback": rollback,
                                   "diff": diff}, timeout=600)
 
@@ -1674,6 +1712,7 @@ def painter_surface_reference(image_path: str, view: str = "top", mode: str = "s
     try:
         fit = _json_arg(fit_json, "fit_json")
         hide = _json_arg(hide_parts_json, "hide_parts_json") or []
+        safety.check_local(image_path, "read")
         r = _surface().reference(image_path, view, mode, fit, hide)
     except Exception as exc:  # noqa: BLE001
         return [json.dumps({"error": str(exc)})]
@@ -1829,6 +1868,7 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
     """
     try:
         doc = _json_arg(document_json, "document_json")
+        safety.check_document_files(doc)
         S = _surface()
         res = S.compile(doc)
         from .surface.service import check
@@ -1892,6 +1932,7 @@ def painter_surface_build(document_json: str | dict[str, Any], group: str = "Cla
     """
     try:
         doc = _json_arg(document_json, "document_json")
+        safety.check_document_files(doc)
         doc.setdefault("group", group)
         scene, err = _call_raw("surface.scene", {}, timeout=60)
         if scene is None:
@@ -1933,6 +1974,7 @@ from . import (  # noqa: E402,F401
     tools_events,
     tools_export,
     tools_pro,
+    tools_safety,
     tools_workflow,
 )
 

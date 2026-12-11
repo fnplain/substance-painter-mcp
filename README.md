@@ -30,7 +30,9 @@ What it does that the others don't:
 Where it is behind:
 
 * MCP Pro (paid) has many more tools (215 by its own count) and needs no plugin.
-* No sandbox: `painter_exec` runs any Python. Fine on your own machine, not for sharing.
+* `painter_exec` runs Python in a sandbox by default (Painter's API only, no files or
+  processes), and can be turned off. The sandbox is a strong guard, not a proof; see
+  [SECURITY.md](SECURITY.md).
 * Tested only on Windows with Painter 12.2, on one project. A few features (UDIM tile
   names, stopping a running bake) are covered by tests but not yet checked in Painter.
 
@@ -118,7 +120,8 @@ For Claude Code:
 ## First run
 
 1. Open a project in Painter.
-2. Ask Claude to run `painter_status` to check the connection.
+2. Ask Claude to run `painter_status` to check the connection, or
+   `painter_run_smoke_tests` to check the whole setup (its one test edit is undone).
 3. Ask for something, for example "show me the layer stack" or "add light edge wear to
    the hull".
 
@@ -146,6 +149,7 @@ running with a project open.
 | `painter_export_mesh` | Export the mesh as FBX, OBJ, glTF / GLB (textures wired into the materials), USD, DAE or PLY |
 | `asset_search`, `asset_apply` | Find a material for a described surface (your library, Poly Haven, ambientCG) and put it on the model |
 | `painter_store_search`, `painter_store_item`, `painter_store_download` | Adobe's Substance 3D Assets store inside Painter: search, read an item and its cost, download with your OK |
+| `painter_capabilities`, `painter_run_smoke_tests`, `painter_verify_undo` | What works on this machine; a test edit that is undone again and checked |
 | `painter_workflow_record`, `painter_workflow_run`, `painter_workflows` | Record what was done as a named workflow and replay it elsewhere, with variables, a dry run, a trial run that undoes itself, and rollback on error |
 
 ## Tool profiles
@@ -153,8 +157,8 @@ running with a project open.
 Set `PAINTER_MCP_PROFILE` in the server's environment to send fewer tools to the model:
 
 * `core`: 29 tools (layers, wear, screenshots, export, finding materials, selection)
-* `texturing`: 75 tools (adds baking, channels, strokes, surface tools, export presets, mesh export, Adobe's store, shaders, colour, display, symmetry, workflows)
-* `full` (default): all 94
+* `texturing`: 76 tools (adds baking, channels, strokes, surface tools, export presets, mesh export, Adobe's store, shaders, colour, display, symmetry, workflows, capabilities)
+* `full` (default): all 98
 
 ## Workflows and the command line
 
@@ -173,6 +177,12 @@ painter-cli run "rusty trim" texture_set=Wings --dry-run
 ```
 
 Details, the file format and every option: [docs/WORKFLOWS.md](docs/WORKFLOWS.md).
+
+## Safety
+
+`painter_exec` is sandboxed by default and file arguments are checked. Set
+`PAINTER_MCP_EXEC=off` to turn Python off, or `PAINTER_MCP_WRITE_ROOTS` to limit where
+files may be written. Details in [SECURITY.md](SECURITY.md).
 
 ## More
 
