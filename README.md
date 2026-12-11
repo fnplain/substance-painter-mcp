@@ -1,4 +1,4 @@
-# painter-mcp-strokes
+# substance-painter-mcp
 
 An MCP server that lets Claude (or any MCP client) work in **Adobe Substance 3D Painter**:
 build layer stacks, add wear, paint brush strokes, draw on the model, bake and export.
@@ -85,8 +85,8 @@ loose ends circled (134 loose ends, 13 doubled runs). Bottom: after the automati
 ## Install
 
 ```bash
-git clone https://github.com/fnplain/painter-mcp-strokes
-cd painter-mcp-strokes
+git clone https://github.com/fnplain/substance-painter-mcp
+cd substance-painter-mcp
 python -m venv .venv
 .venv/Scripts/python -m pip install -e ".[surface]"   # macOS/Linux: .venv/bin/python
 .venv/Scripts/python scripts/install_plugin.py
@@ -101,7 +101,7 @@ Add the server to your MCP client. For Claude Desktop, in `claude_desktop_config
 {
   "mcpServers": {
     "substance-painter": {
-      "command": "C:/path/to/painter-mcp-strokes/.venv/Scripts/python.exe",
+      "command": "C:/path/to/substance-painter-mcp/.venv/Scripts/python.exe",
       "args": ["-m", "substance_painter_mcp"]
     }
   }
@@ -109,7 +109,7 @@ Add the server to your MCP client. For Claude Desktop, in `claude_desktop_config
 ```
 
 For Claude Code:
-`claude mcp add substance-painter -- C:/path/to/painter-mcp-strokes/.venv/Scripts/python.exe -m substance_painter_mcp`
+`claude mcp add substance-painter -- C:/path/to/substance-painter-mcp/.venv/Scripts/python.exe -m substance_painter_mcp`
 
 ## First run
 
