@@ -35,7 +35,19 @@ def reload_plugin() -> None:
     """
     import sys
 
-    from . import framing, marshal, ops, policy, registry, server, sinks
+    from . import (
+        exportcfg,
+        framing,
+        gltfpack,
+        marshal,
+        ops,
+        policy,
+        projectsettings,
+        registry,
+        server,
+        sinks,
+        spexp,
+    )
 
     # ops imports stackops / projectops at its end; they import helpers from ops. Reload ops
     # first so a first upgrade (no stackops loaded yet) imports them fresh from the new ops,
@@ -46,10 +58,10 @@ def reload_plugin() -> None:
     sandbox = sys.modules.get(f"{__name__}.sandbox")
     had = {name: sys.modules.get(f"{__name__}.{name}")
            for name in ("stackops", "projectops", "wearops", "storeops", "eventops", "uipanel",
-                        "displayops", "selftest")}
+                        "displayops", "exportops", "selftest")}
     first = [registry, marshal, framing, policy, sinks]
     first += [sandbox] if sandbox is not None else []
-    for module in (*first, ops):
+    for module in (*first, spexp, exportcfg, gltfpack, projectsettings, ops):
         importlib.reload(module)
     for module in had.values():
         if module is not None:
