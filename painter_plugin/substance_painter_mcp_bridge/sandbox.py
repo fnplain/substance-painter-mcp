@@ -124,6 +124,7 @@ __all__ = [
     "FILENAME",
     "PAINTER_SUBMODULES",
     "REFUSED_MODULES",
+    "RefusedName",
     "SAFE_BUILTINS",
     "SandboxError",
     "SandboxTimeout",
@@ -376,6 +377,13 @@ class SandboxTimeout(SandboxError):
     """The time limit passed while the code was running."""
 
 
+class RefusedName(AttributeError):
+    """A name restricted mode withholds on purpose (listed in :data:`DENY`, or private), as
+    opposed to a name that does not exist. Still an AttributeError, so ``hasattr`` and
+    ``getattr(x, name, default)`` keep working; uncaught, python.exec reports it as
+    "sandbox_refused"."""
+
+
 # ---------------------------------------------------------------------------
 # facades
 # ---------------------------------------------------------------------------
@@ -416,16 +424,17 @@ class _Facade:
 def _refusal(name: str, attr: str, exposed: Mapping[str, Any],
              refused: Mapping[str, str]) -> AttributeError:
     if attr in refused:
-        message = f"{name}.{attr} is not available in restricted mode: {refused[attr]}"
-    elif attr.startswith("_"):
-        message = f"{name}.{attr} is not available in restricted mode: private name"
-    else:
-        names = sorted(exposed)
-        close = difflib.get_close_matches(attr, names, n=3)
-        hint = f"; did you mean {', '.join(close)}?" if close else ""
-        shown = ", ".join(names[:15]) + (", ..." if len(names) > 15 else "")
-        message = (f"{name} has no attribute {attr!r} in restricted mode{hint} "
-                   f"(available: {shown or 'nothing'})")
+        return RefusedName(f"{name}.{attr} is not available in restricted mode: {refused[attr]}",
+                           name=attr)
+    if attr.startswith("_"):
+        return RefusedName(f"{name}.{attr} is not available in restricted mode: private name",
+                           name=attr)
+    names = sorted(exposed)
+    close = difflib.get_close_matches(attr, names, n=3)
+    hint = f"; did you mean {', '.join(close)}?" if close else ""
+    shown = ", ".join(names[:15]) + (", ..." if len(names) > 15 else "")
+    message = (f"{name} has no attribute {attr!r} in restricted mode{hint} "
+               f"(available: {shown or 'nothing'})")
     return AttributeError(message, name=attr)
 
 

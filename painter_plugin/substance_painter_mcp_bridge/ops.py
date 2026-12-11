@@ -1798,6 +1798,8 @@ def _python_exec_restricted(code: str, timeout: Any) -> dict[str, Any]:
         problems = getattr(exc, "problems", None) or [str(exc)]
         raise OpError("restricted Python refused: " + "; ".join(str(p) for p in problems),
                       kind="sandbox_refused") from exc
+    except getattr(sandbox, "RefusedName", ()) as exc:  # a withheld name, used and not caught
+        raise OpError(f"restricted Python refused: {exc}", kind="sandbox_refused") from exc
     return {"result": marshal.value(out.get("result")), "output": out.get("output", ""),
             "mode": "restricted"}
 

@@ -637,3 +637,28 @@ def test_the_server_knows_every_job_kind_of_the_plugin(bridge):
 
     for kind, op in eventops.KINDS.items():
         assert safety.JOB_KINDS.get(kind, "missing") == op, kind
+
+
+# ---------------------------------------------------------------------------
+# live check, Painter 12.2: a withheld Painter call surfaced as a plain AttributeError
+# ---------------------------------------------------------------------------
+
+
+def test_a_withheld_painter_call_is_reported_as_a_sandbox_refusal(bridge):
+    BP = bridge.policy
+    with BP.active(BP.Session(BP.Policy("restricted"))):
+        with pytest.raises(bridge.registry.OpError) as info:
+            bridge.call("python.exec", code="from substance_painter import project\n"
+                                             "project.save_as('x.spp')")
+        assert info.value.kind == "sandbox_refused"
+        assert "save_as is not available in restricted mode" in str(info.value)
+        # still an AttributeError inside: hasattr and except AttributeError work
+        out = bridge.call("python.exec", code=(
+            "from substance_painter import project\n"
+            "try:\n    project.save_as\nexcept AttributeError as e:\n    caught = str(e)\n"
+            "result = [hasattr(project, 'save_as'), 'restricted' in caught]"))
+        assert out["result"] == [False, True]
+        # a name that does not exist is a plain error from the code, not a refusal
+        with pytest.raises(AttributeError):
+            bridge.call("python.exec", code="from substance_painter import project\n"
+                                             "project.no_such_function()")

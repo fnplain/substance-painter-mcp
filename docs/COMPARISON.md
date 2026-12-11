@@ -63,12 +63,12 @@ masks from a description; they hand the model Painter's raw calls.
 | Validation (naming, budgets, required channels) and project audit | ✓ live | ✓ | ✗ |
 | ID map colours named by mesh part | ✓ live | ✗ | ✗ |
 | Tool profiles to cut context | ✓ (`PAINTER_MCP_PROFILE`: core 29, texturing 76, full 98) | ✓ | ✗ |
-| Turn raw code execution off | ✓ offline (`PAINTER_MCP_EXEC=off` removes `painter_exec` and refuses `python.exec` everywhere) | ✓ (execute-arbitrary disabled) | ? |
-| Sandboxed code execution (on by default) | ✓ offline (restricted mode: Painter's API and a few standard modules; checked code, read-only modules, time limit) | ? | ✓ (Navelol) |
-| File path rules: always-refused places, optional read / write allowlists, enforced inside Painter for every op and batch call | ✓ offline | ? | ~ allowlists (vvvssfffg) |
-| Smoke test and undo check (non-destructive, undo verified) | ✓ offline (`painter_run_smoke_tests`, `painter_verify_undo`) | ✓ (`run_smoke_tests`, `verify_undo_works`) | ✗ |
-| Capabilities report, environment, API probe | ✓ offline (`painter_capabilities`, `painter_probe_api`) | ✓ (`get_painter_environment`, `probe_api_path`, `dump_painter_api`) | ✗ |
-| Explicit "unsupported" errors when the Painter build lacks an API | ✓ offline (every op) | ✓ (`UnsupportedError`) | ✗ |
+| Turn raw code execution off | ✓ live (`PAINTER_MCP_EXEC=off` removes `painter_exec` and refuses `python.exec` everywhere, also in batches and background jobs) | ✓ (execute-arbitrary disabled) | ? |
+| Sandboxed code execution (on by default) | ✓ live (restricted mode: Painter's API and a few standard modules; checked code, read-only modules, time limit) | ? | ✓ (Navelol) |
+| File path rules: always-refused places, optional read / write allowlists, enforced inside Painter for every op, batch call and background job | ✓ live (all 17 checks at Painter's own file functions installed; network paths offline) | ? | ~ allowlists (vvvssfffg) |
+| Smoke test and undo check (non-destructive, undo verified) | ✓ live (`painter_run_smoke_tests`: 15 of 15 checks pass; `painter_verify_undo`) | ✓ (`run_smoke_tests`, `verify_undo_works`) | ✗ |
+| Capabilities report, environment, API probe | ✓ live (`painter_capabilities`, `painter_probe_api`) | ✓ (`get_painter_environment`, `probe_api_path`, `dump_painter_api`) | ✗ |
+| Explicit "unsupported" errors when the Painter build lacks an API | ✓ offline (every op; the probe that reports a missing API ran live) | ✓ (`UnsupportedError`) | ✗ |
 | No plugin to install | ✗ | ✓ | ✓ (vvvssfffg) |
 | macOS / Linux | ✗ untested | ? | ✓ (MrReverso: macOS) |
 | Find a material for a described surface across your own library and free CC0 libraries (Poly Haven, ambientCG), with a thumbnail sheet to choose from | ✓ offline (API answers checked live against both sites) | ✗ | ✗ |
@@ -146,11 +146,9 @@ masks from a description; they hand the model Painter's raw calls.
   sent once Painter has started the bake, which has not been tried live. The queue, linking, mesh
   reload, the viewport view, batch resolution, renaming, hide / show / solo, the return
   from Baking mode and levels by curve were run live.
-* Safety and self-test: the restricted sandbox, the file rules, the settings handshake,
-  `painter_run_smoke_tests`, `painter_verify_undo`, `painter_capabilities`,
-  `painter_probe_api` and the "unsupported" errors are covered by offline tests only. A
-  live run in Painter 12.2 is queued; until then the undo check rests on the same history
-  handling that `painter_batch`'s dry run uses live.
+* Safety: the "unsupported" errors (no op hit a missing API in the live run) and network
+  paths (no network share was tried). The sandbox, the file rules, the settings handshake,
+  background jobs under exec off, the self-test tools and a plugin reload were run live.
 * Switching the renderer to Iray and its settings: the switch and the Renderer Settings
   panel were found live but not toggled (a switch starts an Iray render).
 * Project settings: the UDIM workflow and the USD / glTF import options have only run against

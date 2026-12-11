@@ -22,50 +22,50 @@ from .server import close_plugin, start_plugin
 __all__ = ["start_plugin", "close_plugin", "reload_plugin"]
 
 
+#: Reload order (see reload_plugin). FIRST: the op table, framing, and the safety rules, so
+#: everything reloaded after them uses the new ones. HELPERS: modules that import no ops
+#: module, each after the helpers it imports. OP_MODULES: modules that register ops; they
+#: import helpers from ops, so they come after it. tests/test_plugin_reload.py checks that
+#: every module of the package is listed once and that HELPERS respects their imports.
+FIRST = ("registry", "marshal", "framing", "policy", "sinks", "sandbox")
+HELPERS = ("paramcheck", "scope", "review", "pixels", "meshindex", "curves", "spexp",
+           "exportcfg", "gltfpack", "projectsettings", "capture", "geometry", "visibility",
+           "uvmask", "junctions", "native", "views", "panels", "nativestack", "surfacelayers")
+OP_MODULES = ("stackops", "projectops", "wearops", "storeops", "eventops", "uipanel",
+              "displayops", "exportops", "setops", "selftest")
+
+
 def reload_plugin() -> None:
     """Reload the plugin's own submodules.
 
     Painter calls this (if present) between ``importlib.reload`` of the package
     and ``start_plugin``. It is needed because reloading a *package* only
     re-executes ``__init__.py`` — the submodules stay cached, so edits to
-    ``ops.py`` would otherwise not take effect without restarting Painter.
+    ``ops.py`` (or any helper, such as the parameter check) would otherwise not
+    take effect without restarting Painter.
 
     Order matters: ``registry`` first, since reloading it resets the op table
-    that ``ops`` then repopulates on import.
+    that ``ops`` then repopulates on import. Then the safety rules, the helpers
+    (each after the helpers it imports, so a ``from .x import y`` binds the new
+    ``y``), ``ops``, the op modules, and ``server`` last.
     """
     import sys
 
-    from . import (
-        exportcfg,
-        framing,
-        gltfpack,
-        marshal,
-        ops,
-        policy,
-        projectsettings,
-        registry,
-        server,
-        sinks,
-        spexp,
-    )
+    def loaded(names):
+        return [m for m in (sys.modules.get(f"{__name__}.{n}") for n in names) if m is not None]
 
-    # ops imports stackops / projectops at its end; they import helpers from ops. Reload ops
-    # first so a first upgrade (no stackops loaded yet) imports them fresh from the new ops,
-    # then reload them if they were already loaded (registry.op replaces a re-registered op
-    # from the same function, so this is safe either way). policy and sandbox go before ops,
-    # so python.exec and the guard use the new rules; sinks (checks on Painter's own file
-    # functions) right after policy; selftest registers ops, so it goes after.
-    sandbox = sys.modules.get(f"{__name__}.sandbox")
-    had = {name: sys.modules.get(f"{__name__}.{name}")
-           for name in ("stackops", "projectops", "wearops", "storeops", "eventops", "uipanel",
-                        "displayops", "exportops", "setops", "curves", "selftest")}
-    first = [registry, marshal, framing, policy, sinks]
-    first += [sandbox] if sandbox is not None else []
-    for module in (*first, spexp, exportcfg, gltfpack, projectsettings, ops):
+    # ops imports the op modules at its end; they import helpers from ops. Reload ops first
+    # so a first upgrade (an op module not loaded yet) imports it fresh from the new ops, then
+    # reload the op modules that were already loaded (registry.op replaces a re-registered op
+    # from the same function, so this is safe either way).
+    had = loaded(OP_MODULES)
+    for module in (*loaded(FIRST), *loaded(HELPERS)):
         importlib.reload(module)
-    for module in had.values():
-        if module is not None:
-            importlib.reload(module)
+    from . import ops, server
+
+    importlib.reload(ops)
+    for module in had:
+        importlib.reload(module)
     importlib.reload(server)
 
     # __init__ bound these from the *previous* server module object, so rebind
