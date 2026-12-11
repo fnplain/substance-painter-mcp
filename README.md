@@ -194,6 +194,8 @@ operation was invalid", so it's the right first thing to try when something fail
 | `SP_MCP_BRIDGE_HOST` | `127.0.0.1` | Bind/connect address |
 | `SP_MCP_BRIDGE_PORT` | `60043` | Bridge port |
 | `SP_MCP_BRIDGE_TIMEOUT` | `600` | Client socket timeout, seconds |
+| `PAINTER_MCP_PROFILE` | `full` | Tool set the model sees: `core` (25 tools), `texturing` (52) or `full` (71). Smaller sets cost less context on every request; other ops stay reachable through `painter_call` |
+| `PAINTER_MCP_TOOLS` | | Extra tool names (comma-separated) kept on top of a profile |
 
 The bridge binds to loopback only. It executes arbitrary Python inside Painter by design
 (`painter_exec`), so do not expose the port beyond localhost.
@@ -221,6 +223,7 @@ The bridge binds to loopback only. It executes arbitrary Python inside Painter b
 | `painter_texture_sets` / `painter_set_channel` / `painter_set_resolution` | Inspect and change texture sets and channels |
 | `painter_audit` | Tidy-up report: default names, hidden or empty layers, unused resources |
 | `painter_set_fill` | A fill layer or fill effect in one call: per-channel colours (sRGB hex), values, bitmaps, procedurals with parameters, anchors, a material, projection (UV, triplanar, planar, ...) and symmetry |
+| `painter_add_wear` | Edge wear, edge scuffs, chips to primer, dirt, cavity grime, dust, rust with drips, water stains, sun fade or any smart mask, as an editable layer built from Painter's own generators: amount, sharpness, breakup, scale, width, seed on the real sliders; limited to mesh parts, a facing direction or a height band; material or colours of your choice. Re-send to tune |
 | `painter_add_effect` | Any effect into a mask or content stack, configured: generator, filter, levels, compare mask, colour selection (ID map), anchor point, fill, paint, smart mask |
 | `painter_set_layer` | Rename, show / hide, opacity and blending per channel, mask, geometry mask (mesh parts or UV tiles), active channels, select, move, copy (also to another texture set), several layers at once |
 | `painter_find_layers` / `painter_inspect_layer` | Search every texture set by name, type, blending, resource; everything about one node |
