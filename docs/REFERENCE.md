@@ -292,7 +292,7 @@ operation was invalid", so it's the right first thing to try when something fail
 | `SP_MCP_BRIDGE_HOST` | `127.0.0.1` | Bind/connect address |
 | `SP_MCP_BRIDGE_PORT` | `60043` | Bridge port |
 | `SP_MCP_BRIDGE_TIMEOUT` | `600` | Client socket timeout, seconds |
-| `PAINTER_MCP_PROFILE` | `full` | Tool set the model sees: `core` (29 tools), `texturing` (74) or `full` (93). Smaller sets cost less context on every request; other ops stay reachable through `painter_call` |
+| `PAINTER_MCP_PROFILE` | `full` | Tool set the model sees: `core` (29 tools), `texturing` (75) or `full` (94). Smaller sets cost less context on every request; other ops stay reachable through `painter_call` |
 | `SP_MCP_ASSET_DIR` | `~/.substance-painter-mcp/assets` | Download cache for asset tools |
 | `SP_MCP_LIBRARY_DIRS` | | Extra folders (os.pathsep-separated) searched as your own library |
 | `SP_MCP_PAINTER_LIBRARY` | `<Documents>/Adobe/Adobe Substance 3D Painter/assets` | Painter's user library, if it is somewhere else |
@@ -311,7 +311,7 @@ The bridge binds to loopback only. It executes arbitrary Python inside Painter b
 | `painter_project_info` / `painter_create_project` / `painter_open_project` / `painter_save_project` | Project lifecycle; creation takes Painter's settings (normal format, tangent space, UDIM, auto-unwrap, USD / glTF options) |
 | `painter_search_resources` | Find smart materials, generators, masks, export presets |
 | `painter_get_baking_parameters` / `painter_set_baking_parameters` | Inspect and set bake settings, including high-poly path and cage distance |
-| `painter_bake` / `painter_baking_status` | Bake mesh maps (async, with optional wait) |
+| `painter_bake` / `painter_baking_status` | Bake mesh maps (async, with optional wait); status of the bake and the bake queue, cancel |
 | `painter_layer_tree` | Read the layer stack; every node has a `uid` |
 | `painter_insert_smart_material` | Instantiate a shelf smart material |
 | `painter_insert_layer` / `painter_insert_generator` / `painter_add_mask` | Build stacks (fill set up in the same step, instance layers) |
@@ -326,11 +326,12 @@ The bridge binds to loopback only. It executes arbitrary Python inside Painter b
 | `painter_export_mesh` | Mesh export to FBX, OBJ, glTF / GLB (textures wired in), USD, DAE or PLY |
 | `painter_batch` | Several ops in one round trip, one undo step, one texture recompute; all or nothing, with a dry run that reports what would change |
 | `painter_bake_preflight` | Catch bake settings and UV problems that waste a bake |
-| `painter_texture_sets` / `painter_set_channel` / `painter_set_resolution` | Inspect and change texture sets and channels |
+| `painter_texture_sets` / `painter_set_channel` / `painter_set_resolution` | Inspect texture sets; add, change or remove a channel and set the resolution on one set, several or all (`"*"`), resolution also by scale; a dry run names the layers a channel removal would empty |
+| `painter_channels` | Which channels layers use and which none does (with their memory); hide, show or solo channels of layers (the blending they had is remembered); switch the viewport to one channel or one baked map and back to the material |
 | `painter_audit` | Tidy-up report: default names, hidden or empty layers, unused resources |
 | `painter_set_fill` | A fill layer or fill effect in one call: per-channel colours (sRGB hex), values, bitmaps, procedurals with parameters, anchors, a material, projection (UV, triplanar, planar, ...) and symmetry |
 | `painter_add_wear` | Edge wear, edge scuffs, chips to primer, dirt, cavity grime, dust, rust with drips, water stains, sun fade or any smart mask, as an editable layer built from Painter's own generators: amount, sharpness, breakup, scale, width, seed on the real sliders; limited to mesh parts, a facing direction or a height band; material or colours of your choice. Re-send to tune |
-| `painter_add_effect` | Any effect into a mask or content stack, configured: generator, filter, levels, compare mask, colour selection (ID map), anchor point, fill, paint, smart mask |
+| `painter_add_effect` | Any effect into a mask or content stack, configured: generator, filter, levels (also by a curve's points), compare mask, colour selection (ID map), anchor point, fill, paint, smart mask |
 | `painter_set_layer` | Rename, show / hide, opacity and blending per channel, mask, geometry mask (mesh parts or UV tiles), active channels, select, move, copy (also to another texture set), several layers at once |
 | `painter_find_layers` / `painter_inspect_layer` | Search every texture set by name, type, blending, resource; everything about one node |
 | `painter_stack_recipe` | A layer stack as an editable JSON recipe; re-create it on any texture set or project |
@@ -343,8 +344,8 @@ The bridge binds to loopback only. It executes arbitrary Python inside Painter b
 | `painter_selection` | What is selected (texture set, layers and effects, content / mask / geometry mask / properties, active tool, painting symmetry) or select them |
 | `painter_project_file` | Backup copy, template, mesh export, mesh reload (with auto-unwrap and USD options), notes stored in the .spp |
 | `painter_assets` | Shelves, outdated resources, save smart materials / masks, import to a shelf |
-| `painter_texture_set_tools` | Active texture set, per-UDIM-tile resolution, external mesh maps |
-| `painter_bake_sets` | Bake several texture sets in a row, with linked settings |
+| `painter_texture_set_tools` | Active texture set, baked mesh maps per set (and what still needs a bake, written out as images on request), UDIM tiles with names and per-tile resolution, external mesh maps, rename a texture set |
+| `painter_bake_sets` | Bake several texture sets in a row, only some maps (e.g. just AO) and at a size for this bake, each set's settings put back afterwards; link or unlink baking settings across sets |
 | `painter_wait_idle` | Wait until Painter has finished computing before a read-back or export |
 | `painter_events` / `painter_jobs` | What Painter did (bake, export, save, shelf, texture recompute) since a point, or wait for one; start bakes, exports, saves or any op in the background and check, wait for or cancel them |
 | `painter_validate` | Hand-off rules: naming, resolution, texture memory budget, required channels, layer count, nesting |
@@ -456,7 +457,27 @@ python scripts/smoke_test.py --mesh mesh.fbx --force   # also create a project
   surfaces and produces black patches. Read the real key names with
   `painter_get_baking_parameters` before setting them — they come from Painter, not from
   this server.
-* **One bake at a time.** The bridge rejects a second concurrent bake.
+* **One bake at a time.** The bridge rejects a second concurrent bake, and a single bake
+  while a queue runs (also between two of its sets).
+* **Baking switches Painter to its Baking mode** and leaves it there. `painter_bake` and
+  `painter_bake_sets` put Painter back in the mode it was in when the bake or the queue
+  ends.
+* **Cancelling a bake queue lets the running set finish** and skips the rest.
+  `painter_baking_status(cancel=true, stop_running=true)` also stops that set, but only once
+  Painter has started the bake: on 12.2 a stop sent in the same call that started a bake
+  wedged it for good (no end event; Painter's own Cancel button could not end it either).
+  Leaving the Baking mode and reopening the project recovered.
+* **Hidden channels are blending "Disable".** That is what the layer stack's menu does in
+  Painter. `painter_channels` remembers the mode a channel had in the project's metadata
+  (with the layer's texture set and name, so it is never applied to another layer), so
+  showing it again restores it; a channel hidden in Painter's own UI comes back with
+  Painter's default for a new layer (Height: Linear dodge, Normal: Normal map detail,
+  others Normal) unless a mode is given.
+* **Paint layers count for every channel** in channel usage and removal dry runs: the API
+  does not say which channels hold paint.
+* **Levels gamma is an exponent** (out = in^gamma, measured live): gamma 2 darkens, unlike
+  Photoshop. `painter_add_effect(kind="levels", parameters_json={"curve": [[0, 0],
+  [0.5, 0.25], [1, 1]]})` fits levels settings to points and reports how close they come.
 
 See [api-findings.md](api-findings.md) for what was verified against the
 installed SDK, including several silent-failure modes worth knowing about.

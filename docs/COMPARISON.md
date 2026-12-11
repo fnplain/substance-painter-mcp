@@ -42,8 +42,15 @@ masks from a description; they hand the model Painter's raw calls.
 | Mesh export to FBX, OBJ, glTF, USD (also DAE, PLY; GLB packed here, with textures wired into glTF / GLB materials) | ✓ live (FBX, USD, glTF and GLB with textures; OBJ, DAE, PLY offline) | ✓ OBJ / FBX / glTF / USD | ? |
 | Project settings at creation and on mesh reload (auto-unwrap, normal format, tangent space, UDIM, USD / glTF options) | ✓ live (create with DirectX, per-fragment tangents and auto-unwrap; reload with auto-unwrap; UDIM and USD / glTF options offline) | ~ (create project, settings not listed) | ~ |
 | Baking, bake preflight | ✓ live | ✓ | ✓ |
-| Baking several sets with linked settings, bake queue | ~ offline only | ✓ | ✗ |
-| Mesh reload | ✓ live | ✓ | ✓ (dcc-mcp) |
+| Baking several sets with linked settings, bake queue | ✓ live | ✓ | ✗ |
+| Bake only some maps, at a size, for this bake only (each set's settings put back); list baked / missing mesh maps per set | ✓ live | ✓ (per-baker tools, list baked maps) | ✗ |
+| Mesh reload | ✓ live (same file, strokes kept) | ✓ | ✓ (dcc-mcp) |
+| Channels on several texture sets at once; channel usage and unused channels; removal dry run naming the layers that would lose content | ✓ live | ~ (one set per call) | ~ |
+| Hide / show / solo a layer's channels (blending Disable, previous mode remembered) | ✓ live | ✓ | ✗ |
+| Viewport single-channel and mesh-map view | ✓ live (Lighting cannot be set from outside the menu) | ? | ~ (MrReverso: per-channel capture) |
+| Resolution of many texture sets in one call, by size or scale; UDIM tile names; rename texture sets | ✓ live (no UDIM project tried) | ✓ | ~ |
+| Curves on content | ~ live, through levels: a curve by points is fitted to levels settings, with the fit's error (no curves effect in Painter's API) | ✓ claimed | ✗ |
+| Switch a texture set's UV set | ✗ (no API in 12.2, checked live; a fill can project from another UV set) | ✓ claimed | ✗ |
 | Display: environment map, LUT, tone mapping, shader parameters | ✓ live | ✓ | ~ |
 | Environment exposure, rotation, blur, shadows, post effects, camera, anti-aliasing (TAA) | ✓ live, through Painter's Display Settings panel by label (no API in 12.2) | ✓ claimed | ✗ claimed by dcc-mcp, but the module it looks for does not exist in 12.2 |
 | Renderer switch (real-time / Iray) and Iray settings | ~ offline (switch and panel found live, not toggled) | ✓ claimed | ✗ |
@@ -55,7 +62,7 @@ masks from a description; they hand the model Painter's raw calls.
 | Events (poll / wait for bake, export, save, shelf ...) and background jobs (bake, export, save, any op) | ✓ live | ✓ | ✗ |
 | Validation (naming, budgets, required channels) and project audit | ✓ live | ✓ | ✗ |
 | ID map colours named by mesh part | ✓ live | ✗ | ✗ |
-| Tool profiles to cut context | ✓ (`PAINTER_MCP_PROFILE`: core 29, texturing 74, full 93) | ✓ | ✗ |
+| Tool profiles to cut context | ✓ (`PAINTER_MCP_PROFILE`: core 29, texturing 75, full 94) | ✓ | ✗ |
 | Sandboxed code execution, filesystem allowlists | ✗ | ? | ✓ (Navelol, vvvssfffg) |
 | No plugin to install | ✗ | ✓ | ✓ (vvvssfffg) |
 | macOS / Linux | ✗ untested | ? | ✓ (MrReverso: macOS) |
@@ -104,8 +111,8 @@ masks from a description; they hand the model Painter's raw calls.
 4. **Only Windows and Painter 12.2 tested**, on one project.
 5. **Unused project resources cannot be deleted** by anyone: no API. `painter_audit` counts
    them; File > Clean removes them.
-6. **Context cost.** The full set is 93 tools (about 120k characters of descriptions and
-   parameters). Use `PAINTER_MCP_PROFILE=texturing` (74) or `core` (29) when the paint and
+6. **Context cost.** The full set is 94 tools (about 128k characters of descriptions and
+   parameters). Use `PAINTER_MCP_PROFILE=texturing` (75) or `core` (29) when the paint and
    surface tools are not needed; everything else stays reachable through `painter_call`,
    and `painter-cli` and workflows can run every tool whatever the profile.
 7. **Adobe Substance 3D Assets needs Painter running.** Adobe has no public API for the
@@ -124,7 +131,13 @@ masks from a description; they hand the model Painter's raw calls.
   download and staging from Poly Haven and ambientCG were checked offline against recorded
   API answers; the API shapes were checked live in a browser.
 
-* Bake queue, bake linking across sets.
+* Channels, bakes and texture sets: stopping a running bake, and UDIM tile names (no UDIM
+  project). A stop sent in the same call that started a bake wedged Painter 12.2's bake for
+  good (even Painter's own Cancel button could not end it), so a cancel now lets the
+  running set finish and skips the rest; stopping the running set is opt-in and is only
+  sent once Painter has started the bake, which has not been tried live. The queue, linking, mesh
+  reload, the viewport view, batch resolution, renaming, hide / show / solo, the return
+  from Baking mode and levels by curve were run live.
 * Switching the renderer to Iray and its settings: the switch and the Renderer Settings
   panel were found live but not toggled (a switch starts an Iray render).
 * Project settings: the UDIM workflow and the USD / glTF import options have only run against
@@ -148,10 +161,10 @@ parameters, so "a rough red-brown fill, triplanar, scale 2, only on the canopy" 
 | Layer stack (25) | `painter_insert_layer`, `painter_set_layer` (rename, visibility, opacity / blending per channel, move, copy, many at once), `painter_add_effect`, `painter_delete_layer` |
 | Masks (10) | `painter_set_layer(mask, geometry_mask_json)`, `painter_add_effect`, `painter_add_wear` |
 | Materials (15) | `painter_insert_smart_material`, `painter_set_fill`, `painter_assets(save_smart_material)`, `painter_stack_recipe` |
-| Channels & properties (13) | `painter_set_channel`, `painter_inspect_layer`, `painter_get_parameters` / `painter_set_parameters` |
-| Baking & mesh maps (11) | `painter_bake`, `painter_bake_sets`, `painter_bake_preflight`, `painter_texture_set_tools(mesh_map)` |
+| Channels & properties (13) | `painter_set_channel` (one, several or all sets, removal dry run), `painter_channels` (usage, hide / show / solo per layer, viewport channel view), `painter_add_effect(levels curve)`, `painter_inspect_layer`, `painter_get_parameters` / `painter_set_parameters` |
+| Baking & mesh maps (11) | `painter_bake`, `painter_bake_sets` (several sets, only some maps, size, linking), `painter_baking_status` (progress, cancel), `painter_bake_preflight`, `painter_texture_set_tools(mesh_maps, mesh_map)` |
 | Engine export (16) | `painter_export` (metal-rough, spec-gloss, engine profiles, any Painter preset or inline maps for every texture set, with size, format, bit depth, padding, dilation), `painter_export_presets` (save custom presets as `.spexp`), `painter_export_mesh` (FBX, OBJ, glTF / GLB, USD), `painter_jobs(kind="export")` for async export, `painter_export_engine`, `painter_export_textures` |
-| Texture sets & UV (10) | `painter_texture_sets`, `painter_set_resolution`, `painter_texture_set_tools` |
+| Texture sets & UV (10) | `painter_texture_sets`, `painter_set_resolution` (several sets, by size or scale), `painter_texture_set_tools` (uv_tiles, rename, tile resolution), `painter_project_file(reload_mesh)` |
 | Project & search (14) | project tools (`painter_create_project` with auto-unwrap, normal format, tangent space, UDIM, USD / glTF options), `painter_project_file`, `painter_find_layers` |
 | Colour, shader & display (15) | `painter_display` (environment map, LUT, legacy tone mapping), `painter_shader` (switch per texture set, parameters, save / load), `painter_color_management` (ACES / sRGB / linear view, picking space, conversion), `painter_viewport_settings` (exposure, rotation, shadows, post effects, camera, TAA, Iray). Live, except the Iray switch |
 | Symmetry & selection (7) | `painter_symmetry` (on / off, axis, plane offset, radial, display; fill layers too), `painter_selection` (layers, content or mask, texture set, tool), `painter_set_fill(symmetry_json)`. Live |

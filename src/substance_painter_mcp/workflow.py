@@ -64,6 +64,7 @@ READ_ONLY_OPS = frozenset({
     "project.validate", "project.audit", "layers.tree", "layers.find", "layers.inspect",
     "layers.snapshot", "history.list", "textureset.list", "stack.capture", "paint.viewport",
     "paint.surface_lookup", "paint.get_brush", "surface.scene", "color.convert",
+    "channels.usage",
 })
 _READ_OP_VERBS = ("list", "info", "get", "tree", "find", "inspect", "snapshot", "status", "ping",
                   "search", "preflight", "audit")
@@ -113,6 +114,7 @@ NOT_RESTORED = {
     "painter_selection": "changes the selection and the active tool",
     "symmetry.set": "changes symmetry settings",
     "selection.set": "changes the selection and the active tool",
+    "display.channel_view": "changes the viewport's channel view",
 }
 #: op prefixes whose effect is in Painter's undo history (everything else counts as outside)
 _UNDOABLE_OP_PREFIXES = ("layers.", "fill.", "effects.", "effect.", "stack.apply", "mask.",
@@ -724,6 +726,8 @@ def is_read_only(tool: str, args: dict[str, Any] | None) -> bool:
         return True
     if args.get("dry_run") is True:
         return True
+    if tool == "painter_baking_status":     # cancel stops bakes
+        return not args.get("cancel")
     if tool in READ_ONLY_TOOLS:
         return True
     action = args.get("action")
@@ -732,7 +736,12 @@ def is_read_only(tool: str, args: dict[str, Any] | None) -> bool:
     if tool == "painter_assets":
         return action == "shelves"
     if tool == "painter_texture_set_tools":
-        return action == "active" and not args.get("texture_set")
+        return ((action == "active" and not args.get("texture_set"))
+                or (action == "mesh_maps" and not args.get("export_dir"))
+                or (action == "uv_tiles" and not args.get("names_json")))
+    if tool == "painter_channels":
+        action = action or "usage"
+        return action in ("usage", "hidden") or (action == "view" and not args.get("view"))
     if tool == "painter_display":
         return not any(v is not None for v in args.values())
     if tool == "painter_project_file":
@@ -782,6 +791,8 @@ def outside_history(step: dict[str, Any], args: dict[str, Any] | None = None) ->
             return "starts background work in Painter (bake, export, save or an op)"
         if tool == "painter_events":
             return "waits for Painter events" if args.get("action") == "wait" else None
+        if tool == "painter_baking_status":
+            return "cancels bakes" if args.get("cancel") else None
         return OUTSIDE_HISTORY.get(tool)
     if step.get("op"):
         return _op_outside(step["op"], args)
@@ -793,6 +804,8 @@ def not_restored(step: dict[str, Any], args: dict[str, Any] | None = None) -> st
     args = args or {}
     if step.get("tool") == "painter_call":
         return NOT_RESTORED.get(str(args.get("op") or ""))
+    if step.get("tool") == "painter_channels":   # hide / show / solo are one undo step
+        return NOT_RESTORED["display.channel_view"] if args.get("action") == "view" else None
     return NOT_RESTORED.get(step.get("tool") or step.get("op") or "")
 
 

@@ -556,59 +556,16 @@ def textureset_mesh_map(params: dict[str, Any]) -> dict[str, Any]:
 # baking several texture sets, linked settings
 # ---------------------------------------------------------------------------
 
-_queue: dict[str, Any] = {"pending": [], "done": [], "current": None, "connected": False}
-
-
-def _bake_next() -> None:
-    if not _queue["pending"]:
-        _queue["current"] = None
-        return
-    name = _queue["pending"].pop(0)
-    _queue["current"] = {"texture_set": name, "started": time.time()}
-    _queue["stop"] = baking.bake_async(_texture_set(name))  # StopSource: cancels this set
-
-
-def _on_bake_end(evt: Any) -> None:
-    cur = _queue.get("current")
-    if cur is None:
-        return
-    _queue["done"].append(
-        {
-            "texture_set": cur["texture_set"],
-            "status": marshal.value(getattr(evt, "status", None)),
-            "seconds": round(time.time() - cur["started"], 1),
-        }
-    )
-    if "cancel" in str(getattr(evt, "status", "")).lower():
-        _queue["pending"].clear()
-    project.execute_when_not_busy(_bake_next)
-
-
 @op("baking.queue")
 def baking_queue(params: dict[str, Any]) -> dict[str, Any]:
     """Bake several texture sets one after the other (``texture_sets``: names or "*"), or poll
     (no texture_sets) for progress. Each set uses its own baking parameters; link them first
-    with baking.link to share one configuration."""
-    _require_project()
+    with baking.link to share one configuration. The same queue as ``bake.run``, which also
+    takes ``maps``, ``size`` and ``cancel``."""
+    from .setops import bake_run
+
     names = params.get("texture_sets")
-    if names:
-        if _queue["current"] is not None:
-            raise OpError("A bake queue is already running.", kind="bake_in_progress")
-        sets = (
-            textureset.all_texture_sets()
-            if names in ("*", "all")
-            else [_texture_set(n) for n in names]
-        )
-        if not _queue["connected"]:
-            spevent.DISPATCHER.connect_strong(spevent.BakingProcessEnded, _on_bake_end)
-            _queue["connected"] = True
-        _queue.update({"pending": [tsn(s) for s in sets], "done": []})
-        _bake_next()
-    return {
-        "current": _queue["current"],
-        "pending": list(_queue["pending"]),
-        "done": list(_queue["done"]),
-    }
+    return bake_run({"texture_sets": names} if names else {})
 
 
 @op("baking.link")

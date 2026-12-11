@@ -53,7 +53,7 @@ def reload_plugin() -> None:
     # from the same function, so this is safe either way).
     had = {name: sys.modules.get(f"{__name__}.{name}")
            for name in ("stackops", "projectops", "wearops", "storeops", "eventops", "uipanel",
-                        "displayops", "exportops")}
+                        "displayops", "exportops", "setops", "curves")}
     for module in (registry, marshal, framing, spexp, exportcfg, gltfpack, projectsettings, ops):
         importlib.reload(module)
     for module in had.values():

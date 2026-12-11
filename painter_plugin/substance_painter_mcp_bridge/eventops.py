@@ -240,7 +240,9 @@ def _on_event_jobs(type_name: str, evt: Any) -> None:
         q = _try(lambda: dispatch("baking.queue", {})) or {}
         job["result"] = q
         job.setdefault("ended_sets", []).append(marshal.value(getattr(evt, "status", None)))
-        if "cancel" in str(getattr(evt, "status", "")).lower():
+        if "cancel" in str(getattr(evt, "status", "")).lower() or (
+            q.get("cancelled") and not q.get("pending")
+        ):  # a cancelled queue ends with the set that was running
             job.update(state="cancelled", ended=time.time())
         elif not q.get("pending") and len(job["ended_sets"]) >= job.get("sets", 1):
             job.update(state="done", ended=time.time())
@@ -298,14 +300,18 @@ def jobs_status(params: dict[str, Any]) -> dict[str, Any]:
         if job is None:
             raise OpError(f"No job {params['id']}.", kind="unknown_job")
         if job["kind"] == "bake" and job["state"] == "running":
-            job["progress"] = _try(lambda: dispatch("baking.queue", {}))
+            q = _try(lambda: dispatch("baking.queue", {})) or {}
+            job["progress"] = q
+            if q and not q.get("running"):  # the queue ended without an event reaching us
+                job.update(state="cancelled" if q.get("cancelled") else "done", ended=time.time())
         return _job_out(job)
     return {"jobs": [_job_out(j) for j in sorted(st["jobs"].values(), key=lambda j: -j["id"])]}
 
 
 @op("jobs.cancel")
 def jobs_cancel(params: dict[str, Any]) -> dict[str, Any]:
-    """Cancel a queued job, or a running bake (stops after Painter's current set)."""
+    """Cancel a queued job, or a running bake: the set Painter is baking finishes, the rest
+    are skipped (``stop_running``: also ask Painter to stop that set)."""
     st = _state()
     job = st["jobs"].get(int(require(params, "id")))
     if job is None:
@@ -314,12 +320,7 @@ def jobs_cancel(params: dict[str, Any]) -> dict[str, Any]:
         job.update(state="cancelled", ended=time.time())
         return _job_out(job)
     if job["state"] == "running" and job["kind"] == "bake":
-        from . import projectops
-
-        projectops._queue["pending"].clear()
-        stop = projectops._queue.get("stop")
-        if stop is not None:
-            _try(stop.request_stop)
+        dispatch("bake.run", {"cancel": True, "stop_running": bool(params.get("stop_running"))})
         return {**_job_out(job), "cancel_requested": True}
     raise OpError(f"Job {job['id']} is {job['state']}; only queued jobs and running bakes can be "
                   "cancelled.", kind="not_cancellable")

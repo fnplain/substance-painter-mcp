@@ -330,7 +330,8 @@ def test_mcp_tools_only_send_accepted_parameters():
 
     known = registry._KNOWN
     sent_bad = []
-    for path in (ROOT / "src" / "substance_painter_mcp" / "tools_pro.py", ROOT / "src" / "substance_painter_mcp" / "server.py"):
+    for path in (ROOT / "src" / "substance_painter_mcp" / "tools_pro.py", ROOT / "src" / "substance_painter_mcp" / "server.py",
+                 ROOT / "src" / "substance_painter_mcp" / "tools_channels.py"):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for fn in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
             keys = set()
@@ -356,7 +357,10 @@ def test_mcp_tools_only_send_accepted_parameters():
                 if acc is None or op_name not in ("layers.edit", "fill.set", "effects.insert", "layers.find",
                                                   "display.set", "project.file", "textureset.tile_resolution",
                                                   "textureset.mesh_map", "resource.save_smart",
-                                                  "resource.import_shelf"):
+                                                  "resource.import_shelf", "channels.set", "channels.layer",
+                                                  "textureset.resolution", "display.channel_view",
+                                                  "bake.run", "bake.maps", "textureset.uv_tiles",
+                                                  "textureset.rename"):
                     continue
                 extra = keys - acc - {"uids"} if op_name == "layers.edit" else keys - acc
                 if extra:

@@ -31,6 +31,7 @@ TEXTURING = CORE + [
     "painter_export_engine", "painter_export_presets", "painter_export_mesh",
     "painter_bake", "painter_baking_status", "painter_bake_sets",
     "painter_set_channel", "painter_set_resolution", "painter_texture_set_tools",
+    "painter_channels",
     "painter_paint_stroke", "painter_paint_path", "painter_set_brush", "painter_get_brush",
     "painter_surface_load", "painter_surface_view", "painter_surface_readback",
     "painter_surface_reference", "painter_surface_paint", "painter_surface_build",
