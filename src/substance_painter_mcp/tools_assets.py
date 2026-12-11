@@ -9,7 +9,10 @@ import json
 from pathlib import Path
 from typing import Any
 
-from mcp.server.fastmcp import Context, Image
+try:                                    # mcp 1.x
+    from mcp.server.fastmcp import Context, Image
+except ModuleNotFoundError:             # mcp 2.x renamed FastMCP to MCPServer
+    from mcp.server.mcpserver import Context, Image
 
 from .assets import fetch, local, net, sources
 from .assets.maps import ROLE_CHANNEL
