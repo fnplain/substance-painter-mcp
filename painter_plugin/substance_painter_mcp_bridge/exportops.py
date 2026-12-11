@@ -239,11 +239,21 @@ def build_export(params: dict[str, Any], preset: Any = None, maps: Any = None,
 def _template_match(template: str, ts: str, stem: str, suffix: bool = False) -> bool:
     """Whether a file stem is what Painter makes of an output-map template for set ``ts``
     (``suffix``: allow something Painter appended, such as a colour space)."""
-    rx = re.escape(template)
-    rx = rx.replace(re.escape("$textureSet"), re.escape(ts)).replace(re.escape("$udim"), r"\d{4}")
-    rx = re.sub(r"\\\$[A-Za-z]+", ".+?", rx)
-    # Painter's ( ) mark optional parts: "$textureSet_Emissive(_$colorSpace)(.$udim)"
-    rx = rx.replace(r"\(", "(?:").replace(r"\)", ")?")
+    parts = []
+    for tok in re.split(r"(\$[A-Za-z]+|\(|\))", template):
+        if tok == "(":                  # Painter's ( ) mark optional parts:
+            parts.append("(?:")         # "$textureSet_Emissive(_$colorSpace)(.$udim)"
+        elif tok == ")":
+            parts.append(")?")
+        elif tok == "$textureSet":
+            parts.append(re.escape(ts))
+        elif tok == "$udim":
+            parts.append(r"\d{4}")
+        elif tok.startswith("$"):
+            parts.append(".+?")
+        else:
+            parts.append(re.escape(tok))
+    rx = "".join(parts)
     return re.fullmatch(rx + (r"(?:[_.-].+)?" if suffix else ""), stem) is not None
 
 
@@ -462,6 +472,11 @@ def id_table() -> dict[str, Any]:
     table: dict[str, Any] = {"layout": _default_layout(), "calibrated": False,
                              "documentMap": dict(spexp.KNOWN_IDS["documentMap"]),
                              "meshMap": dict(spexp.KNOWN_IDS["meshMap"])}
+    measured = spexp.MEASURED_IDS.get(".".join(re.findall(r"\d+", _version())[:2]))
+    if measured:
+        for key in ("documentMap", "meshMap"):
+            table[key].update(measured[key])
+        table["measured"] = True
     cal = _load_cache().get(_version())
     if cal:
         for key in ("documentMap", "meshMap"):
@@ -805,7 +820,8 @@ def export_preset_save(params: dict[str, Any]) -> dict[str, Any]:
                            "shelf": shelf.name()}
         saved = _read_json(_saved_file())
         saved[out["resource"]["url"] or f"{shelf.name()}/{name}"] = {
-            "name": name, "shelf": shelf.name(), "sha1": hashlib.sha1(data).hexdigest()}
+            "name": name, "shelf": shelf.name(), "file": safe + ".spexp",
+            "maps": _fingerprint(doc)}
         _write_json(_saved_file(), saved)
         if clash:
             out["replaced"] = [c["url"] for c in clash]
@@ -819,12 +835,23 @@ def _saved_file() -> str:
     return os.path.join(_data_dir(), "saved_presets.json")
 
 
+def _fingerprint(doc: Any) -> list:
+    """What a preset holds, ignoring how Painter re-serialises it (uids, layout, number types)."""
+    out = []
+    for m in spexp.describe(doc if isinstance(doc, spexp.Spexp) else spexp.Spexp(doc)):
+        out.append([m["path"], m["fileformat"],
+                    [[c["dest"], c["component"], c["map_id_type"], c["map_id"]]
+                     for c in m["channels"]]])
+    return out
+
+
 @op("export.preset_remove")
 def export_preset_remove(params: dict[str, Any]) -> dict[str, Any]:
     """Take a preset saved with export.preset_save (``name``, optionally ``shelf``) off its
-    shelf. Only presets this server saved, found by the content it wrote, are touched; the
-    file and its metadata are moved to the server's data folder (``removed_presets``), not
-    deleted, and the shelves are asked to refresh."""
+    shelf. Only presets this server saved are touched: the shelf file must still hold the maps
+    that were saved (Painter re-serialises it on import, so the maps are compared, not the
+    bytes). The file and its metadata are moved to the server's data folder
+    (``removed_presets``), not deleted, and the shelves are asked to refresh."""
     name = str(require(params, "name"))
     want_shelf = params.get("shelf")
     saved = _read_json(_saved_file())
@@ -837,33 +864,45 @@ def export_preset_remove(params: dict[str, Any]) -> dict[str, Any]:
     shelves = {s.name(): s for s in resource.Shelves.all()}
     dest = os.path.join(_data_dir(), "removed_presets", time.strftime("%Y%m%d-%H%M%S"))
     moved: list[str] = []
-    gone: list[str] = []
+    problems: dict[str, str] = {}
     for key, rec in hits.items():
         shelf = shelves.get(rec.get("shelf"))
         root = str(_try(shelf.path) or "") if shelf is not None else ""
-        found = []
+        fname = rec.get("file") or _safe_name(name) + ".spexp"
+        candidates = []
         if root and os.path.isdir(root):
-            for folder, _, names in os.walk(root):
-                for f in names:
-                    if not f.lower().endswith(".spexp"):
-                        continue
-                    p = os.path.join(folder, f)
-                    try:
-                        with open(p, "rb") as fh:
-                            if hashlib.sha1(fh.read()).hexdigest() == rec.get("sha1"):
-                                found.append(p)
-                    except OSError:
-                        continue
+            for folder, dirs, names in os.walk(root):
+                dirs[:] = [d for d in dirs if d != ".alg_meta"]
+                if fname in names:
+                    candidates.append(os.path.join(folder, fname))
+        found, changed = [], []
+        for p in candidates:
+            try:
+                with open(p, "rb") as fh:
+                    held = _fingerprint(spexp.decode(fh.read()))
+                # records from before maps were kept only prove the name: any valid preset
+                same = held == rec["maps"] if "maps" in rec else True
+            except (OSError, spexp.SpexpError):
+                same = False
+            (found if same else changed).append(p)
         if not found:
-            gone.append(key)
-        for p in found:
-            os.makedirs(dest, exist_ok=True)
-            for q in (p, p + ".alg_meta", os.path.splitext(p)[0] + ".alg_meta"):
-                if os.path.isfile(q):
-                    target = os.path.join(dest, os.path.basename(q))
-                    shutil.move(q, target)
-                    moved.append(q)
-        saved.pop(key, None)
+            problems[key] = ("changed since it was saved (edited in Painter?), left alone: "
+                             + ", ".join(changed)) if changed else "no file of that name on the shelf"
+            continue
+        try:
+            for p in found:
+                folder = os.path.dirname(p)
+                for q, sub in ((p, ""), (os.path.join(folder, ".alg_meta", fname), ".alg_meta"),
+                               (p + ".alg_meta", "")):
+                    if os.path.isfile(q):
+                        target_dir = os.path.join(dest, sub) if sub else dest
+                        os.makedirs(target_dir, exist_ok=True)
+                        shutil.move(q, os.path.join(target_dir, os.path.basename(q)))
+                        moved.append(q)
+        except OSError as exc:
+            problems[key] = f"could not move it: {exc}"
+            continue
+        saved.pop(key, None)                    # forget it only once it is off the shelf
     _write_json(_saved_file(), saved)
     refresh = getattr(resource.Shelves, "refresh_all", None)
     if moved and refresh is not None:
@@ -871,9 +910,8 @@ def export_preset_remove(params: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {"name": name, "moved": moved}
     if moved:
         out["moved_to"] = dest
-    if gone:
-        out["not_found"] = gone
-        out["note"] = "No file with the saved content was left on the shelf (removed or changed)."
+    if problems:
+        out["not_removed"] = problems
     return out
 
 

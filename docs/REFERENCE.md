@@ -205,10 +205,12 @@ if Painter reads exactly what was asked. Each such read is journalled on disk fi
 file written here, the next call says so, and saving stays off for that Painter version
 until you pass `force`.
 
-Without calibration a saved preset can hold base colour, metallic, roughness, opacity,
-emissive, diffuse, specular, glossiness, user0, user1, ambient occlusion, the baked ambient
-occlusion map and any converted (`virtual:`) map. `painter_export_presets(action="calibrate")`
-is opt-in and finds the other channels and mesh maps. It feeds Painter one-map test presets,
+On Painter 12.2 a saved preset can hold every channel, baked mesh map and converted
+(`virtual:`) map: their ids were measured live and ship with the server. On other versions,
+without calibration, it can hold base colour, metallic, roughness, opacity, emissive, diffuse,
+specular, glossiness, user0, user1, ambient occlusion, the baked ambient occlusion map and
+converted maps. `painter_export_presets(action="calibrate")` is opt-in and finds the other
+channels and mesh maps. It feeds Painter one-map test presets,
 one per call, for the session only, and reads them back. It refuses while the project has
 unsaved changes, because a test preset Painter cannot handle could crash it. A probe
 Painter stopped on is recorded and never sent again.

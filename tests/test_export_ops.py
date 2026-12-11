@@ -12,11 +12,18 @@ import fake_painter as F
 import pytest
 
 
+VERSION = "12.3.0"
+
+
 @pytest.fixture()
 def P(tmp_path, monkeypatch):
     monkeypatch.setenv("PAINTER_MCP_DATA", str(tmp_path / "data"))
     F.install()
     S = FE.install()
+    # a Painter version without a measured .spexp id table (12.2 has one; see the 12.2 test)
+    import sys
+
+    monkeypatch.setattr(sys.modules["substance_painter.application"], "version", lambda: VERSION)
     S["default_export"] = str(tmp_path / "default_export")
     from substance_painter_mcp_bridge import registry
 
@@ -152,13 +159,13 @@ def test_save_preset_with_known_ids_needs_no_calibration(P):
 
 def _journal(P):
     path = P.tmp / "data" / "spexp_journal.json"
-    return json.loads(path.read_text())["12.2.0"] if path.exists() else {}
+    return json.loads(path.read_text())[VERSION] if path.exists() else {}
 
 
 def _write_journal(P, **entry):
     path = P.tmp / "data" / "spexp_journal.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"12.2.0": entry}))
+    path.write_text(json.dumps({VERSION: entry}))
 
 
 def test_saved_files_hold_only_what_painter_writes(P):
@@ -211,9 +218,17 @@ def test_calibration_is_opt_in_stepwise_and_unlocks_more_sources(P):
         if out["complete"]:
             break
     assert steps > 3
-    assert out["documentMap"]["height"] == 1 << 1 and out["documentMap"]["ior"] == 1 << 27
-    assert out["meshMap"]["curvature"] == 3 and "mesh_15" in out["rejected"]
-    assert {"doc_28", "doc_31"} <= set(out["rejected"]) and "mesh:curvature" in out["saveable"]
+    assert out["documentMap"]["height"] == 1 << 1 and out["documentMap"]["ior"] == 1 << 12
+    assert out["documentMap"]["sheencolor"] == 1 << 30 and "unknown" not in out["documentMap"]
+    assert out["meshMap"]["curvature"] == 2 and out["meshMap"]["id"] == 0
+    assert len(out["meshMap"]) == 9 and out["rejected"] == []    # ids 10-15 read back empty
+    assert "mesh:curvature" in out["saveable"]
+    # what this measures on the fake (built from Painter 12.2's answers) is the shipped table
+    import sys
+
+    measured = sys.modules["substance_painter_mcp_bridge.spexp"].MEASURED_IDS["12.2"]
+    assert out["documentMap"] == measured["documentMap"]
+    assert out["meshMap"] == {**measured["meshMap"]}
     # one map per import, never a value Painter does not write (the fake asserts that)
     assert len(P.state["session_imports"]) == 1 + 21 + 15
     saved = P.call("export.preset_save", name="Now possible", maps=[
@@ -435,20 +450,24 @@ def test_output_map_templates_match_painters_file_names(P):
     assert match(opt, "Body", "tornado_Body_Emissive")
     assert match(opt, "Body", "tornado_Body_Emissive_sRGB.1002")
     assert not match(opt, "Body", "tornado_Body_EmissiveX")
+    # texture set names can hold parentheses themselves
+    assert match(opt, "Part A (Fus)", "Tornado F3_Part A (Fus)_Emissive_sRGB")
+    assert not match(opt, "Part A (Fus)", "Tornado F3_Part A Fus_Emissive_sRGB")
     assert not match("$textureSet_Base", "Body", "Body_BaseColor")
 
 
 def test_remove_takes_only_presets_saved_here_off_the_shelf(P):
     P.state["shelf_root"] = str(P.tmp / "shelves")
     P.call("export.preset_save", name="Temp ORM", maps=ORM)
-    preset_file = P.tmp / "shelves" / "user" / "export-presets" / "Temp ORM.spexp"
-    assert preset_file.exists()
-    with pytest.raises(P.OpError, match="not saved by this server|was saved by this server"):
+    folder = P.tmp / "shelves" / "user" / "export-presets"
+    preset_file, meta = folder / "Temp ORM.spexp", folder / ".alg_meta" / "Temp ORM.spexp"
+    assert preset_file.exists() and meta.exists()
+    with pytest.raises(P.OpError, match="was saved by this server"):
         P.call("export.preset_remove", name="PBR Metallic Roughness")
     out = P.call("export.preset_remove", name="Temp ORM")
-    assert not preset_file.exists() and not Path(str(preset_file) + ".alg_meta").exists()
+    assert not preset_file.exists() and not meta.exists()
     moved = Path(out["moved_to"])
-    assert sorted(f.name for f in moved.iterdir()) == ["Temp ORM.spexp", "Temp ORM.spexp.alg_meta"]
+    assert (moved / "Temp ORM.spexp").exists() and (moved / ".alg_meta" / "Temp ORM.spexp").exists()
     assert moved.is_relative_to(P.tmp / "data")
     assert P.state["refreshed"] == 1
     assert "Temp ORM" not in {p["name"] for p in P.call("export.presets")["painter_presets"]}
@@ -456,10 +475,41 @@ def test_remove_takes_only_presets_saved_here_off_the_shelf(P):
         P.call("export.preset_remove", name="Temp ORM")
 
 
-def test_a_file_changed_since_saving_is_left_alone(P):
+def test_a_preset_changed_since_saving_is_left_alone_and_remembered(P):
+    import sys
+
+    sp = sys.modules["substance_painter_mcp_bridge.spexp"]
     P.state["shelf_root"] = str(P.tmp / "shelves")
     P.call("export.preset_save", name="Edited", maps=ORM)
     f = P.tmp / "shelves" / "user" / "export-presets" / "Edited.spexp"
-    f.write_bytes(f.read_bytes() + b"edited in Painter")
+    other = sp.preset([sp.export_map("$textureSet_Other", [sp.channel("L", 1 << 7, 1, sp.QV_UINT)])])
+    original = f.read_bytes()
+    f.write_bytes(sp.encode(other, 1))                  # edited in Painter
     out = P.call("export.preset_remove", name="Edited")
-    assert out["moved"] == [] and out["not_found"] and f.exists()
+    assert out["moved"] == [] and "changed since it was saved" in str(out["not_removed"])
+    assert f.exists()
+    f.write_bytes(original)                             # still on record: a retry works
+    assert P.call("export.preset_remove", name="Edited")["moved"]
+
+
+def test_records_from_before_maps_were_kept_still_remove(P):
+    P.state["shelf_root"] = str(P.tmp / "shelves")
+    P.call("export.preset_save", name="Old", maps=ORM)
+    rec_file = P.tmp / "data" / "saved_presets.json"
+    recs = json.loads(rec_file.read_text())
+    for r in recs.values():
+        r.pop("maps"), r.pop("file")
+        r["sha1"] = "0" * 40
+    rec_file.write_text(json.dumps(recs))
+    assert len(P.call("export.preset_remove", name="Old")["moved"]) == 2
+
+
+def test_painter_122_ids_need_no_calibration(P, monkeypatch):
+    import sys
+
+    monkeypatch.setattr(sys.modules["substance_painter.application"], "version", lambda: "12.2.1")
+    maps = [{"file": "$textureSet_Mix", "channels": {"R": "user3", "G": "ior", "B": "mesh:curvature"}},
+            {"file": "$textureSet_H", "channels": {"L": "height"}}]
+    out = P.call("export.preset_save", name="Wide", maps=maps)
+    assert out["verified"] and P.state["session_imports"] == [n for n in P.state["session_imports"]
+                                                              if n.startswith("mcp_save_")]

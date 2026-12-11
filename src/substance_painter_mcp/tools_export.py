@@ -135,11 +135,12 @@ def painter_export_presets(action: str = "list", name: str | None = None, maps_j
                  writes the .spexp file there (to share it); to_shelf=false writes only the
                  file. ``overwrite`` replaces a preset of the same name. A saved preset has
                  one source per channel and fills R, G and B; bit depth stays the format's
-                 default (pass bit_depth when exporting). It can hold base colour,
+                 default (pass bit_depth when exporting). On Painter 12.2 it can hold
+                 every channel, baked map and virtual: map. On other versions: base colour,
                  metallic, roughness, opacity, emissive, diffuse, specular, glossiness,
-                 user0, user1, ambientOcclusion, mesh:ambient_occlusion and any virtual:
-                 map; other sources only after calibrate. Use painter_export maps_json for
-                 anything else.
+                 user0, user1, ambientOcclusion, mesh:ambient_occlusion and virtual: maps,
+                 the rest after calibrate. Black / white can't be saved; use painter_export
+                 maps_json for those.
       read       ``path``: what a .spexp file contains.
       remove     ``name`` (``shelf``): take a preset saved here off its shelf. Only presets
                  this server saved; the file is moved to the server's data folder, not

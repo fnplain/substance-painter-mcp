@@ -19,13 +19,18 @@ from typing import Any
 
 import fake_painter as F
 
-ORDER = ["basecolor", "height", "specular", "opacity", "emissive", "displacement", "glossiness", "roughness",
-         "anisotropylevel", "anisotropyangle", "transmissive", "scattering", "reflection", "metallic",
-         "user0", "user1", "user2", "user3", "user4", "user5", "user6", "user7", "normal", "ambientOcclusion",
-         "diffuse", "specularlevel", "blendingmask", "ior"]
+# How Painter 12.2 reads .spexp ids (measured live with the opt-in calibration). The export
+# tests run as a later version ("12.3.0", see test_export_ops), for which the bridge has no
+# measured table, so calibration has something to find.
+ORDER = ["baseColor", "height", "specular", "opacity", "emissive", "displacement", "glossiness",
+         "roughness", "anisotropyLevel", "anisotropyAngle", "transmissive", "reflection", "ior",
+         "metallic", "user0", "user1", "user2", "user3", "user4", "user5", "user6", "user7",
+         "normal", "ambientOcclusion", "diffuse", "specularLevel", "blendingMask", "scattering",
+         "sheenOpacity", "sheenRoughness", "sheenColor", "UNKNOWN"]
 TRUTH_DOC = {1 << i: n for i, n in enumerate(ORDER)}
-TRUTH_MESH = {0: "normal_base", 1: "ambient_occlusion", 2: "id", 3: "curvature", 4: "position",
-              5: "world_space_normals", 6: "thickness", 7: "height", 8: "bent_normals", 9: "opacity"}
+TRUTH_MESH = {0: "id", 1: "ambient_occlusion", 2: "curvature", 3: "world_space_normals",
+              4: "position", 5: "thickness", 6: "normal_base", 7: "height", 8: "bent_normals",
+              9: "opacity"}
 STARTER = {"PBR Metallic Roughness": [
     {"fileName": "$mesh_$textureSet_BaseColor", "channels": [
         {"destChannel": c, "srcChannel": c, "srcMapType": "documentMap", "srcMapName": "basecolor"} for c in "RGB"],
@@ -55,8 +60,8 @@ def read_spexp(data: bytes) -> list[dict[str, Any]]:
                 kind, name = "documentMap", TRUTH_DOC[mid]
             elif t == 2 and isinstance(mid, str):
                 kind, name = "virtualMap", mid
-            elif t == 3 and mid in TRUTH_MESH:
-                kind, name = "meshMap", TRUTH_MESH[mid]
+            elif t == 3 and isinstance(mid, int) and 0 <= mid < 16:
+                kind, name = "meshMap", TRUTH_MESH.get(mid, "")    # Painter: empty name
             elif t not in (1, 2, 3):
                 raise AssertionError(f"wrote mapIdType {t}, which Painter never writes")
             else:
@@ -138,11 +143,12 @@ def install() -> dict[str, Any]:
         if usage == rs.Usage.EXPORT:
             S["presets"][rid.url()] = Path(path).read_bytes()
             S["shelf"][:] = [r for r in S["shelf"] if r.identifier() != rid]
-            if S.get("shelf_root"):                 # Painter copies it into the shelf folder
+            if S.get("shelf_root"):     # Painter re-serialises it into the shelf folder
                 folder = Path(self.path()) / "export-presets"
-                folder.mkdir(parents=True, exist_ok=True)
-                (folder / f"{rid.name}.spexp").write_bytes(Path(path).read_bytes())
-                (folder / f"{rid.name}.spexp.alg_meta").write_text("{}")
+                (folder / ".alg_meta").mkdir(parents=True, exist_ok=True)
+                sp = _spexp()
+                (folder / f"{rid.name}.spexp").write_bytes(sp.encode(sp.decode(Path(path).read_bytes()), 0))
+                (folder / ".alg_meta" / f"{rid.name}.spexp").write_text("{}")
         S["shelf"].append(res)
         return res
 
@@ -195,8 +201,9 @@ def install() -> dict[str, Any]:
             for m in maps:
                 if only and m["fileName"] not in only:
                     continue
+                dmn = mods["substance_painter_mcp_bridge.exportcfg"].doc_map_name
                 lacks = [c["srcMapName"] for c in m["channels"] if c["srcMapType"] == "documentMap"
-                         and c["srcMapName"] not in have]
+                         and dmn(c["srcMapName"]) not in have]
                 if lacks:
                     if inline:
                         raise ValueError(f"Missing channel {lacks[0]} in texture set {ts_name}")

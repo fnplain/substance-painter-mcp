@@ -449,11 +449,28 @@ MAP_ID_TYPE = {"documentMap": 1, "virtualMap": 2, "meshMap": 3}
 
 #: Ids found in presets that Painter itself wrote (both layouts, Painter 8 to 10), checked
 #: against the presets' published descriptions. Document channels are bit flags; mesh maps
-#: are small numbers; converted (virtual) maps are their names. Anything not listed here is
-#: measured in the running Painter before it is written (exportops.calibrate).
+#: are small numbers; converted (virtual) maps are their names. Other ids come from
+#: MEASURED_IDS for the Painter version, or from the opt-in calibration (exportops).
 KNOWN_IDS: dict[str, dict[str, int]] = {
     "documentMap": {"basecolor": 1 << 0, "specular": 1 << 2, "opacity": 1 << 3, "emissive": 1 << 4,
                     "glossiness": 1 << 6, "roughness": 1 << 7, "metallic": 1 << 13, "user0": 1 << 14,
                     "user1": 1 << 15, "ambientOcclusion": 1 << 23, "diffuse": 1 << 24},
     "meshMap": {"ambient_occlusion": 1},
+}
+
+#: Ids measured live by the opt-in calibration (Painter reading one-map probe presets back),
+#: per "major.minor" Painter version. Bit 31 reads back as "UNKNOWN" and mesh ids from 10 as
+#: empty, so they are left out. Names are export srcMapName forms (exportcfg.doc_map_name).
+MEASURED_IDS: dict[str, dict[str, dict[str, int]]] = {
+    "12.2": {
+        "documentMap": {"height": 1 << 1, "displacement": 1 << 5, "anisotropylevel": 1 << 8,
+                        "anisotropyangle": 1 << 9, "transmissive": 1 << 10, "reflection": 1 << 11,
+                        "ior": 1 << 12, "user2": 1 << 16, "user3": 1 << 17, "user4": 1 << 18,
+                        "user5": 1 << 19, "user6": 1 << 20, "user7": 1 << 21, "normal": 1 << 22,
+                        "specularlevel": 1 << 25, "blendingmask": 1 << 26, "scattering": 1 << 27,
+                        "sheenopacity": 1 << 28, "sheenroughness": 1 << 29, "sheencolor": 1 << 30},
+        "meshMap": {"id": 0, "curvature": 2, "world_space_normals": 3, "position": 4,
+                    "thickness": 5, "normal_base": 6, "height": 7, "bent_normals": 8,
+                    "opacity": 9},
+    },
 }
