@@ -3,7 +3,9 @@
 Ambient occlusion is computed with ortho shadow maps: the mesh is rasterised from many
 directions on the sphere, and a texel counts as lit from a direction when nothing in the
 depth map lies in front of it. That gives seam-free AO in world space with no ray tracer
-(and no GPU), good enough to preview Painter's AO-driven generators (Dirt, grime) offline.
+(and no GPU). 128 directions with bilinear (PCF) shadow lookups, then a smoothing pass over
+the surface in world space (normal-gated, across texture sets, so it cannot create seams),
+remove the terraces a few hard shadow directions leave in intakes, bays and cockpits.
 
 Curvature comes from the mesh itself: per-vertex signed curvature from welded neighbours,
 interpolated to texels with the atlas barycentrics (convex > 0.5 > concave).
@@ -28,22 +30,32 @@ def fibonacci_dirs(n: int) -> np.ndarray:
 _AO_LOCK = threading.Lock()
 
 
-def ambient_occlusion(mesh: Mesh, atlases: dict[str, Atlas], directions: int = 32, px: int = 1024,
-                      bias_px: float = 1.5) -> dict[str, np.ndarray]:
+def ambient_occlusion(mesh: Mesh, atlases: dict[str, Atlas], directions: int = 128, px: int = 1024,
+                      bias_px: float = 1.5, smooth: float | None = 5.0) -> dict[str, np.ndarray]:
     """Cosine-weighted sky visibility per valid texel (1 = open, 0 = fully occluded), as a
-    vector over each atlas' texels (``at.P`` order). Cached on the atlas: paid once per mesh."""
-    key = ("ao", directions, px)
+    vector over each atlas' texels (``at.P`` order). ``smooth``: world-space smoothing radius
+    in median texels (None/0 = raw). Cached on the atlas and on disk: paid once per mesh."""
+    key = ("ao", directions, px, smooth)
     with _AO_LOCK:          # texture sets compile in parallel threads: bake once, share
         if all(key in a.cache for a in atlases.values()):
             return {k: a.cache[key] for k, a in atlases.items()}
-        name = f"ao_{directions}_{px}_{bias_px:g}"
+        name = f"ao2_{directions}_{px}_{bias_px:g}_{smooth or 0:g}"
         disk = {k: a.aux_load(name) for k, a in atlases.items()}      # 6 s on the jet, once per mesh
         if all(v is not None for v in disk.values()):
             for k, a in atlases.items():
                 a.cache[key] = disk[k].astype(np.float32)
             return {k: a.cache[key] for k, a in atlases.items()}
-        out = _bake(mesh, atlases, directions, px, bias_px, key)
+        if smooth:
+            # smoothing pools texels into seeds of ~2.5 texels, so shadow lookups on every
+            # 3rd texel carry the same information at a third of the cost
+            sub = {k: np.arange(0, a.N, 3) for k, a in atlases.items()}
+            raw = _bake(mesh, atlases, directions, px, bias_px, sub=sub)
+            tex = float(np.median([a.tex_med for a in atlases.values()]))
+            out = smooth_surface(atlases, raw, smooth * tex, sub=sub)
+        else:
+            out = _bake(mesh, atlases, directions, px, bias_px)
         for k, a in atlases.items():
+            a.cache[key] = out[k]
             a.aux_save(name, out[k])
         return out
 
@@ -94,7 +106,8 @@ def depth_map(mesh: Mesh, cam, budget: int = 1 << 22) -> np.ndarray:
     return z.reshape(H, W)
 
 
-def _bake(mesh, atlases, directions, px, bias_px, key):
+def _bake(mesh, atlases, directions, px, bias_px, max_dist=None, sub=None):
+    """Raw AO per texel (or per texel of ``sub[k]``, in that order)."""
     from concurrent.futures import ThreadPoolExecutor
 
     from . import render as R
@@ -102,11 +115,12 @@ def _bake(mesh, atlases, directions, px, bias_px, key):
     lo, hi = mesh.V.min(0), mesh.V.max(0)
     c, diag = (lo + hi) / 2, float(np.linalg.norm(hi - lo))
     pix_w = diag * 1.02 / px
-    base = {k: ((at.P.astype(np.float64) + at.NRM.astype(np.float64) * pix_w * 0.75), at.NRM.astype(np.float32))
-            for k, at in atlases.items()}
+    sel = {k: (slice(None) if sub is None else sub[k]) for k in atlases}
+    base = {k: ((at.P[sel[k]].astype(np.float64) + at.NRM[sel[k]].astype(np.float64) * pix_w * 0.75),
+                at.NRM[sel[k]].astype(np.float32)) for k, at in atlases.items()}
 
     def one(d):
-        cam = R.Camera.ortho(-d, (0, 1, 0), c, diag * 1.02, px, px)
+        cam = R.Camera.ortho(-d, (0, 1, 0) if abs(d[1]) < 0.99 else (1, 0, 0), c, diag * 1.02, px, px)
         z = depth_map(mesh, cam)
         out = {}
         for k, (p, n) in base.items():
@@ -115,25 +129,89 @@ def _bake(mesh, atlases, directions, px, bias_px, key):
             if not len(on):
                 continue
             x, y, dep = cam.project(p[on])
-            xi = np.clip(x.astype(np.int64), 0, px - 1)
-            yi = np.clip(y.astype(np.int64), 0, px - 1)
             wo = w[on]
             slope = np.sqrt(np.clip(1 - wo ** 2, 0, 1)) / np.maximum(wo, 0.2)
-            lit = dep <= z[yi, xi] + pix_w * (bias_px + slope)
-            out[k] = (on, (lit * wo).astype(np.float32), wo)
+            tol = pix_w * (bias_px + slope)
+            # bilinear percentage-closer lookup: soft shadow edges instead of pixel stairs
+            fx, fy = x - 0.5, y - 0.5
+            x0, y0 = np.floor(fx).astype(np.int64), np.floor(fy).astype(np.int64)
+            ax, ay = (fx - x0).astype(np.float32), (fy - y0).astype(np.float32)
+            lit = np.zeros(len(on), np.float32)
+            for dy, wy in ((0, 1 - ay), (1, ay)):
+                yi = np.clip(y0 + dy, 0, px - 1)
+                for dx, wx in ((0, 1 - ax), (1, ax)):
+                    xi = np.clip(x0 + dx, 0, px - 1)
+                    zz = z[yi, xi]
+                    hit = dep > zz + tol
+                    if max_dist:
+                        hit &= dep - zz <= max_dist
+                    lit += wx * wy * ~hit
+            out[k] = (on, lit * wo, wo)
         return out
 
-    vis = {k: np.zeros(at.N, np.float32) for k, at in atlases.items()}
-    wsum = {k: np.zeros(at.N, np.float32) for k, at in atlases.items()}
+    vis = {k: np.zeros(len(b[0]), np.float32) for k, b in base.items()}
+    wsum = {k: np.zeros(len(b[0]), np.float32) for k, b in base.items()}
     with ThreadPoolExecutor(4) as ex:
         for res in ex.map(one, list(fibonacci_dirs(directions))):
             for k, (on, v, w) in res.items():
                 vis[k][on] += v
                 wsum[k][on] += w
-    out = {}
-    for k, at in atlases.items():
-        out[k] = at.cache[key] = (vis[k] / np.maximum(wsum[k], 1e-9)).astype(np.float32)
-    return out
+    return {k: (vis[k] / np.maximum(wsum[k], 1e-9)).astype(np.float32) for k in atlases}
+
+
+def smooth_surface(atlases: dict[str, Atlas], vals: dict[str, np.ndarray], radius: float,
+                   sub: dict[str, np.ndarray] | None = None) -> dict[str, np.ndarray]:
+    """Gaussian smoothing of per-texel values over the surface in world space.
+
+    Texels are pooled into seeds (voxel of radius/2 x normal octant), and every texel takes
+    the Gaussian-weighted mean of its nearest seeds whose normals agree with its own. Being
+    world-space and pooled across texture sets, it is seam-free by construction; the normal
+    gate keeps the two skins of thin shells (wing trailing edges) apart. With ``sub``,
+    ``vals[k]`` holds values for texels ``sub[k]`` only; every texel is still filled."""
+    from scipy.spatial import cKDTree
+
+    keys = list(atlases)
+    P = np.concatenate([atlases[k].P for k in keys]).astype(np.float64)
+    N = np.concatenate([atlases[k].NRM for k in keys]).astype(np.float32)
+    if not len(P):
+        return vals
+    off = np.cumsum([0] + [atlases[k].N for k in keys])
+    src = np.arange(len(P)) if sub is None else np.concatenate([sub[k] + off[i] for i, k in enumerate(keys)])
+    A = np.concatenate([vals[k] for k in keys]).astype(np.float64)
+    fallback = np.ones(len(P))          # texels with no agreeing seed nearby: own value, else open
+    fallback[src] = A
+    Ps, Ns = P[src], N[src]
+    vox = np.floor((Ps - Ps.min(0)) / (radius / 2)).astype(np.int64)
+    m = vox.max(0) + 1
+    octant = (Ns[:, 0] > 0) * 1 + (Ns[:, 1] > 0) * 2 + (Ns[:, 2] > 0) * 4
+    key = ((vox[:, 0] * m[1] + vox[:, 1]) * m[2] + vox[:, 2]) * 8 + octant
+    _, inv = np.unique(key, return_inverse=True)
+    inv = inv.reshape(-1)
+    cnt = np.bincount(inv).astype(np.float64)
+    SP = np.stack([np.bincount(inv, Ps[:, i]) for i in range(3)], 1) / cnt[:, None]
+    SN = np.stack([np.bincount(inv, Ns[:, i]) for i in range(3)], 1)
+    SN /= np.maximum(np.linalg.norm(SN, axis=1, keepdims=True), 1e-9)
+    SA = np.bincount(inv, A) / cnt
+    SN = SN.astype(np.float32)
+    tree = cKDTree(SP, balanced_tree=False, compact_nodes=False)
+    out = np.empty(len(P), np.float32)
+    step = 1 << 20
+    for b in range(0, len(P), step):
+        d, j = tree.query(P[b:b + step], k=12, distance_upper_bound=radius * 2, workers=-1)
+        ok = np.isfinite(d)
+        j = np.where(ok, j, 0)
+        g = np.exp(-0.5 * (np.where(ok, d, 0) / radius) ** 2) * ok
+        nd = np.einsum("mkc,mc->mk", SN[j], N[b:b + step])
+        w = g * np.clip(nd, 0, 1) ** 4 * np.sqrt(cnt[j])
+        ws = w.sum(1)
+        fb = np.where(ok[:, 0], SA[j[:, 0]], fallback[b:b + step]) if sub is not None else fallback[b:b + step]
+        out[b:b + step] = np.where(ws > 1e-6, (w * SA[j]).sum(1) / np.maximum(ws, 1e-12), fb)
+    res, o = {}, 0
+    for k in keys:
+        n = atlases[k].N
+        res[k] = out[o:o + n]
+        o += n
+    return res
 
 
 def vertex_curvature(mesh: Mesh, weld: float | None = None) -> np.ndarray:

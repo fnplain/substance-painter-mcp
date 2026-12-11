@@ -93,7 +93,7 @@ whole livery is a single Ctrl+Z, or `painter_undo`.
 | same document in a new session (MCP server restarted) | 78.5 s | 0.9 s |
 | re-send unchanged document | 2 s | 0.6 s |
 | edit edge-wear levels / panel-line width | ~20 s | 0.8 s / 2.3 s |
-| ambient occlusion for dirt / cavity previews | 17.6 s | 6 s once per mesh, then from disk |
+| ambient occlusion for dirt / cavity (128 soft directions, smoothed, seam-free) | 17.6 s (32 directions) | 28 s once per mesh, then from disk |
 
 How: masks are evaluated on compact per-texel arrays; a product evaluates its cheapest,
 most selective factor first and every later factor only where the result can still be
