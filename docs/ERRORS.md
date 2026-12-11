@@ -38,6 +38,7 @@ Painter's real textures. `scripts/anomaly_bench.py` runs a standard document on 
 | Q21 | Tolerances broke small models (7 cm model welded to a few points) | absolute tolerances | all tolerances relative to the mesh diagonal | `test_surface_general::test_line_across_seam_any_scale[0.001]`; bench meshes from 2 cm to 30 m | fixed |
 | Q22 | Cavity mask banded: 92 levels, a step every 1.1 % (jet native12, 227k texels flagged) | Painter's 8-bit AO bake stretched 2.86x by cavity contrast | `service.dequantize`: an in-island blur of 8-bit scalar bakes, clipped to half a code step (still rounds to the export) | `test_eight_bit_bake_is_dequantized_before_stretching`; jet cavity banding 227,692 → 0 | fixed |
 | Q23 | A new bake could get an older bake's masks after a restart | `baked_stamp` was a read-back counter, part of the disk cache key | stamp is a digest of the baked data | `test_new_bake_is_not_served_a_cached_mask` | fixed |
+| Q24 | Cavity and dirt broke at seams (181 and 114 breaks) though bitmap terms were asked for | a bake breaking on 2–4 % of seam edges still "agreed" at 5 %, so the engine and Painter's generators used it | bake fails above 1 %; a failing bake is not fed to the engine; cavity, ao, dirt go to engine bitmaps unless `native_terms` keeps them | `test_bake_that_breaks_at_seams_routes_cavity_ao_dirt_to_engine`; jet native14: cavity 13, dirt 8 breaks | fixed |
 
 ## Painter integration
 

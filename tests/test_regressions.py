@@ -260,3 +260,40 @@ def test_new_bake_is_not_served_a_cached_mask(tmp_path):
         res = S.compile(doc, str(tmp_path / f"o{i}"))
         out.append(np.asarray(Image.open(res["layers"][0]["masks"]["M"])).astype(float).mean())
     assert abs(out[0] - out[1]) > 10, out
+
+
+# -- native13: a bake breaking on 2-4 % of seam edges still "agreed" at 5 %, so cavity and dirt were
+#    painted by Painter's generators from it (181 and 114 seam breaks against 13 and 8 from the engine)
+def test_bake_that_breaks_at_seams_routes_cavity_ao_dirt_to_engine(tmp_path):
+    from PIL import Image
+
+    from substance_painter_mcp.surface.service import Session, compile_native
+
+    mesh, _ = _quads(tmp_path)
+    S = Session()
+    S.load(str(tmp_path / "q.obj"), resolutions={"M": 256})
+    at = S.atlases["M"]
+    scene = {"center": [0, 0, 5], "radius": 100.0, "meshes": {"M": list(S.mesh.parts)}}
+    doc = {"layers": [{"name": n, "fill": {"basecolor": "#303030"}, "mask": {n: {}}} for n in ("cavity", "ao", "dirt")]}
+    kinds = lambda p: [e["kind"] for L in p["layers"] for e in L["effects"]]  # noqa: E731
+
+    def bake(name, right_level):
+        img = np.full((256, 256), 200, np.uint8)
+        img[at.part == S.mesh.parts.index("Right")] = right_level   # one island darker: a seam jump
+        Image.fromarray(img).save(tmp_path / name)
+        return S.readback([{"map": "mesh:ambient_occlusion", "texture_set": "M", "files": {"": str(tmp_path / name)}}])
+
+    bake("good.png", 200)
+    assert S.baked_health["ambient_occlusion"]["M"]["agrees"]
+    assert ("baked", "ambient_occlusion") in at.cache
+    assert set(kinds(compile_native(S, doc, scene, str(tmp_path / "a")))) == {"generator"}
+
+    bake("bad.png", 60)
+    assert not S.baked_health["ambient_occlusion"]["M"]["agrees"]
+    assert ("baked", "ambient_occlusion") not in at.cache        # a broken bake never feeds the engine
+    plan = compile_native(S, doc, scene, str(tmp_path / "b"))
+    assert kinds(plan) == ["bitmap"] * 3
+    assert any("cavity, ao, dirt" in n for n in plan["notes"])
+    keep = compile_native(S, dict(doc, native_terms=["cavity", "ao", "dirt"]), scene, str(tmp_path / "c"))
+    assert set(kinds(keep)) == {"generator"}
+
