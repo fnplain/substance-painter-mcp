@@ -147,6 +147,9 @@ def facing_effect(direction: Any, amount: float = 0.5, sharpness: float = 0.4) -
             "name": f"facing {direction if isinstance(direction, str) else 'custom'}"}
 
 
+POSITION_BALANCE_GAIN = 4.0
+
+
 def height_effect(spec: Any, scene: dict[str, Any] | None = None) -> dict[str, Any]:
     """Position generator along height: {"from": "bottom"|"top", "amount": 0..1,
     "sharpness": 0..1}. Covers the lower (or upper) ``amount`` of the model's height.
@@ -174,7 +177,10 @@ def height_effect(spec: Any, scene: dict[str, Any] | None = None) -> dict[str, A
         span = (y1 - y0) / (2 * float(scene["radius"]))
     else:
         amount, span = cut + 0.5, 1.0
-    amount = float(np.clip(amount, 0, 1))
+    # The generator's balance is not the cut itself: measured on the jet, the cut in
+    # position-map units moves about 4x as far as balance does around 0.5 (balance 0.47 cut
+    # below every texel, 0.5 at n = 0.503, 0.53 at n = 0.62), so balance = 0.5 + (n - 0.5) / 4.
+    amount = float(np.clip(0.5 + (amount - 0.5) / POSITION_BALANCE_GAIN, 0, 1))
     # contrast narrows the ramp to (1 - contrast) of the 0..1 range; the model only spans
     # ``span`` of it, so the ramp is sized to the model (measured: contrast 0.6 on a jet
     # 0.16 tall left 98 % of it in the soft ramp)

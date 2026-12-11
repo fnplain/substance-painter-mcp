@@ -27,7 +27,7 @@ masks from a description; they hand the model Painter's raw calls.
 |---|---|---|---|
 | Real brush strokes / paths in the viewport | ✓ live | ✗ | ✗ |
 | Paint by description in world space (lines, decals, text, regions, seam-free) | ✓ live | ✗ | ✗ |
-| Wear presets with real sliders (edge wear, dirt, grime, dust, rust, stains, sun fade) per part / direction / height | ✓ offline, live run pending | ✗ (raw generator calls) | ✗ (raw generator calls) |
+| Wear presets with real sliders (edge wear, dirt, grime, dust, rust, stains, sun fade) per part / direction / height | ✓ live | ✗ (raw generator calls) | ✗ (raw generator calls) |
 | Layers, fills, effects, masks, geometry masks, instances | ✓ live | ✓ | ~ |
 | Move / copy layers (Painter's API has no call for it) | ✓ live, via recipes | ? | ✗ |
 | Stack recipes: capture to JSON, rebuild anywhere, saved library | ✓ live | ~ record / replay | ✗ |
@@ -39,7 +39,7 @@ masks from a description; they hand the model Painter's raw calls.
 | Baking several sets with linked settings, bake queue | ~ offline only | ✓ | ✗ |
 | Mesh reload | ~ offline only | ✓ | ✓ (dcc-mcp) |
 | Display: environment map, LUT, tone mapping, shader parameters | ✓ live | ✓ | ~ |
-| Environment exposure and rotation | ✗ (no API found in 12.2; re-check pending) | ✓ claimed | ~ claimed (dcc-mcp, by probing for setters) |
+| Environment exposure and rotation | ✗ (no API in 12.2, checked live) | ✓ claimed | ✗ claimed by dcc-mcp, but the module it looks for does not exist in 12.2 |
 | Renderer and MSAA settings | ✗ (no API in 12.2) | ✓ claimed | ✗ |
 | Validation (naming, budgets, required channels) and project audit | ✓ live | ✓ | ✗ |
 | ID map colours named by mesh part | ✓ live | ✗ | ✗ |
@@ -72,10 +72,11 @@ masks from a description; they hand the model Painter's raw calls.
 
 ## What we lack
 
-1. **Exposure, environment rotation, renderer, MSAA.** Our 12.2 API probe found only the
-   environment map, LUT and tone mapping. dcc-mcp's code looks for
-   `substance_painter.environnement.set_exposure` and reports "unsupported" when absent,
-   so its claim may not hold on 12.2 either; a live probe is queued to settle it.
+1. **Exposure, environment rotation, renderer, MSAA.** Painter 12.2 has no API for them,
+   checked live: no `environnement` / `environment` / `lighting` Python module, and the
+   JavaScript `alg.display` has only the environment map and LUT. dcc-mcp looks for
+   `substance_painter.environnement.set_exposure`, which does not exist on 12.2, so its
+   exposure and rotation tools would report "unsupported" there. MCP Pro's claim is unchecked.
 2. **No sandbox.** `painter_exec` runs any Python. Fine for one person on their own machine,
    not for sharing.
 3. **Plugin required.** Strokes and viewport work need code inside Painter's Qt loop.
@@ -88,8 +89,6 @@ masks from a description; they hand the model Painter's raw calls.
 
 ## Not yet confirmed live
 
-* Wear presets: built offline; a live run measuring that each knob moves coverage the right
-  way, and that facing and height follow the geometry, is pending.
 * Bake queue, bake linking across sets, mesh reload.
 * Offline previews of edge wear and dirt only approximate Painter's generators; use
   `painter_surface_build` and a read-back for the exact result.

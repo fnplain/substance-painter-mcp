@@ -129,8 +129,9 @@ def test_height_cut_in_position_map_units():
     scene = {"center": [0, 0, 0], "radius": 10.0, "minimum": [-10, -1, -3], "maximum": [10, 1, 3]}
     bottom = wear.height_effect({"from": "bottom", "amount": 0.25}, scene)["parameters"]
     top = wear.height_effect({"from": "top", "amount": 0.25}, scene)["parameters"]
-    assert bottom["position_balance"] == pytest.approx((-0.5) / 20 + 0.5)
-    assert top["position_balance"] == pytest.approx(0.5 / 20 + 0.5)
+    g = wear.POSITION_BALANCE_GAIN
+    assert bottom["position_balance"] == pytest.approx(0.5 + (-0.5 / 20) / g)
+    assert top["position_balance"] == pytest.approx(0.5 + (0.5 / 20) / g)
     assert bottom["position_invert"] == 1 and top["position_invert"] == 0
 
 
@@ -183,7 +184,7 @@ def test_grime_inverts_occlusion_and_rust_height(P):
     effs = out["layers"][0]["mask_effects"]
     assert params_of(P, effs[0]["uid"])["Drips_Intensity"] == 0.7
     pos = params_of(P, effs[1]["uid"])
-    assert pos["position_invert"] == 1 and pos["position_balance"] == pytest.approx(0.25)
+    assert pos["position_invert"] == 1 and pos["position_balance"] == pytest.approx(0.5 + (0.25 - 0.5) / wear.POSITION_BALANCE_GAIN)
 
 
 def test_knob_a_preset_has_no_slider_for_is_refused():

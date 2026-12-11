@@ -570,3 +570,25 @@ Every step of both batches was undone through the undo stack afterwards with not
 * `alg.shaders.setParameters` writes a numeric shader parameter live: `ao_intensity`
   0.75 → 0.375 read back, then restored to 0.75. Bool parameters (such as `alpha_dither`) are
   refused by the bridge with a clear message rather than written.
+
+## Wear generators, measured (12.2, jet scratch copy, 2026-12-11)
+
+Coverage was measured by giving the wear layer a magenta base colour, exporting base colour
+at 256 px and comparing with a baseline. Scripts and results: `wear-presets/live_wear*.py`.
+
+* Shelf names are `folder/graph` (`mg_metal_edge_wear/mg_metal_edge_wear`); the bridge
+  resolves bare names. No `mg_dust`, `mg_rust`, `mg_leaks` generators on this shelf; dust and
+  rust are smart masks (66 of them) or built from World Space Normals / Dripping Rust.
+* Metal Edge Wear `Wear_Level` 0.2 / 0.8 covered 2 % / 20 % of the fuselage; Dirt
+  `dirt_level` 24 % / 80 %; Dripping Rust `Rust_Spreading` 23 % / 83 %. Contrast sliders
+  move texels from the soft ramp into solid as expected.
+* Ambient Occlusion with `global_invert` 1: balance runs backwards (0.2 → 55 %, 0.8 → 21 %).
+* World Space Normals: `ws_balance` is the cut along (n·dir + 1) / 2; more balance, less
+  coverage (0.08 → 88 %, 0.49 → 55 % facing up). Facing up / down correlate +0.6 / -0.6 with
+  the baked normal's Y. The surface engine's native facing used 1 − cut and was fixed.
+* Position: the map is (p − centre) / (2 r) + 0.5 over the scene bounding sphere (measured
+  percentiles match), `project.get_scene_bounding_box()` has `dimensions`, `center`, `radius`
+  but no minimum / maximum. The generator's `position_balance` moves the cut about 4x slower
+  than map values around 0.5 (fitted from 7 balances); `position_invert` flips the side
+  after the cut. With that, "bottom / top N % of the height" lands within about 3 % of the
+  model's height (coverage 84 % vs 88 % of texels expected, 97 % vs 97 %, 3 % vs 3 %).
