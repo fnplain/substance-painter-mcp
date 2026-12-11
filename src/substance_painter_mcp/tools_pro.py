@@ -112,9 +112,14 @@ def painter_add_effect(kind: str, uid: int | None = None, stack: str = "mask",
     kind and its options:
       generator   resource (e.g. "Metal Edge Wear", "mg_dirt", "Position", "Curvature"),
                   parameters_json (keys, short names or UI labels; combobox by label).
-      filter      resource (e.g. "Blur", "Sharpen", "Warp"), parameters_json.
+      filter      resource (e.g. "Blur", "Sharpen", "Warp"; to adjust content like curves:
+                  "Contrast Luminosity", "Color Correct", "HSL Perceptive", "Gradient Curve",
+                  "Histogram Scan", "Invert"), parameters_json.
       levels      parameters_json {"input_min", "input_max", "gamma", "output_min",
-                  "output_max", "clamp"}; channel for content stacks.
+                  "output_max", "clamp"}; channel for content stacks. gamma is an exponent
+                  (out = in ** gamma: above 1 darkens). Or a CURVE by points:
+                  {"curve": [[0, 0], [0.5, 0.3], [1, 1]]} is fitted to levels settings and
+                  "curve_fit" says how close (max_error); S-curves need two levels effects.
       compare_mask  parameters_json {"channel": "Height", "left_operand": "ThisLayer",
                   "right_operand": "LayersBelow", "operation": "GreaterThan",
                   "constant": 0.5, "tolerance": 0.1, "hardness": 0.8}.
@@ -469,16 +474,28 @@ def painter_assets(action: str, uid: int | None = None, name: str | None = None,
 def painter_texture_set_tools(action: str, texture_set: str | None = None,
                               tiles_json: str | dict | None = None, reset_tiles_json: str | list | None = None,
                               map: str | None = None, file_path: str | None = None,  # noqa: A002
-                              resource: str | None = None, clear: bool = False) -> str:
-    """Texture-set operations not covered by painter_texture_sets / painter_set_resolution.
+                              resource: str | None = None, clear: bool = False,
+                              name: str | None = None, description: str | None = None,
+                              names_json: str | dict | None = None, export_dir: str | None = None,
+                              size: int | None = None) -> str:
+    """Texture-set operations beyond painter_texture_sets / painter_set_resolution.
 
     action:
       active           get, or set (texture_set), the texture set shown and painted.
-      tile_resolution  UDIM: per-tile size, tiles_json {"1001": 4096, "1002": 1024}, or
-                       reset_tiles_json ["1002"].
+      mesh_maps        every mesh map per set (texture_set, or all): baked or not, enabled
+                       for baking, linked sets, output size; "needs_bake" lists maps enabled
+                       but not baked. export_dir writes the baked maps (or map) there as PNG
+                       at size (default the bake size).
       mesh_map         use an external image as a baked map (map: AO, Curvature, Normal, ID,
                        Position, Thickness, WorldSpaceNormal, Height, Opacity, BentNormals) from
                        file_path or resource; clear=true unsets it. Generators then use it.
+      uv_tiles         UDIM tiles of texture_set: number, name, description, resolution,
+                       meshes; names_json {"1002": "Wing left"} renames tiles.
+      tile_resolution  UDIM: per-tile size, tiles_json {"1001": 4096, "1002": 1024}, or
+                       reset_tiles_json ["1002"].
+      rename           texture_set gets name and / or description.
+    A fill's "UV set to UV set" projection (painter_set_fill projection mode UVSetToUVSet,
+    source_uv_set 1..7) reads another UV set of the mesh.
     """
     params: dict[str, Any] = {}
     _put(params, "texture_set", texture_set)
@@ -496,42 +513,93 @@ def painter_texture_set_tools(action: str, texture_set: str | None = None,
             if clear:
                 params["clear"] = True
             return _call("textureset.mesh_map", params)
+        if action == "mesh_maps":
+            _put(params, "export_dir", export_dir)
+            _put(params, "size", size)
+            if map:
+                params["maps"] = [map]
+            return _call("bake.maps", params, timeout=900 if export_dir else None)
+        if action == "uv_tiles":
+            _put(params, "names", names_json, True)
+            return _call("textureset.uv_tiles", params)
+        if action == "rename":
+            _put(params, "name", name)
+            _put(params, "description", description)
+            return _call("textureset.rename", params)
     except ValueError as exc:
         return _err(exc)
-    return _err(ValueError("action: active, tile_resolution, mesh_map"))
+    return _err(ValueError("action: active, mesh_maps, mesh_map, uv_tiles, tile_resolution, rename"))
 
 
 @mcp.tool()
-def painter_bake_sets(texture_sets_json: str | list[str] = "*", link_from: str | None = None,
-                      link_maps_json: str | list[str] | None = None, wait: bool = True,
+def painter_bake_sets(texture_sets_json: str | list[str] = "*", maps_json: str | list[str] | None = None,
+                      size: int | None = None, link_from: str | None = None,
+                      link_maps_json: str | list[str] | None = None, unlink: bool = False,
+                      bake: bool = True, keep_settings: bool = False, wait: bool = True,
                       max_wait_seconds: int = 3600) -> str:
-    """Bake SEVERAL texture sets one after the other (default every set), optionally first
-    linking their baking settings to ``link_from``'s (high poly, cage, distances, size; with
-    link_maps_json e.g. ["AO", "Curvature"] those bakers' settings too). Run
-    painter_bake_preflight first. Returns each set's status and time."""
+    """Bake mesh maps on SEVERAL texture sets one after the other (default every set), or
+    only some maps, at a size. Run painter_bake_preflight first.
+
+    maps_json: bake only these, e.g. ["AO"], ["Curvature", "Thickness"] or "all" (AO,
+        Curvature, Normal, WorldSpaceNormal, ID, Position, Thickness, Height, Opacity,
+        BentNormals). Default: each set's enabled maps.
+    size: output size for this bake, e.g. 4096.
+    maps and size apply to this bake only: each set's enabled maps and size are put back
+    when its bake ends, unless keep_settings=true.
+    link_from: first link every listed set's baking settings to this set's (high poly, cage,
+        distances, size); link_maps_json e.g. ["AO", "Curvature"] links those bakers'
+        settings too. unlink=true removes the links (with link_maps_json, those bakers' too).
+        bake=false: only link / unlink.
+    Painter switches to its Baking mode to bake; it is put back in the mode it was in
+    ("ui_mode") when the queue ends.
+    Returns each set's status, time and whether its settings were put back. Cancel with
+    painter_baking_status(cancel=true): the running set finishes, the rest are skipped. painter_texture_set_tools(action="mesh_maps") lists
+    what is baked."""
     try:
         sets = _names(texture_sets_json, "texture_sets_json")
-        maps = _json_arg(link_maps_json, "link_maps_json")
+        maps = _names(maps_json, "maps_json") if maps_json not in (None, "") else None
+        link_maps = _json_arg(link_maps_json, "link_maps_json")
     except ValueError as exc:
         return _err(exc)
-    if link_from:
-        linked, err = _call_raw("baking.link", {"texture_sets": sets, "reference": link_from,
-                                                "maps": maps or []})
+    linked = None
+    if unlink:
+        linked, err = _call_raw("baking.link", {"unlink": True, "maps": link_maps or []})
         if linked is None:
             return err
-    first = _call("baking.queue", {"texture_sets": sets})
-    if not wait or '"error"' in first:
-        return first
+    elif link_from:
+        linked, err = _call_raw("baking.link", {"texture_sets": sets, "reference": link_from,
+                                                "maps": link_maps or []})
+        if linked is None:
+            return err
+    if not bake:
+        return json.dumps({"linked": linked} if linked is not None else
+                          {"error": "bake=false needs link_from or unlink"}, indent=2, default=str)
+    params: dict[str, Any] = {"texture_sets": sets}
+    if maps:
+        params["maps"] = maps
+    if size:
+        params["size"] = size
+    if keep_settings:
+        params["keep_settings"] = True
+    first, err = _call_raw("bake.run", params)
+    if first is None:
+        return err
+    if not wait:
+        return json.dumps({"linked": linked, **first} if linked is not None else first, indent=2, default=str)
     deadline = time.time() + max_wait_seconds
-    while time.time() < deadline:
+    state = first
+    while time.time() < deadline and state.get("running"):
         time.sleep(3.0)
         try:
-            state = _bridge.call("baking.queue", {})
+            state = _bridge.call("bake.run", {})
         except BridgeError as exc:
             return _err(exc)
-        if state.get("current") is None and not state.get("pending"):
-            return json.dumps({"finished": True, **state}, indent=2, default=str)
-    return json.dumps({"finished": False, "note": "still baking; call painter_bake_sets with wait"})
+    out = {"finished": not state.get("running"), **state}
+    if linked is not None:
+        out["linked"] = linked
+    if state.get("running"):
+        out["note"] = "still baking; poll painter_baking_status"
+    return json.dumps(out, indent=2, default=str)
 
 
 @mcp.tool()

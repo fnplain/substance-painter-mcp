@@ -220,7 +220,9 @@ def test_probe_never_calls_the_target(S, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_capabilities_lists_features_and_what_the_api_lacks_without_changing_anything(S):
+def test_capabilities_lists_features_and_what_the_api_lacks_without_changing_anything(S, monkeypatch):
+    # a Painter build without bake linking (the fake has it): reported missing, with the reason
+    monkeypatch.delattr(sys.modules["substance_painter.baking"], "set_linked_group")
     before, count = state(), S.hist.count()
     caps = S.call("bridge.capabilities")
     assert state() == before and S.hist.count() == count
@@ -257,7 +259,7 @@ def test_capabilities_lists_features_and_what_the_api_lacks_without_changing_any
     assert (
         not f["linked_bake_settings"]["available"]
         and "set_linked_group" in f["linked_bake_settings"]["why"]
-    )  # not in the fake
+    )  # removed above
     assert set(caps["available"]) | set(caps["missing"]) == set(f)
     lacks = {x["name"] for x in caps["not_in_painter_api"]}
     assert {

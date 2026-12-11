@@ -506,6 +506,7 @@ _bake_state: dict[str, Any] = {
     "texture_set": None,
 }
 _bake_stop_source: Any = None
+_bake_ui_mode: dict[str, Any] = {}  # the UI mode painter_bake started from, to go back to
 _events_connected = False
 
 
@@ -517,6 +518,14 @@ def _on_bake_ended(event: Any) -> None:
     _bake_state["running"] = False
     _bake_state["progress"] = 1.0
     _bake_state["status"] = marshal.value(getattr(event, "status", None))
+    if _bake_ui_mode.get("before") is not None:  # a painter_bake bake, not a queue's
+        project.execute_when_not_busy(_leave_baking_mode)
+
+
+def _leave_baking_mode() -> None:
+    from .setops import return_ui_mode
+
+    _bake_state["ui_mode"] = return_ui_mode(_bake_ui_mode.pop("before", None))
 
 
 def connect_events() -> None:
@@ -653,14 +662,28 @@ def baking_bake(params: dict[str, Any]) -> dict[str, Any]:
     """Start an asynchronous bake. Poll ``baking.status`` for completion."""
     global _bake_stop_source
 
-    if _bake_state["running"]:
-        raise OpError("A bake is already running.", kind="bake_in_progress")
+    from .setops import _connect, bake_starting, queue_busy, ui_mode
+
+    if _bake_state["running"] or queue_busy():
+        raise OpError(
+            "A bake is already running (or a bake queue between two sets).",
+            kind="bake_in_progress",
+        )
 
     ts = _texture_set(params.get("texture_set"))
     _bake_state.update(
         {"running": True, "progress": 0.0, "status": None, "texture_set": _tsname(ts)}
     )
-    _bake_stop_source = baking.bake_async(ts)
+    _bake_state.pop("ui_mode", None)
+    _bake_ui_mode["before"] = ui_mode()
+    _connect()  # follows the bake's start and progress, for a later cancel
+    bake_starting()
+    try:
+        _bake_stop_source = baking.bake_async(ts)
+    except Exception:
+        _bake_state["running"] = False
+        _bake_ui_mode.pop("before", None)
+        raise
     return {"started": True, "texture_set": _tsname(ts)}
 
 
@@ -671,10 +694,13 @@ def baking_status(params: dict[str, Any]) -> dict[str, Any]:
 
 @op("baking.cancel")
 def baking_cancel(params: dict[str, Any]) -> dict[str, Any]:
+    """Stop the running painter_bake. The stop is sent once Painter has really started the
+    bake (a stop sent at once wedged Painter 12.2's bake for good)."""
     if not _bake_state["running"] or _bake_stop_source is None:
         return {"cancelled": False, "reason": "no bake running"}
-    _bake_stop_source.request_stop()
-    return {"cancelled": True}
+    from .setops import request_stop
+
+    return {"cancelled": True, **request_stop(_bake_stop_source)}
 
 
 # ---------------------------------------------------------------------------
@@ -1429,45 +1455,35 @@ def textureset_list(params: dict[str, Any]) -> dict[str, Any]:
 
 @op("textureset.set_channel")
 def textureset_set_channel(params: dict[str, Any]) -> dict[str, Any]:
-    """Add, change or remove a channel (Painter 12 names what it creates by its own scheme:
-    asking for Emissive creates EmissionColor). ``channel``: BaseColor, Height, Roughness, Metallic,
-    Normal, Opacity, Emissive, AO, User0.. ; ``format``: sRGB8, L8, RGB8, L16, RGB16, L16F,
-    RGB16F, L32F, RGB32F (required to add or change); ``remove``: true to delete the channel."""
-    _require_project()
-    stack = _stack(params.get("texture_set"), params.get("stack_name"))
-    ch_type = _enum_member(textureset.ChannelType, require(params, "channel"), "channel type")
-    has = bool(_try(lambda: stack.has_channel(ch_type)))
+    """Add, change or remove a channel of one texture set (Painter 12 names what it creates by
+    its own scheme: asking for Emissive creates EmissionColor). ``channel``: BaseColor, Height,
+    Roughness, Metallic, Normal, Opacity, Emissive, AO, User0.. ; ``format``: sRGB8, L8, RGB8,
+    L16, RGB16, L16F, RGB16F, L32F, RGB32F (required to add or change); ``remove``: true to
+    delete the channel. ``channels.set`` does the same on several sets, with a dry run."""
+    from .setops import channels_set
+
+    one = {k: params[k] for k in ("channel", "format", "remove", "label", "texture_set", "stack_name")
+           if k in params}
+    row = channels_set(one)["texture_sets"][0]
     if params.get("remove"):
-        if not has:
-            return {"removed": False, "note": "the texture set has no such channel"}
-        stack.remove_channel(ch_type)
-        return {"removed": True, "channels": _channel_info(stack)}
-    fmt = _enum_member(textureset.ChannelFormat, require(params, "format"), "channel format")
-    label = params.get("label")
-    if has:
-        stack.edit_channel(ch_type, fmt, label)
-    else:
-        stack.add_channel(ch_type, fmt, label)
-    return {"added": not has, "edited": has, "channels": _channel_info(stack)}
+        if not row.get("removed"):
+            return {"removed": False, "note": row.get("note", "the texture set has no such channel")}
+        return {"removed": True, "channels": row["channels"]}
+    return {"added": row["added"], "edited": row["edited"], "channels": row["channels"]}
 
 
 @op("textureset.set_resolution")
 def textureset_set_resolution(params: dict[str, Any]) -> dict[str, Any]:
-    """Set a texture set's resolution (powers of two, 128 to 8192; non-square as [w, h])."""
-    _require_project()
-    ts = _texture_set(params.get("texture_set"))
-    size = require(params, "size")
-    w, h = (size if isinstance(size, (list, tuple)) else (size, size))
-    for v in (w, h):
-        if int(v) not in (128, 256, 512, 1024, 2048, 4096, 8192):
-            raise OpError(f"Resolution {v} is not a power of two between 128 and 8192.", kind="bad_params")
-    cur = _try(ts.get_resolution)
-    if cur is not None and (cur.width, cur.height) == (int(w), int(h)):
-        # setting the same size still adds a history entry in Painter: skip it
-        return {"texture_set": str(_try(ts.name) or ts), "resolution": [cur.width, cur.height], "unchanged": True}
-    ts.set_resolution(textureset.Resolution(int(w), int(h)))
-    res = ts.get_resolution()
-    return {"texture_set": str(_try(ts.name) or ts), "resolution": [res.width, res.height]}
+    """Set a texture set's resolution (powers of two, 128 to 8192; non-square as [w, h]).
+    ``textureset.resolution`` does several sets at once, or scales them."""
+    from .setops import textureset_resolution
+
+    row = textureset_resolution({"texture_set": params.get("texture_set"),
+                                 "size": require(params, "size")})["texture_sets"][0]
+    out = {"texture_set": row["texture_set"], "resolution": row["after"]}
+    if row["unchanged"]:
+        out["unchanged"] = True
+    return out
 
 
 @op("project.audit")
@@ -2020,6 +2036,7 @@ def surface_scene(params: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # importing them registers their ops
 from . import displayops, eventops, exportops, projectops, stackops, storeops, wearops  # noqa: E402,F401
+from . import setops  # noqa: E402,F401  (channels, bake queue, texture sets)
 
 try:  # smoke tests, capabilities report: optional, and never allowed to stop the bridge loading
     from . import selftest  # noqa: F401
@@ -2031,7 +2048,8 @@ try:
 
     _known: dict = {}
     _sources = [__file__, stackops.__file__, projectops.__file__, wearops.__file__,
-                storeops.__file__, eventops.__file__, displayops.__file__, exportops.__file__]
+                storeops.__file__, eventops.__file__, displayops.__file__, exportops.__file__,
+                setops.__file__]
     if selftest is not None:
         _sources.append(selftest.__file__)
     for _mod in _sources:

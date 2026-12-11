@@ -58,7 +58,7 @@ def reload_plugin() -> None:
     sandbox = sys.modules.get(f"{__name__}.sandbox")
     had = {name: sys.modules.get(f"{__name__}.{name}")
            for name in ("stackops", "projectops", "wearops", "storeops", "eventops", "uipanel",
-                        "displayops", "exportops", "selftest")}
+                        "displayops", "exportops", "setops", "curves", "selftest")}
     first = [registry, marshal, framing, policy, sinks]
     first += [sandbox] if sandbox is not None else []
     for module in (*first, spexp, exportcfg, gltfpack, projectsettings, ops):

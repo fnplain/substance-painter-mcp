@@ -348,7 +348,8 @@ def painter_bake(
 
     Baking is asynchronous in Painter's API. With ``wait`` this polls until the
     bake finishes and returns the final status; otherwise it returns as soon as
-    the bake has started and you can poll painter_baking_status yourself.
+    the bake has started and you can poll painter_baking_status yourself. Painter is put
+    back in the mode it was in before the bake (it switches to its Baking mode to bake).
 
     Args:
         texture_set: Texture set name; defaults to the first one.
@@ -386,9 +387,30 @@ def painter_bake(
 
 
 @mcp.tool()
-def painter_baking_status() -> str:
-    """Report progress of the current or most recent bake."""
-    return _call("baking.status", timeout=15)
+def painter_baking_status(cancel: bool = False, stop_running: bool = False) -> str:
+    """Progress of the current or most recent bake (painter_bake) and bake queue
+    (painter_bake_sets): running, progress, sets done with their status and time, sets
+    pending.
+
+    cancel=true on a queue skips the sets not started; the set Painter is baking finishes and
+    the settings the queue changed are put back. stop_running=true also stops that set (and
+    a single painter_bake is always stopped): the stop is sent once Painter has really
+    started the bake, because a stop sent at once wedged Painter 12.2's bake for good.
+    """
+    out: dict[str, Any] = {}
+    stop_single = cancel
+    try:
+        params = {"cancel": True, "stop_running": stop_running} if cancel else {}
+        out["queue"] = _bridge.call("bake.run", params, timeout=15)
+        stop_single = cancel and not out["queue"].get("cancelled")
+    except BridgeError as exc:  # e.g. a bridge without the queue: still report the single bake
+        out["queue"] = {"error": str(exc), "kind": exc.kind}
+    try:
+        op = "baking.cancel" if stop_single else "baking.status"
+        out["bake"] = _bridge.call(op, {}, timeout=15)
+    except BridgeError as exc:
+        out["bake"] = {"error": str(exc), "kind": exc.kind}
+    return json.dumps(out, indent=2, default=str)
 
 
 # ---------------------------------------------------------------------------
@@ -1563,10 +1585,21 @@ def painter_texture_sets() -> str:
     return _call("textureset.list", {})
 
 
+def _sets_arg(value: Any) -> Any:
+    """Texture sets: None, "*" / "all", a bare name, or a JSON list of names."""
+    if value is None or isinstance(value, list):
+        return value
+    text = str(value).strip()
+    if text.lower() in ("*", "all"):
+        return "*"
+    return _json_arg(text, "texture_set") if text.startswith("[") else text
+
+
 @mcp.tool()
 def painter_set_channel(channel: str, channel_format: str | None = None, remove: bool = False,
-                        texture_set: str | None = None, label: str | None = None) -> str:
-    """Add, change or remove a channel of a texture set.
+                        texture_set: str | list[str] | None = None, label: str | None = None,
+                        dry_run: bool = False) -> str:
+    """Add, change or remove a channel, on one texture set, several, or all.
 
     Args:
         channel: BaseColor, Height, Roughness, Metallic, Normal, Opacity, Emissive, AO,
@@ -1574,32 +1607,60 @@ def painter_set_channel(channel: str, channel_format: str | None = None, remove:
         channel_format: required to add or change: sRGB8 (colour), L8 / L16 / L16F / L32F
             (greyscale), RGB8 / RGB16 / RGB16F / RGB32F. E.g. Emissive sRGB8, Opacity L8,
             Height L16F.
-        remove: delete the channel (its painted content in every layer is lost; undoable).
-        texture_set: defaults to the first texture set.
+        remove: delete the channel. Its content in every layer is lost (undoable); the result
+            lists those layers under "content_lost_in".
+        texture_set: a name, "*" for every set, or a JSON list; default the first set.
+            Several sets are one undo step.
+        dry_run: report what would be added, changed or removed (and which layers would lose
+            content) without changing anything. painter_channels(action="usage") shows which
+            channels no layer uses.
     """
-    params: dict[str, Any] = {"channel": channel}
+    try:
+        params: dict[str, Any] = {"channel": channel}
+        sets = _sets_arg(texture_set)
+    except ValueError as exc:
+        return json.dumps({"error": str(exc)})
     if remove:
         params["remove"] = True
     elif not channel_format:
         return json.dumps({"error": "channel_format is required to add or change a channel"})
     else:
         params["format"] = channel_format
-    if texture_set:
-        params["texture_set"] = texture_set
+    if sets:
+        params["texture_set"] = sets
     if label:
         params["label"] = label
-    return _call("textureset.set_channel", params)
+    if dry_run:
+        params["dry_run"] = True
+    return _call("channels.set", params)
 
 
 @mcp.tool()
-def painter_set_resolution(size: int, texture_set: str | None = None) -> str:
-    """Set a texture set's resolution (128 .. 8192, power of two). Procedural layers and
-    this tool's masks are resolution independent; after changing it call painter_surface_load
-    again so new masks are compiled at the new size."""
-    params: dict[str, Any] = {"size": size}
-    if texture_set:
-        params["texture_set"] = texture_set
-    return _call("textureset.set_resolution", params)
+def painter_set_resolution(size: int | None = None, texture_set: str | list[str] | None = None,
+                           scale: float | None = None) -> str:
+    """Set texture set resolution (128 .. 8192, power of two), for one set, several or all in
+    one call.
+
+    Args:
+        size: the new size, e.g. 2048.
+        texture_set: a name, "*" for every set, or a JSON list; default the first set.
+        scale: instead of size, scale each set's own size: 0.5 halves, 2 doubles.
+
+    Sets already at the size are left alone. Procedural layers and this tool's masks are
+    resolution independent; after a change call painter_surface_load again so new masks are
+    compiled at the new size."""
+    try:
+        sets = _sets_arg(texture_set)
+    except ValueError as exc:
+        return json.dumps({"error": str(exc)})
+    params: dict[str, Any] = {}
+    if size is not None:
+        params["size"] = size
+    if scale is not None:
+        params["scale"] = scale
+    if sets:
+        params["texture_set"] = sets
+    return _call("textureset.resolution", params)
 
 
 @mcp.tool()
@@ -1908,6 +1969,7 @@ def painter_surface_build(document_json: str | dict[str, Any], group: str = "Cla
 from . import profiles as _profiles  # noqa: E402
 from . import (  # noqa: E402,F401
     tools_assets,
+    tools_channels,  # channels, bake maps, texture sets
     tools_display,
     tools_events,
     tools_export,
