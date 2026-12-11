@@ -43,7 +43,7 @@ masks from a description; they hand the model Painter's raw calls.
 | Renderer and MSAA settings | ✗ (no API in 12.2) | ✓ claimed | ✗ |
 | Validation (naming, budgets, required channels) and project audit | ✓ live | ✓ | ✗ |
 | ID map colours named by mesh part | ✓ live | ✗ | ✗ |
-| Tool profiles to cut context | ✓ (`PAINTER_MCP_PROFILE`: core 25, texturing 52, full 71) | ✓ | ✗ |
+| Tool profiles to cut context | ✓ (`PAINTER_MCP_PROFILE`: core 25, texturing 53, full 72) | ✓ | ✗ |
 | Sandboxed code execution, filesystem allowlists | ✗ | ? | ✓ (Navelol, vvvssfffg) |
 | No plugin to install | ✗ | ✓ | ✓ (vvvssfffg) |
 | macOS / Linux | ✗ untested | ? | ✓ (MrReverso: macOS) |
