@@ -353,9 +353,10 @@ def painter_display(environment: str | None = None, color_lut: str | None = None
         shader_parameters_json: {parameter: value} for the shader (``shader`` = id or label
             when several), e.g. emissive intensity, height force, AO intensity.
         painting_symmetry: turn the paint tools' mirror symmetry on / off (for
-            painter_paint_stroke / painter_paint_path).
-    Exposure and environment rotation have no API in Painter 12.2 (set them in the Display
-    Settings panel).
+            painter_paint_stroke / painter_paint_path; axis, offset, radial: painter_symmetry).
+    Exposure, environment rotation, shadows, post effects: painter_viewport_settings. Shader
+    per texture set: painter_shader. View transform (colour-managed projects):
+    painter_color_management.
     """
     params: dict[str, Any] = {}
     try:

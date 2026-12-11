@@ -1859,7 +1859,7 @@ def surface_scene(params: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # refuse parameters an op does not read (worked out from this file's source)
 # ---------------------------------------------------------------------------
-from . import eventops, projectops, stackops, storeops, wearops  # noqa: E402,F401  (import registers their ops)
+from . import displayops, eventops, projectops, stackops, storeops, wearops  # noqa: E402,F401  (import registers their ops)
 from . import setops  # noqa: E402,F401  (channels, bake queue, texture sets)
 
 try:
@@ -1867,7 +1867,7 @@ try:
 
     _known: dict = {}
     for _mod in (__file__, stackops.__file__, projectops.__file__, wearops.__file__, storeops.__file__,
-                 eventops.__file__, setops.__file__):
+                 eventops.__file__, displayops.__file__, setops.__file__):
         with open(_mod, encoding="utf-8") as _fh:
             _known.update(paramcheck.known_params(_fh.read()))
     registry.set_known_params(_known)
