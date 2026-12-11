@@ -90,7 +90,9 @@ def sphere(comp, a, at, dom):
 def edge_wear(comp, a, at, dom):
     level = float(a.get("level", 0.75))
     tex = at.tex_med
-    b = _edge_band(comp, at, dom, "convex", float(a.get("min_angle", 25)), tex * (1.5 + 10.0 * level))
+    # edge chains shorter than ~8 texels (facets of folds, tiny bevels) would chip as lone specks
+    b = _edge_band(comp, at, dom, "convex", float(a.get("min_angle", 25)), tex * (1.5 + 10.0 * level),
+                   min_chain=float(a.get("min_chain", tex * 8)))
     g = _grunge(comp, at, dom, a.get("seed", 0), tex * 40)
     x = b - float(a.get("grunge", 0.3)) * (1 - g) * 1.2
     return _levels(x, 0.5, float(a.get("contrast", 0.5)))
