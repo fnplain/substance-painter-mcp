@@ -3,8 +3,9 @@ smaller set costs less context and leaves the model fewer near-duplicates to cho
 
 PAINTER_MCP_PROFILE = core | texturing | full (default full). PAINTER_MCP_TOOLS adds
 comma-separated tool names on top of a profile. Anything outside the profile is still
-reachable through painter_call (any bridge op by name). painter_exec is in no profile, and
-with PAINTER_MCP_EXEC=off it is not offered at all (see safety.py).
+reachable through painter_call (any bridge op by name), and workflow steps and painter-cli
+can run the hidden tools themselves. painter_exec is in no profile, and with
+PAINTER_MCP_EXEC=off it is not offered at all (see safety.py).
 """
 from __future__ import annotations
 
@@ -43,9 +44,14 @@ TEXTURING = CORE + [
     # what works on this machine (read-only); the smoke test, undo check and API probe are
     # diagnostics and stay in the full set
     "painter_capabilities",
+    # record / replay workflows (painter-cli runs them too)
+    "painter_workflow_record", "painter_workflow_run", "painter_workflows",
 ]
 
 PROFILES = {"core": CORE, "texturing": TEXTURING}
+
+#: tools a profile took off the model's list; workflows and painter-cli can still run them
+HIDDEN: dict[str, object] = {}
 
 
 def apply(mcp, env: dict[str, str] | None = None) -> list[str]:
@@ -62,6 +68,7 @@ def apply(mcp, env: dict[str, str] | None = None) -> list[str]:
     removed = []
     for tool in list(mcp._tool_manager.list_tools()):
         if tool.name not in keep:
+            HIDDEN[tool.name] = tool
             mcp.remove_tool(tool.name)
             removed.append(tool.name)
     return removed

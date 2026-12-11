@@ -31,6 +31,8 @@ masks from a description; they hand the model Painter's raw calls.
 | Layers, fills, effects, masks, geometry masks, instances | ✓ live | ✓ | ~ |
 | Move / copy layers (Painter's API has no call for it) | ✓ live, via recipes | ? | ✗ |
 | Stack recipes: capture to JSON, rebuild anywhere, saved library | ✓ live | ~ record / replay | ✗ |
+| Record tool calls as a named workflow (or save the last few), replay with variables, dry run, trial run that undoes itself, rollback on error, nested workflows, per-texture-set loops | ✓ live | ✓ record / replay (`save_workflow`); dry run, trial and rollback not stated | ✗ |
+| Command-line client: any tool, op or workflow from a terminal or script, with exit codes | ✓ live (`painter-cli`) | ✓ (`painter-cli`) | ✗ |
 | Read back what Painter computed and compare with the plan | ✓ live | ✗ | ~ capture only |
 | Works with Painter minimised or behind other windows (Windows) | ✓ live | ✓ (no window needed) | ? |
 | One undo step per call, undo / redo, batch with dry run and rollback | ✓ live | ✓ | ~ (vvvssfffg) |
@@ -53,7 +55,7 @@ masks from a description; they hand the model Painter's raw calls.
 | Events (poll / wait for bake, export, save, shelf ...) and background jobs (bake, export, save, any op) | ✓ live | ✓ | ✗ |
 | Validation (naming, budgets, required channels) and project audit | ✓ live | ✓ | ✗ |
 | ID map colours named by mesh part | ✓ live | ✗ | ✗ |
-| Tool profiles to cut context | ✓ (`PAINTER_MCP_PROFILE`: core 29, texturing 72, full 94) | ✓ | ✗ |
+| Tool profiles to cut context | ✓ (`PAINTER_MCP_PROFILE`: core 29, texturing 75, full 97) | ✓ | ✗ |
 | Turn raw code execution off | ✓ offline (`PAINTER_MCP_EXEC=off` removes `painter_exec` and refuses `python.exec` everywhere) | ✓ (execute-arbitrary disabled) | ? |
 | Sandboxed code execution (on by default) | ✓ offline (restricted mode: Painter's API and a few standard modules; checked code, read-only modules, time limit) | ? | ✓ (Navelol) |
 | File path rules: always-refused places, optional read / write allowlists, enforced inside Painter for every op and batch call | ✓ offline | ? | ~ allowlists (vvvssfffg) |
@@ -110,9 +112,10 @@ masks from a description; they hand the model Painter's raw calls.
 4. **Only Windows and Painter 12.2 tested**, on one project.
 5. **Unused project resources cannot be deleted** by anyone: no API. `painter_audit` counts
    them; File > Clean removes them.
-6. **Context cost.** The full set is 94 tools (about 120k characters of descriptions and
-   parameters). Use `PAINTER_MCP_PROFILE=texturing` (72) or `core` (29) when the paint and surface tools are
-   not needed; everything else stays reachable through `painter_call`.
+6. **Context cost.** The full set is 97 tools (about 125k characters of descriptions and
+   parameters). Use `PAINTER_MCP_PROFILE=texturing` (75) or `core` (29) when the paint and
+   surface tools are not needed; everything else stays reachable through `painter_call`,
+   and `painter-cli` and workflows can run every tool whatever the profile.
 7. **Adobe Substance 3D Assets needs Painter running.** Adobe has no public API for the
    library and its terms (General Terms 6.6) allow access only through Adobe's own
    interfaces, so the store tools drive Painter's built-in Substance 3D Assets window, not
@@ -166,7 +169,7 @@ parameters, so "a rough red-brown fill, triplanar, scale 2, only on the canopy" 
 | Colour, shader & display (15) | `painter_display` (environment map, LUT, legacy tone mapping), `painter_shader` (switch per texture set, parameters, save / load), `painter_color_management` (ACES / sRGB / linear view, picking space, conversion), `painter_viewport_settings` (exposure, rotation, shadows, post effects, camera, TAA, Iray). Live, except the Iray switch |
 | Symmetry & selection (7) | `painter_symmetry` (on / off, axis, plane offset, radial, display; fill layers too), `painter_selection` (layers, content or mask, texture set, tool), `painter_set_fill(symmetry_json)`. Live |
 | Validation / QA (6) | `painter_validate`, `painter_audit` |
-| Batch & workflow (12) | `painter_batch`, `painter_stack_recipe` |
+| Batch & workflow (12) | `painter_batch`, `painter_stack_recipe`, `painter_workflow_record` / `painter_workflow_run` / `painter_workflows` (a step with `foreach: "*"` covers the batch-over-every-texture-set tools), `painter-cli` |
 | Events (5) | `painter_events` (poll / wait for any of Painter's 23 event types, by name or substring, with field matching), `painter_wait_idle`. Live |
 | History (4) | `painter_undo`, `painter_history`, `painter_verify_undo` |
 | Introspection (10) | `painter_status`, `painter_capabilities` (environment and features), `painter_probe_api` (probe and dump), `painter_run_smoke_tests`, `painter_verify_undo`, `painter_list_ops`, `painter_batch(dry_run, diff)`; snapshot / diff through the `layers.snapshot` op |
