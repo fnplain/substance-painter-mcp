@@ -792,3 +792,36 @@ def test_levels_effect_by_curve(P):
             stack="content",
             parameters={"curve": [[0, 2], [1, 0]]},
         )
+
+
+def test_workflows_know_the_channel_bake_and_texture_set_tools():
+    from substance_painter_mcp import workflow as W
+
+    # only-looking calls are not recorded
+    assert W.is_read_only("painter_channels", {})
+    assert W.is_read_only("painter_channels", {"action": "hidden"})
+    assert W.is_read_only("painter_channels", {"action": "view"})
+    assert not W.is_read_only("painter_channels", {"action": "view", "view": "roughness"})
+    assert not W.is_read_only("painter_channels", {"action": "hide", "uids_json": [1]})
+    assert W.is_read_only("painter_texture_set_tools", {"action": "mesh_maps"})
+    assert not W.is_read_only("painter_texture_set_tools",
+                              {"action": "mesh_maps", "export_dir": "out"})
+    assert W.is_read_only("painter_texture_set_tools", {"action": "uv_tiles", "texture_set": "A"})
+    assert not W.is_read_only("painter_texture_set_tools",
+                              {"action": "uv_tiles", "names_json": {"1001": "x"}})
+    assert not W.is_read_only("painter_texture_set_tools", {"action": "rename", "name": "B"})
+    assert W.is_read_only("painter_baking_status", {})
+    assert not W.is_read_only("painter_baking_status", {"cancel": True})
+    assert W.is_read_only("painter_call", {"op": "channels.usage"})
+
+    # what a trial skips, and what an undo does not put back
+    hide = {"tool": "painter_channels"}
+    assert W.outside_history(hide, {"action": "hide", "uids_json": [1]}) is None
+    assert W.not_restored(hide, {"action": "hide"}) is None
+    assert W.not_restored(hide, {"action": "view", "view": "height"})
+    assert W.outside_history({"tool": "painter_baking_status"}, {"cancel": True})
+    assert W.outside_history({"tool": "painter_bake_sets"}, {})
+    assert W.outside_history({"tool": "painter_texture_set_tools"}, {"action": "rename"})
+    assert W.not_restored({"tool": "painter_call"}, {"op": "display.channel_view"})
+    assert W.outside_history({"op": "bake.run"}, {})
+    assert W.outside_history({"op": "channels.set"}, {})
