@@ -23,6 +23,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import re
 import time
 from typing import Any
@@ -593,6 +594,10 @@ def store_download(params: dict[str, Any]) -> dict[str, Any]:
     download to finish. ``method``: "mouse" (default, a real click on the button) or "js"."""
     asset_id = str(require(params, "asset_id")).strip().lower()
     quote = str(require(params, "quote")).strip()
+    # a floor set in Painter's own environment, which no client can loosen
+    if os.environ.get("SP_MCP_BRIDGE_STORE_DOWNLOADS", "").strip().lower() == "off":
+        raise OpError("Store downloads are turned off in Painter (SP_MCP_BRIDGE_STORE_DOWNLOADS=off).",
+                      kind="store_disabled")
     old = _QUOTES.get(asset_id)
     if not old or old["quote"] != quote or time.time() - old["at"] > QUOTE_TTL_S:
         raise OpError("No matching fresh quote for this item: read it with store.asset, show it to the "
@@ -607,6 +612,10 @@ def store_download(params: dict[str, Any]) -> dict[str, Any]:
         if now["quote"] != quote:
             raise OpError(f"The item's page changed since it was shown (now: button {now['download_button']!r}, "
                           f"cost texts {now['spend_texts']}). Show it to the person again.", kind="quote_changed")
+        if now["shows_cost"] and os.environ.get("SP_MCP_BRIDGE_STORE_SPEND", "").strip().lower() == "never":
+            raise OpError(f"This download shows a cost ({now['spend_texts'] or now['download_button']}) and "
+                          "spending is turned off in Painter (SP_MCP_BRIDGE_STORE_SPEND=never).",
+                          kind="store_disabled")
         if now["shows_cost"] and not params.get("allow_spend"):
             raise OpError(f"This download shows a cost ({now['spend_texts'] or now['download_button']}). "
                           "Pass allow_spend only after the person agreed to that cost.", kind="needs_spend_ok")

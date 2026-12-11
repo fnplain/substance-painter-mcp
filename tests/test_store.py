@@ -221,14 +221,18 @@ def test_one_store_action_at_a_time(store):
 
 @pytest.fixture()
 def mcp_side(monkeypatch):
-    from substance_painter_mcp import tools_assets
+    from substance_painter_mcp import bridge, tools_assets
 
+    monkeypatch.delenv("PAINTER_MCP_STORE_DOWNLOADS", raising=False)
+    monkeypatch.delenv("PAINTER_MCP_STORE_SPEND", raising=False)
+    bridge._PERMITS.clear()
     calls = []
     state = {"item": {"asset_id": ASSET, "title": "Worn Painted Metal Panels", "download_button": "Download (SBSAR)",
                       "spend_texts": [], "shows_cost": False, "quote": "q1",
                       "details": {"Physical size": "1.2 m x 1.2 m x 4.51 cm"}}}
 
     def fake(op, params, timeout=None):
+        bridge.check_store_gate(op, params)  # the real chokepoint every bridge call passes
         calls.append((op, params))
         if op == "store.asset":
             return dict(state["item"]), None
@@ -249,6 +253,30 @@ def _run(coro):
     return asyncio.run(coro)
 
 
+class _Ctx:
+    """A client that shows the person a confirmation prompt; ``answer`` is what they pick."""
+
+    def __init__(self, answer, can_ask=True):
+        self.answer, self.asked, self.can_ask = answer, [], can_ask
+        ctx = self
+
+        class Session:
+            def check_client_capability(self, _cap):
+                return ctx.can_ask
+
+        self.session = Session()
+
+    async def elicit(self, message, schema):
+        self.asked.append((message, schema))
+        field = next(iter(schema.model_fields))
+        data = schema(**{field: self.answer})
+        return type("R", (), {"action": "accept", "data": data})()
+
+
+def _paid(state):
+    state["item"].update(shows_cost=True, spend_texts=["5 credits"])
+
+
 def test_mcp_download_refuses_without_the_persons_ok(mcp_side):
     t, calls, _ = mcp_side
     out = json.loads(_run(t.painter_store_download(ASSET, "q1")))
@@ -256,54 +284,119 @@ def test_mcp_download_refuses_without_the_persons_ok(mcp_side):
     assert [c[0] for c in calls] == ["store.asset"]
 
 
-def test_mcp_download_refuses_stale_quote_and_unapproved_cost(mcp_side):
-    t, calls, state = mcp_side
+def test_mcp_download_refuses_a_stale_quote(mcp_side):
+    t, calls, _ = mcp_side
     assert "no longer matches" in json.loads(_run(t.painter_store_download(ASSET, "old", person_approved=True)))["error"]
-    state["item"].update(shows_cost=True, spend_texts=["5 credits"])
-    out = json.loads(_run(t.painter_store_download(ASSET, "q1", person_approved=True)))
-    assert "5 credits" in out["error"] and "allow_credit_spend" in out["error"]
     assert "store.download" not in [c[0] for c in calls]
 
 
-def test_mcp_download_with_ok_reports_the_file(mcp_side):
+def test_free_item_with_ok_in_chat_reports_the_file(mcp_side):
     t, calls, _ = mcp_side
     out = json.loads(_run(t.painter_store_download(ASSET, "q1", person_approved=True)))
-    assert out["status"] == "downloaded"
+    assert out["status"] == "downloaded" and out["approved_by"] == "conversation (free item)"
     assert out["shelf_resource"] == "resource://your_assets/w/w?version=1.sbsar"
     assert 'asset_apply(asset="painter:resource://your_assets/w/w?version=1.sbsar", tile_m=1.2)' in out["next"]
     assert out["tile_m"] == 1.2
     assert ("store.download", {"asset_id": ASSET, "quote": "q1", "allow_spend": False, "wait_s": 90}) in calls
 
 
-def test_mcp_download_asks_the_person_when_the_client_can(mcp_side):
+def test_the_persons_prompt_answer_decides(mcp_side):
     t, calls, _ = mcp_side
-
-    class Res:
-        def __init__(self, yes):
-            self.action = "accept"
-            self.data = type("D", (), {"download": yes})()
-
-    class Session:
-        def check_client_capability(self, _cap):
-            return True
-
-    class Ctx:
-        session = Session()
-
-        def __init__(self, yes):
-            self.yes, self.asked = yes, []
-
-        async def elicit(self, message, schema):
-            self.asked.append(message)
-            return Res(self.yes)
-
-    no = Ctx(False)
+    no = _Ctx(False)
     out = json.loads(_run(t.painter_store_download(ASSET, "q1", person_approved=True, ctx=no)))
-    assert "declined" in out["error"] and "Worn Painted Metal Panels" in no.asked[0]
+    assert "declined" in out["error"] and "Worn Painted Metal Panels" in no.asked[0][0]
     assert "store.download" not in [c[0] for c in calls]
-    yes = Ctx(True)
+    out = json.loads(_run(t.painter_store_download(ASSET, "q1", ctx=_Ctx(True))))
+    assert out["status"] == "downloaded" and out["approved_by"] == "confirmation prompt"
+
+
+def test_spending_needs_the_persons_own_answer_to_that_cost(mcp_side):
+    t, calls, state = mcp_side
+    _paid(state)
+    # the model saying the person agreed is not enough, and there is no flag to say so
+    out = json.loads(_run(t.painter_store_download(ASSET, "q1", person_approved=True)))
+    assert "5 credits" in out["error"] and "confirmation prompt" in out["error"]
+    assert "store.download" not in [c[0] for c in calls]
+    with pytest.raises(TypeError):
+        _run(t.painter_store_download(ASSET, "q1", person_approved=True, allow_credit_spend=True))
+    yes = _Ctx(True)
     out = json.loads(_run(t.painter_store_download(ASSET, "q1", ctx=yes)))
     assert out["status"] == "downloaded"
+    message, schema = yes.asked[0]
+    assert "Spend 5 credits" in message and "spend" in schema.model_fields
+    assert ("store.download", {"asset_id": ASSET, "quote": "q1", "allow_spend": True, "wait_s": 90}) in calls
+
+
+def test_spending_can_be_turned_off_and_downloads_can_require_a_prompt(mcp_side, monkeypatch):
+    t, calls, state = mcp_side
+    monkeypatch.setenv("PAINTER_MCP_STORE_DOWNLOADS", "confirm")
+    out = json.loads(_run(t.painter_store_download(ASSET, "q1", person_approved=True)))
+    assert "confirm" in out["error"]
+    monkeypatch.setenv("PAINTER_MCP_STORE_DOWNLOADS", "off")
+    assert "turned off" in json.loads(_run(t.painter_store_download(ASSET, "q1", ctx=_Ctx(True))))["error"]
+    monkeypatch.setenv("PAINTER_MCP_STORE_DOWNLOADS", "ask")
+    monkeypatch.setenv("PAINTER_MCP_STORE_SPEND", "never")
+    _paid(state)
+    yes = _Ctx(True)
+    assert "spending is turned off" in json.loads(_run(t.painter_store_download(ASSET, "q1", ctx=yes)))["error"]
+    assert not yes.asked
+    monkeypatch.setenv("PAINTER_MCP_STORE_SPEND", "sure")  # unknown: the strictest
+    assert "turned off" in json.loads(_run(t.painter_store_download(ASSET, "q1", ctx=yes)))["error"]
+    assert "store.download" not in [c[0] for c in calls]
+
+
+def test_no_other_route_reaches_store_download(monkeypatch):
+    from substance_painter_mcp import bridge
+    from substance_painter_mcp.bridge import (
+        BridgeError,
+        PainterBridge,
+        check_store_gate,
+        grant_store_download,
+    )
+
+    bridge._PERMITS.clear()
+    b = PainterBridge(port=1)  # nothing listens: the gate refuses before any connection
+    for op, params in (("store.download", {"asset_id": ASSET, "quote": "q1", "allow_spend": True}),
+                       ("bridge.batch", {"calls": [{"op": "store.download", "params": {}}]}),
+                       ("bridge.batch", {"calls": [{"op": "bridge.batch", "params": {
+                           "calls": [{"op": "store.download"}]}}]}),
+                       ("jobs.start", {"kind": "op", "op": " Store.Download ", "params": {}})):
+        with pytest.raises(BridgeError) as e:
+            b.call(op, params)
+        assert e.value.kind == "store_gate"
+    # a permit is for one item, one time, and the cost the person approved
+    grant_store_download(ASSET, "q1", allow_spend=False, by="test")
+    with pytest.raises(BridgeError):
+        check_store_gate("store.download", {"asset_id": ASSET, "quote": "q1", "allow_spend": True})
+    grant_store_download(ASSET, "q1", allow_spend=False, by="test")
+    with pytest.raises(BridgeError):
+        check_store_gate("store.download", {"asset_id": ASSET, "quote": "other"})
+    check_store_gate("store.download", {"asset_id": ASSET.upper(), "quote": "q1"})
+    with pytest.raises(BridgeError):
+        check_store_gate("store.download", {"asset_id": ASSET, "quote": "q1"})  # used up
+    grant_store_download(ASSET, "q1", allow_spend=False, by="test")
+    bridge._PERMITS[(ASSET, "q1")]["until"] -= bridge.PERMIT_TTL_S + 1
+    with pytest.raises(BridgeError):
+        check_store_gate("store.download", {"asset_id": ASSET, "quote": "q1"})  # expired
+    check_store_gate("layers.tree", {})
+
+
+def test_painter_side_floor(store, monkeypatch):
+    registry, _storeops, page, clicks = store
+    from substance_painter_mcp_bridge.registry import OpError
+
+    q = registry.dispatch("store.asset", {"asset_id": ASSET, "picture": False})["quote"]
+    monkeypatch.setenv("SP_MCP_BRIDGE_STORE_DOWNLOADS", "off")
+    with pytest.raises(OpError) as e:
+        registry.dispatch("store.download", {"asset_id": ASSET, "quote": q, "method": "js"})
+    assert e.value.kind == "store_disabled"
+    monkeypatch.delenv("SP_MCP_BRIDGE_STORE_DOWNLOADS")
+    page["asset"] = PAGE_PAID
+    q = registry.dispatch("store.asset", {"asset_id": ASSET, "picture": False})["quote"]
+    monkeypatch.setenv("SP_MCP_BRIDGE_STORE_SPEND", "never")
+    with pytest.raises(OpError) as e:
+        registry.dispatch("store.download", {"asset_id": ASSET, "quote": q, "method": "js", "allow_spend": True})
+    assert e.value.kind == "store_disabled" and not clicks
 
 
 def test_store_ops_reject_unknown_parameters():

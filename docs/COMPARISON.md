@@ -57,7 +57,7 @@ masks from a description; they hand the model Painter's raw calls.
 | Download, verify and stage materials with Painter closed | ✓ offline | ✗ | ✗ |
 | Apply a downloaded material as a fill (bitmaps or .sbsar), per texture set, tiled to the model's size | ✓ live (.sbsar from the store); bitmaps offline | ✗ | ✗ |
 | Search Painter's built-in Substance 3D Assets store and download with your OK per item | ✓ live (search, item reading, and one approved download that Painter put on its shelf) | ✗ | ✗ |
-| Spend Adobe credits on an asset | ~ only through Painter's own window, only when the item shows the cost and you explicitly agree to it (never seen on a plan with unmetered access) | ✗ | ✗ |
+| Spend Adobe credits on an asset | ~ only through Painter's own window, and only after you accept the shown cost in the client's confirmation prompt; the model cannot approve it, and `PAINTER_MCP_STORE_SPEND=never` / `SP_MCP_BRIDGE_STORE_SPEND=never` turn it off (never seen on a plan with unmetered access) | ✗ | ✗ |
 
 ## What we have that nobody else does
 

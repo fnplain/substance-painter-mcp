@@ -12,6 +12,7 @@ import json
 import os
 import socket
 import threading
+import time
 from typing import Any
 
 DEFAULT_HOST = os.environ.get("SP_MCP_BRIDGE_HOST", "127.0.0.1")
@@ -30,6 +31,62 @@ class BridgeError(RuntimeError):
 
 class NotConnectedError(BridgeError):
     """Painter is not reachable — usually not running, or the plugin is not loaded."""
+
+
+# ---------------------------------------------------------------------------
+# Store download gate
+#
+# Pressing Download in Painter's Substance 3D Assets window can spend the person's Adobe
+# credits, and the person asked to approve every item. So "store.download" reaches Painter
+# only with a one-time permit that painter_store_download creates after the person's answer
+# (see tools_assets). The permit lives in this process: no tool returns or sets it, so the
+# model cannot make one, and painter_call / painter_batch / bridge.batch cannot reach the op.
+# ---------------------------------------------------------------------------
+
+STORE_DOWNLOAD_OP = "store.download"
+PERMIT_TTL_S = 300.0
+_PERMITS: dict[tuple[str, str], dict[str, Any]] = {}
+_PERMIT_LOCK = threading.Lock()
+
+
+def grant_store_download(asset_id: str, quote: str, *, allow_spend: bool, by: str) -> None:
+    """One download of one item, as the person approved it (``by``: how they did)."""
+    with _PERMIT_LOCK:
+        _PERMITS[(str(asset_id).lower(), str(quote))] = {
+            "allow_spend": bool(allow_spend), "by": by, "until": time.monotonic() + PERMIT_TTL_S}
+
+
+def _mentions_store_download(value: Any, depth: int = 0) -> bool:
+    if depth > 50:
+        return True  # too deep to tell: treat as an attempt
+    if isinstance(value, str):
+        # any text naming the op, under any key: batches ("op"), background jobs, ...
+        return value.strip().lower() == STORE_DOWNLOAD_OP
+    if isinstance(value, dict):
+        return any(_mentions_store_download(v, depth + 1) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_mentions_store_download(v, depth + 1) for v in value)
+    return False
+
+
+def check_store_gate(op: str, params: dict[str, Any]) -> None:
+    """Refuse a store download that the person did not approve through painter_store_download."""
+    if op != STORE_DOWNLOAD_OP:
+        if _mentions_store_download(params):
+            raise BridgeError("store.download cannot run inside a batch or through another op; "
+                              "use painter_store_download, which asks the person first.",
+                              kind="store_gate")
+        return
+    key = (str(params.get("asset_id", "")).lower(), str(params.get("quote", "")))
+    with _PERMIT_LOCK:
+        permit = _PERMITS.pop(key, None)
+    if permit is None or permit["until"] < time.monotonic():
+        raise BridgeError("store.download needs the person's approval of this item; use "
+                          "painter_store_download (painter_call cannot start a store download).",
+                          kind="store_gate")
+    if params.get("allow_spend") and not permit["allow_spend"]:
+        raise BridgeError("The person approved this download without a cost; a download that "
+                          "spends credits needs their approval of that cost.", kind="store_gate")
 
 
 class PainterBridge:
@@ -89,6 +146,7 @@ class PainterBridge:
         timeout: float | None = None,
     ) -> Any:
         """Invoke an op and return its result, raising :class:`BridgeError` on failure."""
+        check_store_gate(op, params or {})
         with self._lock:
             try:
                 return self._call_locked(op, params or {}, timeout)

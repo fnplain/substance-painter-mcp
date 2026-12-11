@@ -143,7 +143,7 @@ running with a project open.
 | `painter_surface_paint` | Paint from a description ([docs/SURFACE.md](docs/SURFACE.md)) |
 | `painter_bake`, `painter_export_textures` | Bake and export |
 | `asset_search`, `asset_apply` | Find a material for a described surface (your library, Poly Haven, ambientCG) and put it on the model |
-| `painter_store_search`, `painter_store_item`, `painter_store_download` | Adobe's Substance 3D Assets store inside Painter: search, read an item and its cost, download with your OK |
+| `painter_store_search`, `painter_store_item`, `painter_store_download` | Adobe's Substance 3D Assets store inside Painter: search, read an item and its cost, download only with your own yes in the client's prompt (credits are never spent on the model's say-so) |
 
 ## Tool profiles
 
