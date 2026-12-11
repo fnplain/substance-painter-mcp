@@ -19,7 +19,18 @@ except ModuleNotFoundError:             # mcp 2.x renamed FastMCP to MCPServer
 
 from .bridge import BridgeError, PainterBridge
 
-mcp = FastMCP("substance-painter")
+mcp = FastMCP(
+    "substance-painter",
+    instructions=(
+        "Drives a running Substance 3D Painter: the plugin runs inside it, so Painter must be open. "
+        "Look before changing: painter_project_info / painter_layer_tree / painter_find_layers. "
+        "Build with painter_insert_layer + painter_set_fill + painter_add_effect, wear with "
+        "painter_add_wear, region masks and decals with painter_surface_build / "
+        "painter_surface_paint. Every tool call is one undo step (painter_undo). Check the "
+        "result with painter_screenshot or painter_surface_readback before saying it is done. "
+        "Anything without a tool: painter_list_ops then painter_call."
+    ),
+)
 _bridge = PainterBridge()
 
 
@@ -1722,3 +1733,8 @@ def painter_surface_build(document_json: str | dict[str, Any], group: str = "Cla
 
 # texturing tools beyond plain wrappers (fills, effects, recipes, display, assets, ...)
 from . import tools_pro  # noqa: E402,F401
+
+# optional smaller tool set (PAINTER_MCP_PROFILE=core|texturing)
+from . import profiles as _profiles  # noqa: E402
+
+_profiles.apply(mcp)

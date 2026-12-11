@@ -1829,8 +1829,13 @@ def surface_scene(params: dict[str, Any]) -> dict[str, Any]:
     import substance_painter.textureset as ts
 
     bb = project.get_scene_bounding_box()
-    return {"center": list(bb.center), "radius": bb.radius,
-            "meshes": {s.name(): list(s.all_mesh_names()) for s in ts.all_texture_sets()}}
+    out = {"center": list(bb.center), "radius": bb.radius,
+           "meshes": {s.name(): list(s.all_mesh_names()) for s in ts.all_texture_sets()}}
+    for key in ("minimum", "maximum"):
+        v = _try(lambda k=key: list(getattr(bb, k)))
+        if v is not None:
+            out[key] = v
+    return out
 
 
 # ---------------------------------------------------------------------------

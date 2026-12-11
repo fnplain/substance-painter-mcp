@@ -147,15 +147,33 @@ def facing_effect(direction: Any, amount: float = 0.5, sharpness: float = 0.4) -
             "name": f"facing {direction if isinstance(direction, str) else 'custom'}"}
 
 
-def height_effect(spec: Any) -> dict[str, Any]:
+def height_effect(spec: Any, scene: dict[str, Any] | None = None) -> dict[str, Any]:
     """Position generator along height: {"from": "bottom"|"top", "amount": 0..1,
-    "sharpness": 0..1}. Covers the lower (or upper) ``amount`` of each part's height range."""
+    "sharpness": 0..1}. Covers the lower (or upper) ``amount`` of the model's height.
+
+    Painter's position map is normalised by the scene's bounding sphere,
+    n = (y - centre) / (2 r) + 0.5, so a flat model spans only a sliver of 0..1; the cut is
+    placed in those units from the scene box. Balance is the cut; invert flips the side
+    after the cut (measured: balance 0.3 covered 99.5 % from the top and 0 % inverted)."""
     if isinstance(spec, str):
         spec = {"from": spec}
     side = str(spec.get("from", "bottom")).lower()
     if side not in ("bottom", "top"):
         raise ValueError("height.from: 'bottom' or 'top'")
-    amount = float(np.clip(spec.get("amount", 0.3), 0, 1))
+    a = float(np.clip(spec.get("amount", 0.3), 0, 1))
+    if scene and scene.get("minimum") and scene.get("maximum"):
+        y0, y1 = float(scene["minimum"][1]), float(scene["maximum"][1])
+    elif scene:
+        y0 = float(scene["center"][1]) - float(scene["radius"])
+        y1 = float(scene["center"][1]) + float(scene["radius"])
+    else:
+        y0, y1 = -0.5, 0.5  # no scene: treat 0..1 as the height range
+    cut = y0 + a * (y1 - y0) if side == "bottom" else y1 - a * (y1 - y0)
+    if scene:
+        amount = (cut - float(scene["center"][1])) / (2 * float(scene["radius"])) + 0.5
+    else:
+        amount = cut + 0.5
+    amount = float(np.clip(amount, 0, 1))
     return {
         "kind": "generator", "resource": "mg_position", "name": f"height from {side}",
         "parameters": {
@@ -175,6 +193,10 @@ def _gen_effect(gen: str, knobs: dict[str, Any], extra: dict[str, Any] | None,
     e: dict[str, Any] = {"kind": "generator", "resource": resource,
                          "knobs": {k: {"names": names[k], "value": v} for k, v in knobs.items()
                                    if k in names and v is not None}}
+    if invert and "amount" in e["knobs"]:
+        # an inverted generator's balance runs the other way (measured: AO inverted, balance
+        # 0.2 covered 55 %, 0.8 covered 21 %), so more amount must mean less balance
+        e["knobs"]["amount"]["value"] = round(1.0 - float(e["knobs"]["amount"]["value"]), 4)
     params = dict(extra or {})
     if invert:
         params.setdefault("global_invert", 1)
@@ -246,7 +268,7 @@ def plan(kind: str, options: dict[str, Any] | None = None) -> dict[str, Any]:
             mask.append(_gen_effect("dirt", {"amount": 1.0, "sharpness": 0.3, "breakup": b,
                                               "scale": knobs.get("scale"), "seed": knobs.get("seed")}, None))
     if o.get("height"):
-        mask.append(height_effect(o["height"]))
+        mask.append(height_effect(o["height"], o.get("scene")))
     if o.get("smart_mask"):
         mask.append({"kind": "smart_mask", "resource": o["smart_mask"],
                      "knobs": {k: {"names": SMART_MASK_KNOBS[k], "value": v}
