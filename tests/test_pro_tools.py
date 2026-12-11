@@ -398,3 +398,25 @@ def test_pbr_metal_preset_with_override(P):
     assert out["channels"]["BaseMetalness"] == {"color": 1.0}
     with pytest.raises(P.OpError, match="pbr:iron"):
         P.call("fill.set", uid=uid, material="pbr:unobtainium")
+
+
+def test_recipe_library_save_list_apply(tmp_path, monkeypatch):
+    monkeypatch.setenv("PAINTER_MCP_RECIPES", str(tmp_path))
+    from substance_painter_mcp import tools_pro
+
+    calls = []
+
+    def fake_raw(op, params, timeout=None):
+        calls.append((op, params))
+        return {"recipe": [{"kind": "fill", "name": "Gold"}], "warnings": []}, ""
+
+    monkeypatch.setattr(tools_pro, "_call_raw", fake_raw)
+    monkeypatch.setattr(tools_pro, "_call", lambda op, params, timeout=None: json.dumps({"op": op, **params}))
+    saved = json.loads(tools_pro.painter_stack_recipe("save", uids_json=[5], name="Gold/trim"))
+    assert saved["layers"] == ["Gold"] and calls[0] == ("stack.capture", {"uids": [5]})
+    listed = json.loads(tools_pro.painter_stack_recipe("list"))
+    assert [r["name"] for r in listed["recipes"]] == ["Gold_trim"]
+    applied = json.loads(tools_pro.painter_stack_recipe("apply", recipe_json="Gold_trim", texture_sets_json="*"))
+    assert applied["op"] == "stack.apply" and applied["recipe"]["recipe"][0]["name"] == "Gold"
+    assert "no saved recipe" in tools_pro.painter_stack_recipe("apply", recipe_json="nope")
+    assert json.loads(tools_pro.painter_stack_recipe("delete", name="Gold_trim"))["deleted"]

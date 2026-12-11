@@ -16,6 +16,13 @@ def _err(exc: Exception) -> str:
     return json.dumps({"error": str(exc)})
 
 
+def _names(value: Any, name: str) -> Any:
+    """Texture-set names: "*", a bare name, a JSON list or a list."""
+    if isinstance(value, str) and not value.lstrip().startswith("["):
+        return value.strip() if value.strip() in ("*", "all") else [value.strip()]
+    return _json_arg(value, name)
+
+
 def _put(params: dict[str, Any], key: str, value: Any, json_arg: bool = False) -> None:
     if value is None:
         return
@@ -182,11 +189,30 @@ def painter_inspect_layer(uid: int, deep: bool = False) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _recipe_dir():
+    import os
+    from pathlib import Path
+
+    d = Path(os.environ.get("PAINTER_MCP_RECIPES") or Path.home() / ".substance_painter_mcp" / "recipes")
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _recipe_file(name: str):
+    import re
+
+    safe = re.sub(r"[^A-Za-z0-9 _.-]", "_", name).strip(" .")
+    if not safe:
+        raise ValueError("recipe name is empty")
+    return _recipe_dir() / f"{safe}.json"
+
+
 @mcp.tool()
 def painter_stack_recipe(action: str = "capture", uids_json: str | list[int] | None = None,
                          texture_set: str | None = None, recipe_json: str | list[Any] | dict | None = None,
                          texture_sets_json: str | list[str] | None = None, above: int | None = None,
-                         below: int | None = None, inside: int | None = None) -> str:
+                         below: int | None = None, inside: int | None = None,
+                         name: str | None = None) -> str:
     """A layer stack as an editable JSON RECIPE, and back.
 
     action "capture": layers (uids_json) or a whole texture set's stack as JSON: fills with
@@ -195,10 +221,39 @@ def painter_stack_recipe(action: str = "capture", uids_json: str | list[int] | N
       masks, groups. Read it to understand a look; edit values; apply it elsewhere.
     action "apply": re-create recipe_json (one undo step) on texture_sets_json (names or
       "*" = every texture set: the same look everywhere), or above / below / inside a node.
+      recipe_json may also be the name of a saved recipe.
+    action "save": capture (uids_json / texture_set) and store it under ``name`` in the
+      recipe library (~/.substance_painter_mcp/recipes, or $PAINTER_MCP_RECIPES): a look
+      library that outlives projects. "list": the saved recipes. "delete": remove ``name``.
       Recipes also work across projects. Paint strokes cannot be read by Painter's API, so
       paint layers come back empty (reported in warnings).
     """
     try:
+        if action == "list":
+            items = []
+            for f in sorted(_recipe_dir().glob("*.json")):
+                data = json.loads(f.read_text(encoding="utf-8"))
+                items.append({"name": f.stem, "layers": [r.get("name") for r in data.get("recipe", [])],
+                              "warnings": data.get("warnings") or []})
+            return json.dumps({"folder": str(_recipe_dir()), "recipes": items}, indent=2)
+        if action == "delete":
+            f = _recipe_file(name or "")
+            existed = f.exists()
+            if existed:
+                f.unlink()
+            return json.dumps({"deleted": existed, "name": name})
+        if action == "save":
+            if not name:
+                return _err(ValueError("save needs a name"))
+            got, err = _call_raw("stack.capture", {"uids": [int(u) for u in (
+                _json_arg(uids_json, "uids_json") or [])]} if uids_json else (
+                {"texture_set": texture_set} if texture_set else {}), timeout=120)
+            if got is None:
+                return err
+            f = _recipe_file(name)
+            f.write_text(json.dumps(got, indent=1), encoding="utf-8")
+            return json.dumps({"saved": str(f), "layers": [r.get("name") for r in got["recipe"]],
+                               "warnings": got.get("warnings")}, indent=2)
         if action == "capture":
             params: dict[str, Any] = {}
             uids = _json_arg(uids_json, "uids_json")
@@ -208,8 +263,13 @@ def painter_stack_recipe(action: str = "capture", uids_json: str | list[int] | N
                 params["texture_set"] = texture_set
             return _call("stack.capture", params, timeout=120)
         if action == "apply":
+            if isinstance(recipe_json, str) and not recipe_json.lstrip().startswith(("[", "{")):
+                f = _recipe_file(recipe_json)
+                if not f.exists():
+                    return _err(ValueError(f"no saved recipe {recipe_json!r} (action list shows them)"))
+                recipe_json = json.loads(f.read_text(encoding="utf-8"))
             params = {"recipe": _json_arg(recipe_json, "recipe_json")}
-            sets = _json_arg(texture_sets_json, "texture_sets_json")
+            sets = _names(texture_sets_json, "texture_sets_json")
             if sets:
                 params["texture_sets"] = sets
             for k, v in (("above", above), ("below", below), ("inside", inside)):
@@ -218,7 +278,7 @@ def painter_stack_recipe(action: str = "capture", uids_json: str | list[int] | N
             return _call("stack.apply", params, timeout=600)
     except ValueError as exc:
         return _err(exc)
-    return _err(ValueError("action: capture or apply"))
+    return _err(ValueError("action: capture, apply, save, list, delete"))
 
 
 # ---------------------------------------------------------------------------
@@ -435,7 +495,7 @@ def painter_bake_sets(texture_sets_json: str | list[str] = "*", link_from: str |
     link_maps_json e.g. ["AO", "Curvature"] those bakers' settings too). Run
     painter_bake_preflight first. Returns each set's status and time."""
     try:
-        sets = _json_arg(texture_sets_json, "texture_sets_json") if texture_sets_json != "*" else "*"
+        sets = _names(texture_sets_json, "texture_sets_json")
         maps = _json_arg(link_maps_json, "link_maps_json")
     except ValueError as exc:
         return _err(exc)
