@@ -36,7 +36,7 @@ masks from a description; they hand the model Painter's raw calls.
 | One undo step per call, undo / redo, batch with dry run and rollback | ✓ live | ✓ | ~ (vvvssfffg) |
 | Engine export profiles with file check | ✓ live | ✓ | ✓ |
 | Export every texture set in one call: metal-rough and spec-gloss profiles, any Painter preset by name, or your own maps; size, format, bit depth, padding, dilation, UDIM tiles, dry run | ✓ live (profiles, a Painter preset, EXR 32-bit, dry run, as a background job) | ✓ (one tool per setting) | ~ |
-| Save your own export preset into Painter (a real `.spexp` on the shelf, read back to verify) | ~ offline only (format decoded from Painter-written presets) | ✓ claimed ("tries known signatures") | ✗ |
+| Save your own export preset into Painter (a real `.spexp` on the shelf, read back to verify) | ✓ live (saved, read back by Painter, exported with; opt-in calibration found the remaining ids) | ✓ claimed ("tries known signatures") | ✗ |
 | Mesh export to FBX, OBJ, glTF, USD (also DAE, PLY; GLB packed here, with textures wired into glTF / GLB materials) | ✓ live (FBX, USD, glTF and GLB with textures; OBJ, DAE, PLY offline) | ✓ OBJ / FBX / glTF / USD | ? |
 | Project settings at creation and on mesh reload (auto-unwrap, normal format, tangent space, UDIM, USD / glTF options) | ~ offline only | ~ (create project, settings not listed) | ~ |
 | Baking, bake preflight | ✓ live | ✓ | ✓ |
@@ -112,14 +112,13 @@ masks from a description; they hand the model Painter's raw calls.
   API answers; the API shapes were checked live in a browser.
 
 * Bake queue, bake linking across sets, mesh reload.
-* Saving export presets and project settings at creation and reload. Painter 12.2's API was
-  read for every call they make, but they have only run against the fake Painter so far.
-  Export (`painter_export`, including as a background job) and mesh export were checked live.
-  Saving a `.spexp` is the riskiest part. A first live run of the old calibration fed
-  Painter 12.2 about 110 test presets in one call, including values Painter never writes,
-  and crashed it. Saving now writes only values seen in Painter-written presets, and Painter
-  reads each file in the session before it reaches a shelf. Calibration is opt-in, one
-  journalled probe per call. This version has not run live yet.
+* Project settings at creation and reload. Painter 12.2's API was read for every call they
+  make, but they have only run against the fake Painter so far. Export (including as a
+  background job), mesh export and saving presets were checked live. A first live run of
+  the old preset calibration fed Painter 12.2 about 110 test presets in one call, including
+  values Painter never writes, and crashed it. The current one only writes values seen in
+  Painter-written presets, one journalled probe per call. It ran live through all 37 probes
+  without a crash.
 * Offline previews of edge wear and dirt only approximate Painter's generators; use
   `painter_surface_build` and a read-back for the exact result.
 * Lines traced automatically from a reference are topologically clean but only as accurate
