@@ -14,6 +14,11 @@ newline of its own.
 A line that is not a JSON object closes the connection (see ``framing.py``): a web
 page can reach this loopback port with an HTTP request, and its body must never be
 read as a request.
+
+Every connection gets its own ``policy.Session``: it starts at the plugin's base policy
+(``SP_MCP_BRIDGE_EXEC`` / ``_READ_ROOTS`` / ``_WRITE_ROOTS``) and the client can only tighten
+it (``bridge.restrict``). Each request runs under its connection's session, and the guard
+in ``registry.dispatch`` checks exec mode and file paths against it.
 """
 
 from __future__ import annotations
@@ -26,7 +31,12 @@ from typing import Any
 import substance_painter.logging as splog
 from PySide6 import QtCore, QtNetwork
 
-from . import ops  # noqa: F401  (import registers the ops)
+from . import (
+    ops,  # noqa: F401  (import registers the ops)
+    policy,
+    registry,
+    sinks,
+)
 from .framing import FramingError, parse_request
 from .registry import OpError, dispatch, op_names
 
@@ -59,6 +69,7 @@ class BridgeServer(QtCore.QObject):
         self._server = QtNetwork.QTcpServer(self)
         self._server.newConnection.connect(self._on_new_connection)
         self._buffers: dict[QtNetwork.QTcpSocket, bytearray] = {}
+        self._sessions: dict[QtNetwork.QTcpSocket, policy.Session] = {}
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -76,6 +87,7 @@ class BridgeServer(QtCore.QObject):
             socket.disconnectFromHost()
             socket.deleteLater()
         self._buffers.clear()
+        self._sessions.clear()
         if self._server.isListening():
             self._server.close()
         _log("stopped")
@@ -86,12 +98,14 @@ class BridgeServer(QtCore.QObject):
         while self._server.hasPendingConnections():
             socket = self._server.nextPendingConnection()
             self._buffers[socket] = bytearray()
+            self._sessions[socket] = policy.Session(policy.base())
             socket.readyRead.connect(lambda s=socket: self._on_ready_read(s))
             socket.disconnected.connect(lambda s=socket: self._on_disconnected(s))
             _log("client connected")
 
     def _on_disconnected(self, socket: QtNetwork.QTcpSocket) -> None:
         self._buffers.pop(socket, None)
+        self._sessions.pop(socket, None)
         socket.deleteLater()
         _log("client disconnected")
 
@@ -138,7 +152,9 @@ class BridgeServer(QtCore.QObject):
             if not isinstance(params, dict):
                 raise OpError("Request field 'params' must be an object", kind="bad_request")
 
-            result = dispatch(name, params)
+            session = self._sessions.get(socket) or policy.Session(policy.base())
+            with policy.active(session):
+                result = dispatch(name, params)
             self._send(socket, {"id": request_id, "ok": True, "result": result})
 
         except OpError as exc:
@@ -189,12 +205,58 @@ class BridgeServer(QtCore.QObject):
 # -- Painter plugin entry points -------------------------------------------
 
 
+def _project_dir() -> str | None:
+    """The open project's folder, for the "<project>" allowlist token."""
+    try:
+        import substance_painter.project as project
+
+        if project.is_open():
+            path = project.file_path()
+            if path:
+                return os.path.dirname(os.path.abspath(path))
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _guard(op_name: str, params: dict[str, Any]) -> None:
+    # the "<project>" folder comes from policy.project_dir_lookup (_project_dir), only when a
+    # root uses it
+    policy.guard(op_name, params, policy.effective())
+
+
+def configure_policy(env=None) -> policy.Policy:
+    """Base policy from Painter's environment; a bad setting fails closed (exec off)."""
+    env = os.environ if env is None else env
+    try:
+        base = policy.from_env(env, "SP_MCP_BRIDGE_", default_exec="full")
+    except policy.PolicyError as exc:
+        _log_error(f"{exc}; python.exec is turned off until it is fixed")
+        try:
+            base = policy.from_env({k: v for k, v in env.items() if not k.endswith("EXEC")},
+                                   "SP_MCP_BRIDGE_", default_exec="off")
+        except policy.PolicyError:
+            base = policy.Policy("off")
+    policy.set_base(base)
+    policy.project_dir_lookup = _project_dir
+    registry.set_guard(_guard)
+    try:
+        sinks.install()
+    except Exception as exc:  # noqa: BLE001 - the op-level guard still applies
+        _log_error(f"could not install the file checks on Painter's API: {exc}")
+    skipped = sinks.skipped()
+    _log(f"policy: {base.summary()}; file checks on {len(sinks.installed())} Painter functions"
+         + (f" (not available: {', '.join(skipped)})" if skipped else ""))
+    return base
+
+
 def start_plugin() -> None:
     """Called by Painter when the plugin is loaded or reloaded."""
     global _server
     if _server is not None:
         close_plugin()
 
+    configure_policy()
     host = os.environ.get("SP_MCP_BRIDGE_HOST", DEFAULT_HOST)
     port = int(os.environ.get("SP_MCP_BRIDGE_PORT", DEFAULT_PORT))
 
@@ -212,6 +274,7 @@ def close_plugin() -> None:
     """Called by Painter when the plugin is unloaded or reloaded."""
     global _server
     ops.disconnect_events()
+    sinks.uninstall()
     if _server is None:
         return
     _server.stop()

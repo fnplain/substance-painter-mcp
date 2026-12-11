@@ -6,7 +6,8 @@ Saves a Painter restart during development. Reinstall the plugin files first
 
 The reload is scheduled on a Qt timer rather than run inline: reloading tears
 down the very TCP server that is handling this request, so it has to happen
-after the response has been sent.
+after the response has been sent. Plugins that have ``bridge.reload`` do this
+themselves, so it works with python.exec turned off.
 """
 
 from __future__ import annotations
@@ -35,12 +36,16 @@ result = "scheduled"
 def main() -> int:
     bridge = PainterBridge()
     try:
-        before = len(bridge.call("bridge.ping", timeout=10)["ops"])
+        ping = bridge.call("bridge.ping", timeout=10)
     except BridgeError as exc:
         print(f"Bridge not reachable: {exc}")
         return 1
+    before = len(ping["ops"])
 
-    bridge.call("python.exec", {"code": RELOAD_SNIPPET})
+    if "reload" in (ping.get("features") or []):
+        bridge.call("bridge.reload")  # works whatever the plugin's exec mode
+    else:  # a plugin from before bridge.reload
+        bridge.call("python.exec", {"code": RELOAD_SNIPPET})
     bridge.close()
     print(f"Reload scheduled (was {before} ops). Waiting for the bridge to come back...")
 

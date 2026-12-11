@@ -8,6 +8,7 @@ sys.modules and returns the bridge package with every op registered.
 """
 from __future__ import annotations
 
+import copy
 import dataclasses
 import enum
 import importlib
@@ -93,6 +94,12 @@ def build() -> dict[str, types.ModuleType]:
         def is_color(self):
             return self._f.name.startswith(("sRGB", "RGB"))
 
+        def bit_depth(self):
+            return 16 if "16" in self._f.name else 8
+
+        def label(self):
+            return self._t.name
+
     class Stack:
         def __init__(self, tset, channels):
             self.tset = tset
@@ -110,6 +117,9 @@ def build() -> dict[str, types.ModuleType]:
 
         def material(self):
             return self.tset
+
+        def name(self):
+            return ""  # the single default stack of a texture set has no name
 
     class TextureSet:
         def __init__(self, name, channels, meshes, tiles=()):
@@ -138,6 +148,9 @@ def build() -> dict[str, types.ModuleType]:
 
         def has_uv_tiles(self):
             return bool(self.tiles)
+
+        def all_uv_tiles(self):
+            return list(self.tiles)
 
         def uv_tile(self, u, v):
             t = UVTile(u, v)
@@ -218,6 +231,10 @@ def build() -> dict[str, types.ModuleType]:
 
         def usages(self):
             return [self.usage]
+
+        def set_custom_preview(self, preview_image_file_path):
+            STATE.setdefault("file_calls", []).append(
+                ("resource.Resource.set_custom_preview", (self, preview_image_file_path), {}))
 
         def type(self):
             return types.SimpleNamespace(name="SMART_MATERIAL" if self.usage == rs.Usage.SMART_MATERIAL
@@ -950,9 +967,15 @@ def build() -> dict[str, types.ModuleType]:
         def __enter__(self):
             STATE["scope_depth"] += 1
             STATE["history"].append(self.name)
+            undo = STATE.get("undo")  # opt-in history model, see install_undo()
+            if undo is not None and STATE["scope_depth"] == 1:
+                undo.begin(self.name)
 
         def __exit__(self, *exc):
             STATE["scope_depth"] -= 1
+            undo = STATE.get("undo")
+            if undo is not None and STATE["scope_depth"] == 0:
+                undo.end()
 
     ls.ScopedModification = ScopedModification
     for name in ("create_smart_material", "create_smart_mask"):
@@ -971,6 +994,9 @@ def build() -> dict[str, types.ModuleType]:
     pj.is_in_edition_state = lambda: True
     pj.execute_when_not_busy = lambda fn: fn()
     pj.name = lambda: "fake"
+    pj.file_path = lambda: STATE.get("file_path")  # None: never saved
+    pj.needs_saving = lambda: bool(STATE.get("needs_saving"))
+    pj.last_imported_mesh_path = lambda: STATE.get("mesh_path")
 
     class Metadata:
         store: dict = {}
@@ -989,6 +1015,19 @@ def build() -> dict[str, types.ModuleType]:
 
     pj.Metadata = Metadata
     pj.save_as_copy = lambda path, mode=None: Path(path).write_text("spp")
+
+    def _recorded(name, result=None):
+        """A Painter function that touches files: records its call in STATE["file_calls"]."""
+        def fn(*args, **kwargs):
+            STATE.setdefault("file_calls", []).append((name, args, kwargs))
+            return result
+        fn.__name__ = name.rsplit(".", 1)[-1]
+        return fn
+
+    pj.open = _recorded("project.open")
+    pj.create = _recorded("project.create")
+    pj.save_as = _recorded("project.save_as")
+    pj.save_as_template = _recorded("project.save_as_template")
     pj.MeshReloadingSettings = lambda **kw: kw
 
     def reload_mesh(path, settings, cb):
@@ -1017,9 +1056,35 @@ def build() -> dict[str, types.ModuleType]:
         return types.SimpleNamespace(status="Success", message="")
 
     ex.export_mesh = export_mesh
+    ex.export_project_textures = _recorded(
+        "export.export_project_textures",
+        types.SimpleNamespace(status="Success", message="", textures={}))
 
     bk = mod("baking")
     bk.MeshMapUsage = ts.MeshMapUsage
+
+    class BakingParameters:
+        """Common parameters and enabled bakers of one texture set (what baking.preflight reads)."""
+
+        def __init__(self, tset):
+            self.tset = tset
+
+        @staticmethod
+        def from_texture_set(tset):
+            return BakingParameters(tset)
+
+        def common(self):
+            return {"HipolyMesh": Property("HipolyMesh", "", "High Definition Meshes", "Text"),
+                    "LowAsHigh": Property("LowAsHigh", True, "Use Low Poly Mesh as High Poly Mesh",
+                                          "Checkbox"),
+                    "OutputSize": Property("OutputSize", (11, 11), "Output Size", "SizeSlider")}
+
+        def get_enabled_bakers(self):
+            return [ts.MeshMapUsage.AO, ts.MeshMapUsage.Curvature]
+
+        set = staticmethod(_recorded("baking.BakingParameters.set"))
+
+    bk.BakingParameters = BakingParameters
     ev = mod("event")
     ev.DISPATCHER = types.SimpleNamespace(connect_strong=lambda cls, cb: None, connect=lambda cls, cb: None)
     for name in ("BakingProcessEnded", "BakingProcessProgress", "BakingProcessAboutToStart", "TextureStateEvent",
@@ -1028,6 +1093,7 @@ def build() -> dict[str, types.ModuleType]:
     app = mod("application")
     app.engine_computations_status = lambda: True
     app.version = lambda: "12.2.0"
+    app.version_info = lambda: (12, 2, 0)
     mod("ui")
     lg = mod("logging")
     lg.info = lg.warning = lg.error = lambda *a: None
@@ -1062,7 +1128,7 @@ def reset(sets=None) -> dict[str, Any]:
     ts = mods["substance_painter.textureset"]
     rs = mods["substance_painter.resource"]
     STATE.update({"nodes": {}, "log": [], "history": [], "scope_depth": 0, "selected": [], "display": {},
-                  "project_resources": [],
+                  "project_resources": [], "undo": None, "needs_saving": False,
                   "substance_params": {"Metal Edge Wear": {"Level": (0.5, "Wear Level"),
                                                            "Seed": (3, "Random Seed"),
                                                            "Mode": (1, "Mode", {"Soft": 0, "Hard": 1})},
@@ -1085,6 +1151,136 @@ def reset(sets=None) -> dict[str, Any]:
         ("Iron Raw", U.BASE_MATERIAL), ("Copper", U.BASE_MATERIAL), ("Dirt Mask", U.SMART_MASK), ("Studio White Soft", U.ENVIRONMENT))]
     STATE["shelf"].insert(0, rs.Resource(rs.ResourceID("user", "Copper"), U.SMART_MATERIAL))
     return STATE
+
+
+# ---------------------------------------------------------------------------
+# history (opt-in): a stand-in for the QUndoStack behind Painter's History panel
+# ---------------------------------------------------------------------------
+
+#: the parts of STATE an undo puts back (one deep copy, so references between them stay intact)
+_UNDOABLE = ("sets", "nodes", "active", "selected")
+
+
+def _capture() -> dict[str, Any]:
+    return copy.deepcopy({k: STATE[k] for k in _UNDOABLE})
+
+
+def _restore(snapshot: dict[str, Any]) -> None:
+    STATE.update(copy.deepcopy(snapshot))  # copied again: an entry can be undone and redone again
+
+
+class UndoStack:
+    """The QUndoStack calls the bridge makes: index, count, canUndo, canRedo, undo, redo,
+    undoText, redoText, text.
+
+    Each outermost ``ScopedModification`` block is one entry holding the layer stacks before
+    and after it; undo and redo put those back (node objects are replaced by copies, uids are
+    kept). Edits made outside a block are not recorded. Like Painter, an edit marks the project
+    as needing saving and an undo does not clear that.
+
+    ``mode``: "working"; "noop" (undo and redo do nothing at all); "index_only" (the cursor
+    moves but the edits stay, as if the history and the layer stacks had come apart)."""
+
+    def __init__(self, mode: str = "working"):
+        if mode not in ("working", "noop", "index_only"):
+            raise ValueError(mode)
+        self.mode = mode
+        self.entries: list[dict[str, Any]] = []
+        self.idx = 0
+        self._open: dict[str, Any] | None = None
+
+    # recording, called by the fake ScopedModification
+    def begin(self, text: str) -> None:
+        self._open = {"text": text, "before": _capture()}
+
+    def end(self) -> None:
+        entry, self._open = self._open, None
+        if entry is None:
+            return
+        entry["after"] = _capture()
+        del self.entries[self.idx:]  # like QUndoStack.push: the redo tail is discarded
+        self.entries.append(entry)
+        self.idx += 1
+        STATE["needs_saving"] = True
+
+    # the QUndoStack API
+    def index(self) -> int:
+        return self.idx
+
+    def count(self) -> int:
+        return len(self.entries)
+
+    def canUndo(self) -> bool:  # noqa: N802 - Qt's name
+        return self.idx > 0
+
+    def canRedo(self) -> bool:  # noqa: N802
+        return self.idx < len(self.entries)
+
+    def text(self, i: int) -> str:
+        return self.entries[i]["text"] if 0 <= i < len(self.entries) else ""
+
+    def undoText(self) -> str:  # noqa: N802
+        return self.text(self.idx - 1) if self.canUndo() else ""
+
+    def redoText(self) -> str:  # noqa: N802
+        return self.text(self.idx) if self.canRedo() else ""
+
+    def undo(self) -> None:
+        if not self.canUndo() or self.mode == "noop":
+            return
+        self.idx -= 1
+        if self.mode == "working":
+            _restore(self.entries[self.idx]["before"])
+
+    def redo(self) -> None:
+        if not self.canRedo() or self.mode == "noop":
+            return
+        if self.mode == "working":
+            _restore(self.entries[self.idx]["after"])
+        self.idx += 1
+
+
+def install_undo(mode: str = "working") -> UndoStack:
+    """Start recording history. The bridge reaches the stack through ``ops._undo_stack``, which
+    the fake cannot provide (no main window): monkeypatch it to return this object."""
+    STATE["undo"] = UndoStack(mode)
+    return STATE["undo"]
+
+
+def _fp(v: Any) -> Any:
+    if isinstance(v, (list, tuple)):
+        return [_fp(x) for x in v]
+    if isinstance(v, (set, frozenset)):
+        return sorted((_fp(x) for x in v), key=repr)
+    if isinstance(v, dict):
+        return {repr(_fp(k)): _fp(x) for k, x in v.items()}
+    if isinstance(v, enum.Enum):
+        return f"{type(v).__name__}.{v.name}"
+    uid = getattr(v, "uid", None)
+    if callable(uid) and hasattr(v, "_uid"):
+        return ("node", v.uid())  # a reference to another node, not walked
+    if dataclasses.is_dataclass(v):
+        return repr(v)
+    if hasattr(v, "__dict__") and not isinstance(v, type):
+        return (type(v).__name__, {k: _fp(x) for k, x in sorted(vars(v).items())})
+    return v
+
+
+def fingerprint() -> dict[str, Any]:
+    """Everything the fake keeps about the layer stacks (order, every node's state and sources),
+    by value, for exact before / after comparisons that survive an undo replacing the objects."""
+    out: dict[str, Any] = {
+        "stacks": {t.name(): [n.uid() for n in t.stack.roots] for t in STATE["sets"]},
+        "selected": list(STATE["selected"]),
+    }
+    for uid, n in sorted(STATE["nodes"].items()):
+        entry = {k: _fp(x) for k, x in sorted(vars(n).items())
+                 if k not in ("_stack", "container", "parent")}
+        entry["parent"] = n.parent.uid() if n.parent is not None else None
+        entry["position"] = next((i for i, x in enumerate(n.container) if x is n), None)
+        entry["texture_set"] = n._stack.tset.name()
+        out[str(uid)] = entry
+    return out
 
 
 def install():

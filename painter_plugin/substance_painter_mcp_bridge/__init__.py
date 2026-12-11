@@ -35,14 +35,20 @@ def reload_plugin() -> None:
     """
     import sys
 
-    from . import framing, marshal, ops, registry, server
+    from . import framing, marshal, ops, policy, registry, server, sinks
 
     # ops imports stackops / projectops at its end; they import helpers from ops. Reload ops
     # first so a first upgrade (no stackops loaded yet) imports them fresh from the new ops,
     # then reload them if they were already loaded (registry.op replaces a re-registered op
-    # from the same function, so this is safe either way).
-    had = {name: sys.modules.get(f"{__name__}.{name}") for name in ("stackops", "projectops", "wearops", "storeops")}
-    for module in (registry, marshal, framing, ops):
+    # from the same function, so this is safe either way). policy and sandbox go before ops,
+    # so python.exec and the guard use the new rules; sinks (checks on Painter's own file
+    # functions) right after policy; selftest registers ops, so it goes after.
+    sandbox = sys.modules.get(f"{__name__}.sandbox")
+    had = {name: sys.modules.get(f"{__name__}.{name}")
+           for name in ("stackops", "projectops", "wearops", "storeops", "selftest")}
+    first = [registry, marshal, framing, policy, sinks]
+    first += [sandbox] if sandbox is not None else []
+    for module in (*first, ops):
         importlib.reload(module)
     for module in had.values():
         if module is not None:
