@@ -1295,45 +1295,35 @@ def textureset_list(params: dict[str, Any]) -> dict[str, Any]:
 
 @op("textureset.set_channel")
 def textureset_set_channel(params: dict[str, Any]) -> dict[str, Any]:
-    """Add, change or remove a channel (Painter 12 names what it creates by its own scheme:
-    asking for Emissive creates EmissionColor). ``channel``: BaseColor, Height, Roughness, Metallic,
-    Normal, Opacity, Emissive, AO, User0.. ; ``format``: sRGB8, L8, RGB8, L16, RGB16, L16F,
-    RGB16F, L32F, RGB32F (required to add or change); ``remove``: true to delete the channel."""
-    _require_project()
-    stack = _stack(params.get("texture_set"), params.get("stack_name"))
-    ch_type = _enum_member(textureset.ChannelType, require(params, "channel"), "channel type")
-    has = bool(_try(lambda: stack.has_channel(ch_type)))
+    """Add, change or remove a channel of one texture set (Painter 12 names what it creates by
+    its own scheme: asking for Emissive creates EmissionColor). ``channel``: BaseColor, Height,
+    Roughness, Metallic, Normal, Opacity, Emissive, AO, User0.. ; ``format``: sRGB8, L8, RGB8,
+    L16, RGB16, L16F, RGB16F, L32F, RGB32F (required to add or change); ``remove``: true to
+    delete the channel. ``channels.set`` does the same on several sets, with a dry run."""
+    from .setops import channels_set
+
+    one = {k: params[k] for k in ("channel", "format", "remove", "label", "texture_set", "stack_name")
+           if k in params}
+    row = channels_set(one)["texture_sets"][0]
     if params.get("remove"):
-        if not has:
-            return {"removed": False, "note": "the texture set has no such channel"}
-        stack.remove_channel(ch_type)
-        return {"removed": True, "channels": _channel_info(stack)}
-    fmt = _enum_member(textureset.ChannelFormat, require(params, "format"), "channel format")
-    label = params.get("label")
-    if has:
-        stack.edit_channel(ch_type, fmt, label)
-    else:
-        stack.add_channel(ch_type, fmt, label)
-    return {"added": not has, "edited": has, "channels": _channel_info(stack)}
+        if not row.get("removed"):
+            return {"removed": False, "note": row.get("note", "the texture set has no such channel")}
+        return {"removed": True, "channels": row["channels"]}
+    return {"added": row["added"], "edited": row["edited"], "channels": row["channels"]}
 
 
 @op("textureset.set_resolution")
 def textureset_set_resolution(params: dict[str, Any]) -> dict[str, Any]:
-    """Set a texture set's resolution (powers of two, 128 to 8192; non-square as [w, h])."""
-    _require_project()
-    ts = _texture_set(params.get("texture_set"))
-    size = require(params, "size")
-    w, h = (size if isinstance(size, (list, tuple)) else (size, size))
-    for v in (w, h):
-        if int(v) not in (128, 256, 512, 1024, 2048, 4096, 8192):
-            raise OpError(f"Resolution {v} is not a power of two between 128 and 8192.", kind="bad_params")
-    cur = _try(ts.get_resolution)
-    if cur is not None and (cur.width, cur.height) == (int(w), int(h)):
-        # setting the same size still adds a history entry in Painter: skip it
-        return {"texture_set": str(_try(ts.name) or ts), "resolution": [cur.width, cur.height], "unchanged": True}
-    ts.set_resolution(textureset.Resolution(int(w), int(h)))
-    res = ts.get_resolution()
-    return {"texture_set": str(_try(ts.name) or ts), "resolution": [res.width, res.height]}
+    """Set a texture set's resolution (powers of two, 128 to 8192; non-square as [w, h]).
+    ``textureset.resolution`` does several sets at once, or scales them."""
+    from .setops import textureset_resolution
+
+    row = textureset_resolution({"texture_set": params.get("texture_set"),
+                                 "size": require(params, "size")})["texture_sets"][0]
+    out = {"texture_set": row["texture_set"], "resolution": row["after"]}
+    if row["unchanged"]:
+        out["unchanged"] = True
+    return out
 
 
 @op("project.audit")
@@ -1844,12 +1834,14 @@ def surface_scene(params: dict[str, Any]) -> dict[str, Any]:
 # refuse parameters an op does not read (worked out from this file's source)
 # ---------------------------------------------------------------------------
 from . import projectops, stackops, storeops, wearops  # noqa: E402,F401  (import registers their ops)
+from . import setops  # noqa: E402,F401  (channels, bake queue, texture sets)
 
 try:
     from . import paramcheck, registry
 
     _known: dict = {}
-    for _mod in (__file__, stackops.__file__, projectops.__file__, wearops.__file__, storeops.__file__):
+    for _mod in (__file__, stackops.__file__, projectops.__file__, wearops.__file__, storeops.__file__,
+                 setops.__file__):
         with open(_mod, encoding="utf-8") as _fh:
             _known.update(paramcheck.known_params(_fh.read()))
     registry.set_known_params(_known)

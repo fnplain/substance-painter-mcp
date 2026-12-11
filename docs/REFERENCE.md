@@ -252,7 +252,7 @@ The bridge binds to loopback only. It executes arbitrary Python inside Painter b
 | `painter_project_info` / `painter_create_project` / `painter_open_project` / `painter_save_project` | Project lifecycle |
 | `painter_search_resources` | Find smart materials, generators, masks, export presets |
 | `painter_get_baking_parameters` / `painter_set_baking_parameters` | Inspect and set bake settings, including high-poly path and cage distance |
-| `painter_bake` / `painter_baking_status` | Bake mesh maps (async, with optional wait) |
+| `painter_bake` / `painter_baking_status` | Bake mesh maps (async, with optional wait); status of the bake and the bake queue, cancel |
 | `painter_layer_tree` | Read the layer stack; every node has a `uid` |
 | `painter_insert_smart_material` | Instantiate a shelf smart material |
 | `painter_insert_layer` / `painter_insert_generator` / `painter_add_mask` | Build stacks (fill set up in the same step, instance layers) |
@@ -264,7 +264,8 @@ The bridge binds to loopback only. It executes arbitrary Python inside Painter b
 | `painter_export_engine` | Packed export for Unreal, Unity URP / HDRP, Godot or glTF, with the written files verified |
 | `painter_batch` | Several ops in one round trip, one undo step, one texture recompute; all or nothing, with a dry run that reports what would change |
 | `painter_bake_preflight` | Catch bake settings and UV problems that waste a bake |
-| `painter_texture_sets` / `painter_set_channel` / `painter_set_resolution` | Inspect and change texture sets and channels |
+| `painter_texture_sets` / `painter_set_channel` / `painter_set_resolution` | Inspect texture sets; add, change or remove a channel and set the resolution on one set, several or all (`"*"`), resolution also by scale; a dry run names the layers a channel removal would empty |
+| `painter_channels` | Which channels layers use and which none does (with their memory); hide, show or solo channels of layers (the blending they had is remembered); switch the viewport to one channel or one baked map and back to the material |
 | `painter_audit` | Tidy-up report: default names, hidden or empty layers, unused resources |
 | `painter_set_fill` | A fill layer or fill effect in one call: per-channel colours (sRGB hex), values, bitmaps, procedurals with parameters, anchors, a material, projection (UV, triplanar, planar, ...) and symmetry |
 | `painter_add_wear` | Edge wear, edge scuffs, chips to primer, dirt, cavity grime, dust, rust with drips, water stains, sun fade or any smart mask, as an editable layer built from Painter's own generators: amount, sharpness, breakup, scale, width, seed on the real sliders; limited to mesh parts, a facing direction or a height band; material or colours of your choice. Re-send to tune |
@@ -274,10 +275,10 @@ The bridge binds to loopback only. It executes arbitrary Python inside Painter b
 | `painter_stack_recipe` | A layer stack as an editable JSON recipe; re-create it on any texture set or project |
 | `painter_id_map_colors` | The distinct colours of the baked ID map, and the mesh parts each covers, for colour-selection masks |
 | `painter_display` | Environment map, colour LUT, tone mapping, shader parameters, paint-tool symmetry |
-| `painter_project_file` | Backup copy, template, mesh export, mesh reload, notes stored in the .spp |
+| `painter_project_file` | Backup copy, template, mesh export, mesh reload (optionally auto-unwrapping the new mesh), notes stored in the .spp |
 | `painter_assets` | Shelves, outdated resources, save smart materials / masks, import to a shelf |
-| `painter_texture_set_tools` | Active texture set, per-UDIM-tile resolution, external mesh maps |
-| `painter_bake_sets` | Bake several texture sets in a row, with linked settings |
+| `painter_texture_set_tools` | Active texture set, baked mesh maps per set (and what still needs a bake, written out as images on request), UDIM tiles with names and per-tile resolution, external mesh maps, rename a texture set |
+| `painter_bake_sets` | Bake several texture sets in a row, only some maps (e.g. just AO) and at a size for this bake, each set's settings put back afterwards; link or unlink baking settings across sets |
 | `painter_wait_idle` | Wait until Painter has finished computing before a read-back or export |
 | `painter_validate` | Hand-off rules: naming, resolution, texture memory budget, required channels, layer count, nesting |
 | `painter_undo` | Undo / redo history steps |
@@ -381,7 +382,12 @@ python scripts/smoke_test.py --mesh mesh.fbx --force   # also create a project
   surfaces and produces black patches. Read the real key names with
   `painter_get_baking_parameters` before setting them — they come from Painter, not from
   this server.
-* **One bake at a time.** The bridge rejects a second concurrent bake.
+* **One bake at a time.** The bridge rejects a second concurrent bake, and a single bake
+  while a queue runs.
+* **Hidden channels are blending "Disable".** That is what the layer stack's menu does in
+  Painter. `painter_channels` remembers the mode a channel had in the project's metadata,
+  so showing it again restores it, also after a reopen; a channel hidden in Painter's own
+  UI comes back as Normal (Height: Linear dodge) unless a mode is given.
 
 See [api-findings.md](api-findings.md) for what was verified against the
 installed SDK, including several silent-failure modes worth knowing about.

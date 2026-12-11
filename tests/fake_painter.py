@@ -75,10 +75,29 @@ def build() -> dict[str, types.ModuleType]:
         width: int
         height: int
 
-    @dataclasses.dataclass(frozen=True)
+    @dataclasses.dataclass(unsafe_hash=True)
     class UVTile:
         u: int
         v: int
+
+        @property
+        def name(self):
+            return STATE.setdefault("tile_names", {}).get((self.u, self.v), f"{1001 + self.u + 10 * self.v}")
+
+        @name.setter
+        def name(self, value):
+            STATE.setdefault("tile_names", {})[(self.u, self.v)] = value
+
+        @property
+        def description(self):
+            return STATE.setdefault("tile_descriptions", {}).get((self.u, self.v), "")
+
+        @description.setter
+        def description(self, value):
+            STATE.setdefault("tile_descriptions", {})[(self.u, self.v)] = value
+
+        def all_mesh_names(self):
+            return [f"tile{1001 + self.u + 10 * self.v}_mesh"]
 
     class Channel:
         def __init__(self, t, fmt):
@@ -92,6 +111,12 @@ def build() -> dict[str, types.ModuleType]:
 
         def is_color(self):
             return self._f.name.startswith(("sRGB", "RGB"))
+
+        def bit_depth(self):
+            return 16 if "16" in self._f.name else 32 if "32" in self._f.name else 8
+
+        def label(self):
+            return getattr(self, "_label", None)
 
     class Stack:
         def __init__(self, tset, channels):
@@ -107,6 +132,25 @@ def build() -> dict[str, types.ModuleType]:
 
         def get_channel(self, c):
             return self.channels[c]
+
+        def add_channel(self, c, fmt, label=None):
+            if c in self.channels:
+                raise ValueError("channel exists")
+            # Painter 12 creates its own variant of a legacy channel (Emissive -> EmissionColor)
+            c = {"Emissive": ts.ChannelType.EmissionColor}.get(c.name, c)
+            self.channels[c] = Channel(c, fmt)
+            STATE["log"].append(("add_channel", self.tset.name(), c.name))
+            return self.channels[c]
+
+        def remove_channel(self, c):
+            del self.channels[c]
+            STATE["log"].append(("remove_channel", self.tset.name(), c.name))
+
+        def edit_channel(self, c, fmt, label=None):
+            self.channels[c] = Channel(c, fmt)
+
+        def name(self):
+            return ""
 
         def material(self):
             return self.tset
@@ -132,6 +176,23 @@ def build() -> dict[str, types.ModuleType]:
 
         def get_resolution(self):
             return self.res
+
+        def set_resolution(self, res):
+            if res.width not in (128, 256, 512, 1024, 2048, 4096, 8192):
+                raise ValueError("bad resolution")
+            self.res = Resolution(res.width, res.height)
+            STATE["log"].append(("set_resolution", self._name, (res.width, res.height)))
+
+        @property
+        def description(self):
+            return getattr(self, "_description", "")
+
+        @description.setter
+        def description(self, value):
+            self._description = value
+
+        def all_uv_tiles(self):
+            return list(self.tiles)
 
         def all_mesh_names(self):
             return list(self.meshes)
@@ -176,6 +237,15 @@ def build() -> dict[str, types.ModuleType]:
 
     ts.Resolution, ts.UVTile, ts.Channel, ts.Stack, ts.TextureSet = Resolution, UVTile, Channel, Stack, TextureSet
     ts.all_texture_sets = lambda: list(STATE["sets"])
+
+    def set_resolutions(sets, res):
+        if len(set(sets)) != len(sets):
+            raise ValueError("duplicated texture sets")
+        for t in sets:
+            t.res = Resolution(res.width, res.height)
+        STATE["log"].append(("set_resolutions", [t.name() for t in sets], (res.width, res.height)))
+
+    ts.set_resolutions = set_resolutions
     ts.get_active_stack = lambda: STATE["active"]
 
     def set_active_stack(st):
@@ -365,7 +435,7 @@ def build() -> dict[str, types.ModuleType]:
     ls.NodeStack = _enum("NodeStack", "Substack Content Mask")
     ls.MaskBackground = _enum("MaskBackground", "Black White")
     ls.BlendingMode = _enum("BlendingMode", "Normal PassThrough Replace Multiply Overlay Screen LinearDodge "
-                            "Subtract Darken Lighten")
+                            "Subtract Darken Lighten Disable NormalMapCombine")
     ls.NodeType = _enum("NodeType", "PaintLayer PaintEffect FillLayer FillEffect GeneratorEffect FilterEffect "
                         "LevelsEffect CompareMaskEffect ColorSelectionEffect GroupLayer InstanceLayer "
                         "AnchorPointEffect")
@@ -995,6 +1065,22 @@ def build() -> dict[str, types.ModuleType]:
         cb("SUCCESS")
 
     pj.reload_mesh = reload_mesh
+    pj.AutoUnwrapUVIslandOrientation = _enum("AutoUnwrapUVIslandOrientation", "RotateFreely AlignVertically")
+
+    @dataclasses.dataclass
+    class AutoUnwrapSettings:
+        recompute_seams: bool = True
+        recompute_uv_islands: bool = True
+        recompute_packing: bool = True
+        margin_size: float = 2.0
+        island_orientation: Any = None
+        uv_tiles_settings: Any = None
+        avoid_elongated_uv_islands: bool = False
+        create_fewer_seams: bool = True
+
+    pj.AutoUnwrapSettings = AutoUnwrapSettings
+    pj.AutoUnwrapUVTilesSettingsUVTilesCount = lambda n=4: ("tiles", n)
+    pj.AutoUnwrapUVTilesSettingsTexelDensity = lambda d=1.0, r=1024: ("density", d, r)
 
     dp = mod("display")
     dp.ToneMappingFunction = _enum("ToneMappingFunction", "Linear ACES")
@@ -1020,8 +1106,84 @@ def build() -> dict[str, types.ModuleType]:
 
     bk = mod("baking")
     bk.MeshMapUsage = ts.MeshMapUsage
+    bk.BakingStatus = _enum("BakingStatus", "Success Cancel Fail")
+    bk.CurvatureMethod = _enum("CurvatureMethod", "FromMesh FromNormalMap")
+
+    class BakingParameters:
+        """Per texture set: enabled bakers and the common OutputSize, kept in STATE["bake"]."""
+
+        def __init__(self, tset):
+            self.tset = tset
+            self.d = STATE["bake"].setdefault(tset.name(), {
+                "enabled": [ts.MeshMapUsage.AO, ts.MeshMapUsage.Curvature],
+                "common": {"OutputSize": Property("OutputSize", (11, 11), "Output Size", "SizeSelector"),
+                           "HipolyMesh": Property("HipolyMesh", "", "High Definition Meshes", "FileList")}})
+
+        @staticmethod
+        def from_texture_set(tset):
+            return BakingParameters(tset)
+
+        def texture_set(self):
+            return self.tset
+
+        def common(self):
+            return dict(self.d["common"])
+
+        def get_enabled_bakers(self):
+            return list(self.d["enabled"])
+
+        def set_enabled_bakers(self, usages):
+            self.d["enabled"] = list(usages)
+
+        def get_curvature_method(self):
+            return bk.CurvatureMethod.FromMesh
+
+        @staticmethod
+        def set(values):
+            for prop, v in values.items():
+                prop._v = v
+
+    bk.BakingParameters = BakingParameters
+
+    class StopSource:
+        def __init__(self, name):
+            self.name, self.stopped = name, False
+
+        def request_stop(self):
+            self.stopped = True
+            STATE["log"].append(("request_stop", self.name))
+
+    def bake_async(tset):
+        if tset.name() in STATE.get("bake_refuse", ()):
+            raise RuntimeError("Painter is busy")
+        p = BakingParameters(tset)
+        STATE["bakes"].append({"texture_set": tset.name(), "enabled": [u.name for u in p.get_enabled_bakers()],
+                               "size": p.common()["OutputSize"].value()})
+        return StopSource(tset.name())
+
+    bk.bake_async = bake_async
+    links = {"common": []}
+    bk.get_link_group_common_parameters = lambda: list(links["common"])
+    bk.get_linked_texture_sets = lambda t, u: list(links.get(u.name, []))
+    bk.get_linked_texture_sets_common_parameters = lambda t: list(links["common"])
+
+    def set_linked_group_common_parameters(group, ref):
+        links["common"] = list(group)
+
+    def set_linked_group(group, ref, usage):
+        links[usage.name] = list(group)
+
+    bk.set_linked_group_common_parameters = set_linked_group_common_parameters
+    bk.set_linked_group = set_linked_group
+    bk.unlink_all_common_parameters = lambda: links.__setitem__("common", [])
+    bk.unlink_all = lambda usage: links.pop(usage.name, None)
+
     ev = mod("event")
-    ev.DISPATCHER = types.SimpleNamespace(connect_strong=lambda cls, cb: None, connect=lambda cls, cb: None)
+    handlers: dict = {}
+    ev.HANDLERS = handlers
+    ev.DISPATCHER = types.SimpleNamespace(
+        connect_strong=lambda cls, cb: handlers.setdefault(cls, []).append(cb),
+        connect=lambda cls, cb: handlers.setdefault(cls, []).append(cb))
     for name in ("BakingProcessEnded", "BakingProcessProgress", "BakingProcessAboutToStart", "TextureStateEvent",
                  "LayerStacksModelDataChanged", "BusyStatusChanged"):
         setattr(ev, name, type(name, (), {}))
@@ -1062,6 +1224,7 @@ def reset(sets=None) -> dict[str, Any]:
     ts = mods["substance_painter.textureset"]
     rs = mods["substance_painter.resource"]
     STATE.update({"nodes": {}, "log": [], "history": [], "scope_depth": 0, "selected": [], "display": {},
+                  "bake": {}, "bakes": [], "bake_refuse": set(), "tile_names": {}, "tile_descriptions": {},
                   "project_resources": [],
                   "substance_params": {"Metal Edge Wear": {"Level": (0.5, "Wear Level"),
                                                            "Seed": (3, "Random Seed"),
@@ -1104,3 +1267,12 @@ def install():
     pkg = importlib.import_module("substance_painter_mcp_bridge.ops")
     reset()
     return pkg
+
+
+def fire(event_name: str, **fields) -> None:
+    """Send a Painter event to every handler the bridge connected (e.g. a bake ending)."""
+    ev = sys.modules["substance_painter.event"]
+    cls = getattr(ev, event_name)
+    evt = types.SimpleNamespace(**fields)
+    for cb in list(ev.HANDLERS.get(cls, [])):
+        cb(evt)

@@ -1,0 +1,563 @@
+"""Channels, the bake queue and texture sets (setops) against the in-memory imitation of Painter,
+plus the MCP tools that drive them."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import fake_painter as F
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+
+@pytest.fixture()
+def P():
+    F.install()
+    from substance_painter_mcp_bridge import registry
+
+    class Api:
+        state = F.STATE
+        OpError = registry.OpError
+
+        @staticmethod
+        def call(op, **params):
+            return registry.dispatch(op, params)
+
+    return Api
+
+
+def ct(name):
+    import substance_painter.textureset as ts
+
+    return getattr(ts.ChannelType, name)
+
+
+def body():
+    return F.STATE["sets"][0]
+
+
+# ---------------------------------------------------------------------------
+# channels on several sets
+# ---------------------------------------------------------------------------
+
+
+def test_add_a_channel_on_every_set_in_one_undo_step(P):
+    out = P.call("channels.set", channel="Opacity", format="L8", texture_set="*")
+    assert [r["texture_set"] for r in out["texture_sets"]] == ["Body", "Wings"]
+    assert all(r["added"] for r in out["texture_sets"])
+    assert all(ct("Opacity") in t.stack.channels for t in F.STATE["sets"])
+    assert [e for e in F.STATE["log"] if e[0] == "add_channel"] == [
+        ("add_channel", "Body", "Opacity"),
+        ("add_channel", "Wings", "Opacity"),
+    ]
+
+
+def test_emissive_is_created_by_painters_own_name(P):
+    out = P.call("channels.set", channel="emissive", format="sRGB8", texture_set=["Wings"])
+    row = out["texture_sets"][0]
+    assert row["added"] and "EmissionColor" in [c["channel"] for c in row["channels"]]
+
+
+def test_remove_dry_run_names_the_layers_that_would_lose_content(P):
+    uid = P.call("layers.insert_fill", name="Paint")["uid"]
+    dry = P.call("channels.set", channel="roughness", remove=True, dry_run=True)
+    row = dry["texture_sets"][0]
+    assert dry["dry_run"] and row["would_remove"] and row["channel"] == "SpecularRoughness"
+    assert [u["uid"] for u in row["content_lost_in"]] == [uid]
+    assert ct("SpecularRoughness") in body().stack.channels  # nothing changed
+    gone = P.call("channels.set", channel="roughness", remove=True)["texture_sets"][0]
+    assert gone["removed"] and ct("SpecularRoughness") not in body().stack.channels
+    again = P.call("channels.set", channel="roughness", remove=True)["texture_sets"][0]
+    assert again["removed"] is False and "no such channel" in again["note"]
+
+
+def test_old_set_channel_op_keeps_its_answer(P):
+    assert P.call("textureset.set_channel", channel="Opacity", format="L8")["added"] is True
+    assert P.call("textureset.set_channel", channel="Opacity", format="L16")["edited"] is True
+    assert P.call("textureset.set_channel", channel="Opacity", remove=True)["removed"] is True
+    assert P.call("textureset.set_channel", channel="Opacity", remove=True)["removed"] is False
+
+
+def test_usage_lists_unused_channels_and_hidden_ones(P):
+    uid = P.call("layers.insert_fill", name="Rough only")["uid"]
+    P.call("layers.edit", uid=uid, active_channels=["roughness"])
+    P.call("channels.layer", uid=uid, hide=["roughness"])
+    out = P.call("channels.usage")
+    b = out["texture_sets"][0]
+    assert b["channels"]["SpecularRoughness"]["used_by"] == 1
+    assert b["channels"]["SpecularRoughness"]["hidden_on"][0]["uid"] == uid
+    assert "BaseColor" in b["unused"] and "SpecularRoughness" not in b["unused"]
+    assert b["unused_mb"] > 0 and b["channels"]["BaseColor"]["mb"] == 12.0  # 2048² x 3 bytes
+
+
+# ---------------------------------------------------------------------------
+# hide / show / solo a layer's channels
+# ---------------------------------------------------------------------------
+
+
+def test_hide_remembers_the_blending_and_show_puts_it_back(P):
+    import substance_painter.layerstack as ls
+
+    uid = P.call("layers.insert_fill", name="Grime")["uid"]
+    node = F.STATE["nodes"][uid]
+    node.set_blending_mode(ls.BlendingMode.Multiply, ct("BaseColor"))
+    node.set_blending_mode(ls.BlendingMode.LinearDodge, ct("Height"))
+    out = P.call("channels.layer", uids=[uid], hide=["base color", "height"])
+    assert out["layers"][0]["changed"] == {"BaseColor": "hidden", "Height": "hidden"}
+    assert node.get_blending_mode(ct("BaseColor")).name == "Disable"
+    hidden = P.call("channels.layer")["layers_with_hidden_channels"]
+    assert hidden[0]["uid"] == uid and hidden[0]["remembered"] == {
+        "BaseColor": "Multiply",
+        "Height": "LinearDodge",
+    }
+    back = P.call("channels.layer", uid=uid, show="all")
+    assert back["layers"][0]["changed"] == {
+        "BaseColor": "shown (Multiply)",
+        "Height": "shown (LinearDodge)",
+    }
+    assert node.get_blending_mode(ct("BaseColor")).name == "Multiply"
+    assert P.call("channels.layer")["layers_with_hidden_channels"] == []
+
+
+def test_solo_and_show_with_a_chosen_mode_and_defaults(P):
+    uid = P.call("layers.insert_fill", name="Rough")["uid"]
+    node = F.STATE["nodes"][uid]
+    out = P.call("channels.layer", uid=uid, solo="roughness")
+    assert out["layers"][0]["hidden"] == ["BaseColor", "BaseMetalness", "Height", "Normal"]
+    # hidden in Painter's own UI (nothing remembered): Height comes back adding, others Normal
+    import substance_painter.project as pj
+
+    pj.Metadata("claude").set("hidden_channel_blending", "{}")
+    P.call("channels.layer", uid=uid, show={"Normal": "Overlay", "height": None, "BaseColor": None})
+    assert node.get_blending_mode(ct("Normal")).name == "Overlay"
+    assert node.get_blending_mode(ct("Height")).name == "LinearDodge"
+    assert node.get_blending_mode(ct("BaseColor")).name == "Normal"
+    with pytest.raises(P.OpError, match="solo is on its own"):
+        P.call("channels.layer", uid=uid, solo="roughness", hide=["height"])
+    with pytest.raises(P.OpError, match="Name the layers"):
+        P.call("channels.layer", hide=["height"])
+
+
+def test_mask_effects_have_no_channels(P):
+    uid = P.call("layers.insert_fill", name="Masked")["uid"]
+    eff = P.call("effects.insert", kind="levels", uid=uid, stack="mask")
+    with pytest.raises(P.OpError, match="mask stack"):
+        P.call("channels.layer", uid=eff["inserted"][0]["uid"], hide="all")
+
+
+# ---------------------------------------------------------------------------
+# the viewport's channel view
+# ---------------------------------------------------------------------------
+
+#: the 3D viewport's view menu, as read live on 12.2 (jet scratch copy)
+LIVE_ITEMS = [
+    "Lighting",
+    "Material",
+    "Single channel",
+    "Base color",
+    "Height",
+    "Roughness",
+    "Metallic",
+    "Normal",
+    "Opacity",
+    "Normal+height+mesh",
+    "Mask",
+    "Mesh maps",
+    "Normal",
+    "World space normal",
+]
+
+
+def test_view_index_reads_sections_and_aliases(P):
+    from substance_painter_mcp_bridge.setops import view_index
+
+    assert view_index(LIVE_ITEMS, "material") == 1
+    assert view_index(LIVE_ITEMS, "Roughness") == 5
+    assert view_index(LIVE_ITEMS, "SpecularRoughness") == 5  # OpenPBR name -> the menu's label
+    assert view_index(LIVE_ITEMS, "base_metalness") == 6
+    assert view_index(LIVE_ITEMS, "base color") == 3
+    assert view_index(LIVE_ITEMS, "normal") == 7  # the channel first
+    assert view_index(LIVE_ITEMS, "mesh:normal") == 12  # the baked map
+    assert view_index(LIVE_ITEMS, "mesh: wsn") == 13
+    assert view_index(LIVE_ITEMS, "mask") == 10
+    assert view_index(LIVE_ITEMS, "mesh:ao") is None  # not offered in this project
+    assert view_index(LIVE_ITEMS, "single channel") is None  # a header, not a view
+
+
+class Combo:
+    def __init__(self, items, follows=True, visible=True, name=""):
+        self.items, self.idx, self.follows, self.visible, self.name = (
+            list(items),
+            1,
+            follows,
+            visible,
+            name,
+        )
+        outer = self
+
+        class Sig:
+            def emit(self, i):
+                outer.emitted = i
+
+        self.activated = Sig()
+
+    def count(self):
+        return len(self.items)
+
+    def itemText(self, i):
+        return self.items[i]
+
+    def currentIndex(self):
+        return self.idx
+
+    def currentText(self):
+        return self.items[self.idx]
+
+    def setCurrentIndex(self, i):
+        if self.follows:
+            self.idx = i
+
+    def isVisible(self):
+        return self.visible
+
+    def objectName(self):
+        return self.name
+
+
+class StepAction:
+    """DISPLAY_NEXT_CHANNEL: the next channel entry, wrapping around."""
+
+    def __init__(self, combo, entries):
+        self.combo, self.entries = combo, entries
+
+    def trigger(self):
+        c = self.combo
+        nxt = [i for i in self.entries if i > c.idx]
+        c.idx = nxt[0] if nxt else self.entries[0]
+
+
+def test_channel_view_by_menu_and_by_shortcut(P, monkeypatch):
+    from substance_painter_mcp_bridge import setops
+
+    combo = Combo(LIVE_ITEMS)
+    monkeypatch.setattr(
+        setops, "_view_widgets", lambda: (combo, [Combo(LIVE_ITEMS, visible=False)], {})
+    )
+    out = P.call("display.channel_view", view="roughness")
+    assert out["view"] == "Roughness" and out["switched_by"] == "menu" and combo.emitted == 5
+    assert out["choices"]["mesh"] == ["Normal", "World space normal"]
+    assert P.call("display.channel_view")["view"] == "Roughness"
+
+    stubborn = Combo(LIVE_ITEMS, follows=False)
+    act = StepAction(stubborn, [3, 4, 5, 6, 7, 8, 9, 10])
+    monkeypatch.setattr(
+        setops, "_view_widgets", lambda: (stubborn, [], {"DISPLAY_NEXT_CHANNEL": act})
+    )
+    assert P.call("display.channel_view", view="height")["switched_by"] == "shortcut"
+    assert stubborn.currentText() == "Height"
+    monkeypatch.setattr(setops, "_view_widgets", lambda: (Combo(LIVE_ITEMS, follows=False), [], {}))
+    with pytest.raises(P.OpError, match="did not switch"):
+        P.call("display.channel_view", view="height")
+    with pytest.raises(P.OpError, match="No view 'sparkle'"):
+        P.call("display.channel_view", view="sparkle")
+    monkeypatch.setattr(setops, "_view_widgets", lambda: (None, [], {}))
+    with pytest.raises(P.OpError, match="not found"):
+        P.call("display.channel_view")
+
+
+# ---------------------------------------------------------------------------
+# bake queue: only some maps, at a size, settings put back
+# ---------------------------------------------------------------------------
+
+
+def test_bake_only_ao_at_4k_then_settings_come_back(P):
+    out = P.call("bake.run", texture_sets="*", maps=["ambient occlusion"], size=4096)
+    assert (
+        out["running"] and out["current"]["texture_set"] == "Body" and out["pending"] == ["Wings"]
+    )
+    assert out["maps"] == ["AO"] and out["size"] == [4096, 4096]
+    assert F.STATE["bakes"] == [{"texture_set": "Body", "enabled": ["AO"], "size": (12, 12)}]
+    with pytest.raises(P.OpError, match="already running"):
+        P.call("bake.run", texture_sets="*")
+    with pytest.raises(P.OpError, match="already running"):
+        P.call("baking.bake")
+    F.fire("BakingProcessEnded", status="Success")
+    # Body's own settings are back; Wings is baking with the run's
+    assert [u.name for u in F.STATE["bake"]["Body"]["enabled"]] == ["AO", "Curvature"]
+    assert F.STATE["bake"]["Body"]["common"]["OutputSize"].value() == (11, 11)
+    assert F.STATE["bakes"][1] == {"texture_set": "Wings", "enabled": ["AO"], "size": (12, 12)}
+    F.fire("BakingProcessEnded", status="Success")
+    st = P.call("bake.run")
+    assert not st["running"] and [d["texture_set"] for d in st["done"]] == ["Body", "Wings"]
+    assert all(d["status"] == "Success" and d["restored"] is True for d in st["done"])
+    assert "total_seconds" in st
+    assert F.STATE["bake"]["Wings"]["common"]["OutputSize"].value() == (11, 11)
+
+
+def test_keep_settings_leaves_the_run_settings(P):
+    P.call("bake.run", texture_sets="Wings", maps="curvature", keep_settings=True)
+    F.fire("BakingProcessEnded", status="Success")
+    assert [u.name for u in F.STATE["bake"]["Wings"]["enabled"]] == ["Curvature"]
+
+
+def test_cancel_stops_the_bake_skips_the_rest_and_restores(P):
+    P.call("bake.run", texture_sets=["Body", "Wings"], maps="all")
+    assert len(F.STATE["bakes"][0]["enabled"]) == 10
+    out = P.call("bake.run", cancel=True)
+    assert (
+        out["cancelled"]
+        and out["skipped"] == ["Wings"]
+        and ("request_stop", "Body") in F.STATE["log"]
+    )
+    F.fire("BakingProcessEnded", status="Cancel")
+    st = P.call("bake.run")
+    assert (
+        not st["running"]
+        and st["done"][0]["status"] == "Cancel"
+        and st["done"][0]["restored"] is True
+    )
+    assert [u.name for u in F.STATE["bake"]["Body"]["enabled"]] == ["AO", "Curvature"]
+    assert len(F.STATE["bakes"]) == 1
+    assert P.call("bake.run", cancel=True)["cancelled"] is False
+
+
+def test_a_set_that_cannot_start_is_reported_and_the_queue_goes_on(P):
+    F.STATE["bake_refuse"] = {"Body"}
+    out = P.call("bake.run", texture_sets="*", maps=["AO"])
+    assert out["done"][0]["texture_set"] == "Body" and out["done"][0]["status"] == "Error"
+    assert "busy" in out["done"][0]["error"] and out["done"][0]["restored"] is True
+    assert out["current"]["texture_set"] == "Wings"
+
+
+def test_bake_queue_refuses_bad_maps_and_sizes(P):
+    with pytest.raises(P.OpError, match="mesh map"):
+        P.call("bake.run", texture_sets="*", maps=["sparkle"])
+    with pytest.raises(P.OpError, match="power of two"):
+        P.call("bake.run", texture_sets="*", size=3000)
+    with pytest.raises(P.OpError, match="No texture set"):
+        P.call("bake.run", texture_sets=["Nope"])
+    assert not P.call("bake.run")["running"]
+
+
+def test_old_queue_op_uses_the_same_queue(P):
+    out = P.call("baking.queue", texture_sets="*")
+    assert out["current"]["texture_set"] == "Body"
+    assert P.call("bake.run")["pending"] == ["Wings"]
+
+
+def test_mesh_maps_list_what_is_baked_and_what_needs_a_bake(P):
+    import substance_painter.baking as bk
+    import substance_painter.resource as rs
+    import substance_painter.textureset as ts
+
+    body().set_mesh_map_resource(
+        ts.MeshMapUsage.AO, rs.ResourceID("project0", "ambient occlusion Body")
+    )
+    bk.set_linked_group_common_parameters(F.STATE["sets"], body())
+    out = P.call("bake.maps")
+    b = out["texture_sets"][0]
+    assert b["baked"] == ["AO"] and b["needs_bake"] == ["Curvature"]
+    assert b["maps"]["AO"]["resource"] == "resource://project0/ambient occlusion Body"
+    assert b["output_size"] == [2048, 2048] and b["common_settings_linked_with"] == ["Wings"]
+    assert len(b["maps"]) == 10
+    with pytest.raises(P.OpError, match="Nothing is baked"):
+        P.call("bake.maps", texture_set="Wings", export_dir="/tmp/x")
+
+
+# ---------------------------------------------------------------------------
+# texture sets: resolution for many, UV tiles, names, auto-unwrap
+# ---------------------------------------------------------------------------
+
+
+def test_resolution_for_all_sets_in_one_call_and_by_scale(P):
+    out = P.call("textureset.resolution", texture_set="*", size=1024)
+    assert out["changed"] == 2 and out["calls"] == 1
+    assert ("set_resolutions", ["Body", "Wings"], (1024, 1024)) in F.STATE["log"]
+    again = P.call("textureset.resolution", texture_set="*", size=1024)
+    assert again["changed"] == 0 and again["calls"] == 0
+    body().res = type(body().res)(4096, 4096)
+    scaled = P.call("textureset.resolution", texture_set="*", scale=0.5)
+    assert [r["after"] for r in scaled["texture_sets"]] == [[2048, 2048], [512, 512]] and scaled[
+        "calls"
+    ] == 2
+    with pytest.raises(P.OpError, match="power of two"):
+        P.call("textureset.resolution", texture_set="Wings", scale=0.1)
+    with pytest.raises(P.OpError, match="size or scale"):
+        P.call("textureset.resolution", texture_set="Wings")
+    assert P.call("textureset.set_resolution", size=2048) == {
+        "texture_set": "Body",
+        "resolution": [2048, 2048],
+        "unchanged": True,
+    }
+
+
+def test_uv_tiles_listed_and_renamed(P):
+    out = P.call(
+        "textureset.uv_tiles",
+        texture_set="Wings",
+        names={"1002": "Wing right"},
+        descriptions={"1001": "left"},
+    )
+    tiles = {t["udim"]: t for t in out["uv_tiles"]}
+    assert tiles[1002]["name"] == "Wing right" and tiles[1001]["description"] == "left"
+    assert tiles[1002]["u"] == 1 and tiles[1002]["resolution"] == [2048, 2048]
+    assert tiles[1001]["meshes"] == ["tile1001_mesh"]
+    assert P.call("textureset.uv_tiles", texture_set="Body")["note"].startswith(
+        "This texture set does not"
+    )
+    with pytest.raises(P.OpError, match="No UV tile"):
+        P.call("textureset.uv_tiles", texture_set="Wings", names={"1009": "x"})
+
+
+def test_rename_writes_description_and_reports_an_unsupported_name(P):
+    out = P.call("textureset.rename", texture_set="Wings", description="both wings, UDIM")
+    assert out["description"] == "both wings, UDIM"
+    with pytest.raises(P.OpError, match="no way to change"):
+        P.call("textureset.rename", texture_set="Wings", name="Wing")
+    with pytest.raises(P.OpError, match="already called"):
+        P.call("textureset.rename", texture_set="Wings", name="Body")
+
+
+def test_mesh_reload_with_auto_unwrap(P, tmp_path, monkeypatch):
+    import substance_painter.project as pj
+    from substance_painter_mcp_bridge.setops import auto_unwrap_settings
+
+    s = auto_unwrap_settings(
+        {
+            "margin_size": 4,
+            "island_orientation": "RotateFreely",
+            "uv_tiles": 2,
+            "recompute_seams": False,
+        }
+    )
+    assert (
+        s.margin_size == 4.0 and s.uv_tiles_settings == ("tiles", 2) and s.recompute_seams is False
+    )
+    assert auto_unwrap_settings(True) == pj.AutoUnwrapSettings()
+    with pytest.raises(P.OpError, match="Unknown auto_unwrap"):
+        auto_unwrap_settings({"sparkle": 1})
+    seen = {}
+
+    def reload_mesh(path, settings, cb):
+        seen.update(settings)
+        cb("SUCCESS")
+
+    monkeypatch.setattr(pj, "reload_mesh", reload_mesh)
+    out = P.call(
+        "project.file",
+        action="reload_mesh",
+        path=str(tmp_path / "m.obj"),
+        auto_unwrap={"uv_tiles": 1},
+    )
+    assert out["status"] == "SUCCESS" and seen["auto_unwrap_settings"].uv_tiles_settings == (
+        "tiles",
+        1,
+    )
+
+
+def test_new_ops_refuse_unknown_parameters(P):
+    from substance_painter_mcp_bridge import registry
+
+    for name in (
+        "channels.set",
+        "channels.usage",
+        "channels.layer",
+        "display.channel_view",
+        "bake.run",
+        "bake.maps",
+        "textureset.resolution",
+        "textureset.uv_tiles",
+        "textureset.rename",
+    ):
+        assert registry._KNOWN.get(name) is not None, name
+    with pytest.raises(P.OpError, match="Unknown parameter"):
+        P.call("bake.run", texture_sets="*", map=["AO"])
+
+
+# ---------------------------------------------------------------------------
+# the MCP tools, with the bridge answering from the fake
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def tools(monkeypatch):
+    F.install()
+    from substance_painter_mcp_bridge import registry
+
+    from substance_painter_mcp import server, tools_channels, tools_pro
+    from substance_painter_mcp.bridge import BridgeError
+
+    sent = []
+
+    class Bridge:
+        def call(self, op, params=None, timeout=None):
+            sent.append((op, params))
+            try:
+                return json.loads(
+                    json.dumps(
+                        registry.dispatch(op, json.loads(json.dumps(params or {}))), default=str
+                    )
+                )
+            except registry.OpError as exc:
+                raise BridgeError(str(exc), kind=exc.kind) from exc
+
+    monkeypatch.setattr(server, "_bridge", Bridge())
+    monkeypatch.setattr(tools_pro, "_bridge", server._bridge)
+    monkeypatch.setattr(
+        tools_pro.time, "sleep", lambda s: F.fire("BakingProcessEnded", status="Success")
+    )
+    return type("T", (), {"server": server, "pro": tools_pro, "ch": tools_channels, "sent": sent})
+
+
+def test_tools_set_channel_and_resolution_on_every_set(tools):
+    out = json.loads(tools.server.painter_set_channel("Opacity", "L8", texture_set="*"))
+    assert len(out["texture_sets"]) == 2
+    out = json.loads(
+        tools.server.painter_set_channel(
+            "Opacity", remove=True, texture_set='["Wings"]', dry_run=True
+        )
+    )
+    assert out["dry_run"] and out["texture_sets"][0]["texture_set"] == "Wings"
+    out = json.loads(tools.server.painter_set_resolution(1024, texture_set="all"))
+    assert out["changed"] == 2
+    out = json.loads(tools.server.painter_set_resolution(scale=2, texture_set="Body"))
+    assert out["texture_sets"][0]["after"] == [2048, 2048]
+
+
+def test_tool_bake_sets_bakes_only_the_named_maps_and_waits(tools):
+    out = json.loads(tools.pro.painter_bake_sets("*", maps_json='["AO"]', size=1024))
+    assert out["finished"] and [d["texture_set"] for d in out["done"]] == ["Body", "Wings"]
+    assert [b["enabled"] for b in F.STATE["bakes"]] == [["AO"], ["AO"]]
+    assert [b["size"] for b in F.STATE["bakes"]] == [(10, 10), (10, 10)]
+    linked = json.loads(tools.pro.painter_bake_sets("*", link_from="Body", bake=False))
+    assert linked["linked"]["linked"] == ["Body", "Wings"]
+    unl = json.loads(tools.pro.painter_bake_sets(unlink=True, bake=False))
+    assert unl["linked"] == {"unlinked": True}
+    status = json.loads(tools.server.painter_baking_status())
+    assert status["queue"]["running"] is False and "bake" in status
+
+
+def test_tool_texture_set_actions_and_channels(tools):
+    maps = json.loads(tools.pro.painter_texture_set_tools("mesh_maps", texture_set="Body"))
+    assert maps["texture_sets"][0]["needs_bake"] == ["AO", "Curvature"]
+    tiles = json.loads(
+        tools.pro.painter_texture_set_tools(
+            "uv_tiles", texture_set="Wings", names_json='{"1001": "Left"}'
+        )
+    )
+    assert tiles["uv_tiles"][0]["name"] == "Left"
+    ren = json.loads(
+        tools.pro.painter_texture_set_tools("rename", texture_set="Body", description="hull")
+    )
+    assert ren["description"] == "hull"
+    usage = json.loads(tools.ch.painter_channels())
+    assert usage["texture_sets"][0]["texture_set"] == "Body"
+    err = json.loads(tools.ch.painter_channels("solo", uids_json="[1]", channels_json="all"))
+    assert "exactly one" in err["error"]
+    err = json.loads(tools.ch.painter_channels("hide", channels_json="roughness"))
+    assert "uids_json" in err["error"]
+    assert json.loads(tools.ch.painter_channels("view"))["error"]  # no viewport in the fake
