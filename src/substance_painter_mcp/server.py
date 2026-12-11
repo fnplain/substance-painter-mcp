@@ -11,7 +11,11 @@ import json
 import time
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP, Image
+try:                                    # mcp 1.x
+    from mcp.server.fastmcp import FastMCP, Image
+except ModuleNotFoundError:             # mcp 2.x renamed FastMCP to MCPServer
+    from mcp.server.mcpserver import Image
+    from mcp.server.mcpserver import MCPServer as FastMCP
 
 from .bridge import BridgeError, PainterBridge
 

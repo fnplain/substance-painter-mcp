@@ -67,6 +67,8 @@ Painter's real textures. `scripts/anomaly_bench.py` runs a standard document on 
 | P17 | Captures include grid, axis and HUD | not hidden during grab | `capture.hud_hidden`: overlay widgets inside the viewport hidden for the grab (listed as `hud_hidden`) | | fixed offline, live check pending (grid and axis still drawn) |
 | P18 | Top/bottom view lines spill onto side-facing skin | no view ownership in engine tracing | bridge `own_dirs` (opt-in) | | open in the engine |
 | P19 | Side lines ~5 px off; perspective references | low-res, perspective drawing; affine registration only | | | open (needs pose solve) |
+| P20 | Every surface tool failed after following the README install | README installed without the `[surface]` extra (numpy, scipy, Pillow) | README installs `.[surface]`; the error names the extra | usefulness review | fixed |
+| P21 | Installing downgraded mcp 2.x to 1.x | `mcp<2` pin; mcp 2 renamed FastMCP to MCPServer | import falls back to `mcp.server.mcpserver.MCPServer`; pin `mcp<3` (70 tools list and call on mcp 2.3.0) | usefulness review | fixed (image results on mcp 2 not yet exercised) |
 
 ## Dev harness (not shipped)
 
