@@ -765,3 +765,117 @@ def project_validate(params: dict[str, Any]) -> dict[str, Any]:
 
 
 __all__ = ["js_eval", "connect_activity", "scope"]
+
+
+# ---------------------------------------------------------------------------
+# Substance 3D Assets window (Painter's built-in store): read-only probe
+# ---------------------------------------------------------------------------
+
+_ASSETS_WORDS = ("substance 3d assets", "substance3dassets", "s3d assets", "assetstore", "asset store")
+
+
+def _qt_text(w: Any) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for attr in ("windowTitle", "text", "placeholderText", "toolTip", "accessibleName", "title"):
+        fn = getattr(w, attr, None)
+        if callable(fn):
+            v = _try(fn)
+            if isinstance(v, str) and v.strip():
+                out[attr] = v.strip()[:120]
+    return out
+
+
+def _qcall(obj: Any, attr: str) -> Any:
+    fn = getattr(obj, attr, None)
+    return _try(fn) if callable(fn) else None
+
+
+def _qt_node(w: Any) -> dict[str, Any]:
+    node: dict[str, Any] = {"class": _try(lambda: w.metaObject().className()) or type(w).__name__,
+                            "name": _qcall(w, "objectName") or ""}
+    node.update(_qt_text(w))
+    vis = _qcall(w, "isVisible")
+    if vis is not None:
+        node["visible"] = bool(vis)
+    geo = _qcall(w, "geometry")
+    if geo is not None:
+        node["rect"] = [geo.x(), geo.y(), geo.width(), geo.height()]
+    return node
+
+
+def _quick_tree(item: Any, depth: int, budget: list[int]) -> dict[str, Any]:
+    node: dict[str, Any] = {"class": _try(lambda: item.metaObject().className()) or type(item).__name__,
+                            "name": _qcall(item, "objectName") or ""}
+    for prop in ("text", "placeholderText", "title", "source", "visible", "enabled"):
+        v = _try(lambda p=prop: item.property(p))
+        if v is not None and not callable(v):
+            node[prop] = str(v)[:120] if not isinstance(v, (bool, int, float)) else v
+    kids = _qcall(item, "childItems") or _qcall(item, "children") or []
+    if depth > 0 and kids:
+        node["children"] = []
+        for k in kids:
+            if budget[0] <= 0:
+                node["truncated"] = True
+                break
+            budget[0] -= 1
+            node["children"].append(_quick_tree(k, depth - 1, budget))
+    return node
+
+
+def _widget_tree(w: Any, depth: int, budget: list[int]) -> dict[str, Any]:
+    node = _qt_node(w)
+    cls = node["class"]
+    if "QuickWidget" in cls or "QuickView" in cls:
+        node["qml_source"] = str(_try(lambda: w.source().toString()) or "")
+        root = _qcall(w, "rootObject")
+        if root is not None:
+            node["qml_root"] = _quick_tree(root, depth, budget)
+    if "WebEngineView" in cls:
+        u = _try(w.url)  # scheme://host/path only: the query carries session-ish parameters
+        node["web_url"] = f"{u.scheme()}://{u.host()}{u.path()}" if u is not None else ""
+    kids = [c for c in (_qcall(w, "children") or []) if hasattr(c, "isWidgetType") and _qcall(c, "isWidgetType")]
+    if depth > 0 and kids:
+        node["children"] = []
+        for k in kids:
+            if budget[0] <= 0:
+                node["truncated"] = True
+                break
+            budget[0] -= 1
+            node["children"].append(_widget_tree(k, depth - 1, budget))
+    return node
+
+
+@op("ui.assets_panel_probe")
+def ui_assets_panel_probe(params: dict[str, Any]) -> dict[str, Any]:
+    """Describe how Painter's built-in Substance 3D Assets window is built (widgets, QML or
+    web view), without clicking or typing anything. Used to write a driver for searching it
+    and downloading from it. ``depth`` (default 8) and ``max_nodes`` (default 600) bound the
+    report."""
+    from PySide6 import QtWidgets
+
+    depth = int(params.get("depth", 8))
+    budget = [int(params.get("max_nodes", 600))]
+    docks = []
+    matches = []
+    for w in QtWidgets.QApplication.allWidgets():
+        text = " ".join(str(v) for v in _qt_text(w).values()) + " " + str(_qcall(w, "objectName") or "")
+        low = _norm(text) if text.strip() else ""
+        if isinstance(w, QtWidgets.QDockWidget):
+            docks.append({"title": _qcall(w, "windowTitle"), "name": _qcall(w, "objectName"),
+                          "visible": bool(_qcall(w, "isVisible"))})
+        if low and any(_norm(k) in low for k in _ASSETS_WORDS):
+            matches.append(w)
+    # keep outermost matches only (a dock and its title label both match)
+    def inside_another(w: Any) -> bool:
+        return any(m is not w and _try(lambda m=m: m.isAncestorOf(w)) for m in matches)
+
+    outer = [w for w in matches if not inside_another(w)]
+    panels = [_widget_tree(w, depth, budget) for w in outer[:3]]
+    return {
+        "found": bool(panels),
+        "panels": panels,
+        "docks": docks,
+        "hint": None if panels else (
+            "No Substance 3D Assets window found. Open it once (Window menu > Views > Substance 3D "
+            "Assets, or the Assets window's Substance 3D Assets tab) and probe again."),
+    }
