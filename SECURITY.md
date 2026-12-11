@@ -92,6 +92,16 @@ to get the full checks.
 `painter_run_smoke_tests` includes a safety check that confirms the rules are in force
 without writing anything.
 
+* **Spending Adobe credits needs the person, not the model.** A store item that shows a
+  price or credits is downloaded only after the person accepts that cost in the MCP
+  client's confirmation prompt, and the bridge client refuses `store.download` without a
+  one-time permit from that flow. Set `SP_MCP_BRIDGE_STORE_SPEND=never` (or
+  `SP_MCP_BRIDGE_STORE_DOWNLOADS=off`) in Painter's environment for a floor that no client
+  can loosen. The default `restricted` exec mode cannot reach the store page;
+  `PAINTER_MCP_EXEC=full` can, so keep it off if you rely on this. A way for the model to
+  spend credits without the person's answer is a security problem; please report it. Details: docs/REFERENCE.md, "Store downloads and
+  credits".
+
 ## In scope
 
 * The MCP server in `src/`.

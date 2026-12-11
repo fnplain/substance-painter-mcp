@@ -148,7 +148,7 @@ running with a project open.
 | `painter_export_presets` | List and read export presets, and save your own as a Painter preset (`.spexp`) on the shelf |
 | `painter_export_mesh` | Export the mesh as FBX, OBJ, glTF / GLB (textures wired into the materials), USD, DAE or PLY |
 | `asset_search`, `asset_apply` | Find a material for a described surface (your library, Poly Haven, ambientCG) and put it on the model |
-| `painter_store_search`, `painter_store_item`, `painter_store_download` | Adobe's Substance 3D Assets store inside Painter: search, read an item and its cost, download with your OK |
+| `painter_store_search`, `painter_store_item`, `painter_store_download` | Adobe's Substance 3D Assets store inside Painter: search, read an item and its cost, download only with your own yes in the client's prompt (credits are never spent on the model's say-so) |
 | `painter_capabilities`, `painter_run_smoke_tests`, `painter_verify_undo` | What works on this machine; a test edit that is undone again and checked |
 | `painter_workflow_record`, `painter_workflow_run`, `painter_workflows` | Record what was done as a named workflow and replay it elsewhere, with variables, a dry run, a trial run that undoes itself, and rollback on error |
 

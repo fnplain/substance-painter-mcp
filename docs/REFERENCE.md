@@ -147,7 +147,7 @@ asset_apply("ambientcg:Metal027")                -> one fill layer per texture s
 | `asset_library` | The folders searched and the assets downloaded so far. | no |
 | `painter_store_search` | Searches Adobe's Substance 3D Assets store **inside Painter's own Assets window** (signed in as you), by relevance, optionally by type and category, and returns the result names with a picture of the results grid. A check mark flags items you already have. | yes (any window state) |
 | `painter_store_item` | Reads one store item: title, category, keywords, technique, format, size, what the Download button says and any price or credit wording, plus a preview picture and a `quote`. Clicks nothing. | yes |
-| `painter_store_download` | Presses that item's Download button once, through Painter's own downloader (Painter then puts it on its "your_assets" shelf), and reports the shelf resource for `asset_apply`. Refuses unless the person approved this item (asked directly in a confirmation prompt when the MCP client supports it), the page still matches the `quote` they saw, and any shown cost was explicitly allowed. | yes |
+| `painter_store_download` | Presses that item's Download button once, through Painter's own downloader (Painter then puts it on its "your_assets" shelf), and reports the shelf resource for `asset_apply`. The person decides, not the model: when the MCP client can show a confirmation prompt (MCP elicitation), the person is asked there and their answer decides. An item that shows a price or credits is downloaded only after the person ticks "spend" in that prompt; on a client without prompts it is refused. The page must still match the `quote` they saw. See [Store downloads and credits](#store-downloads-and-credits). | yes |
 | `painter_store_status` | Whether the Assets window is there, loaded and signed in, plus the downloads it started. | yes |
 
 Sources and rules:
@@ -160,12 +160,44 @@ Sources and rules:
   window, the way you would. They search with the window's own search box, read the page
   and press its Download button. They never read cookies, tokens or account details.
   Collection and Texturing plans have had unmetered access since January 2025 (no credits).
-  Other plans may show a cost on the item, and the tools report it and refuse to proceed
-  without your explicit OK to that cost. With Painter closed, `asset_search` gives a link to
+  Other plans may show a cost on the item. The tools report it, and only your own answer
+  in the client's confirmation prompt can spend it (below). With Painter closed, `asset_search` gives a link to
   the same search on Adobe's site instead.
 * Painter must be running for the store tools, but it can stay behind other windows. The
   Assets window is opened for the action and closed again unless `keep_window_open` is set.
 * Nothing here buys anything.
+
+### Store downloads and credits
+
+Whether a store download may spend Adobe credits is not the model's call. The gate is in
+code the model cannot reach:
+
+* **The person answers, not the model.** `painter_store_download` asks the person in an
+  MCP confirmation prompt (elicitation) that the client shows to them directly. For an item
+  with a price or credits the prompt says "Spend <cost> on <item>?" and only a ticked yes
+  spends. A client without confirmation prompts can still download free items after the
+  person's OK in the chat (`person_approved=true`), but never an item that shows a cost.
+* **One-time permit.** The tool then gives the bridge client a permit for that one item
+  and that exact page `quote`, valid for 5 minutes and used up by the first download. The
+  bridge client refuses `store.download` without one, and refuses any other operation whose
+  parameters mention `store.download` (so `painter_call`, `painter_batch`, `bridge.batch`
+  and `jobs.start` cannot reach it).
+
+Settings the person can tighten (an unknown value for the two MCP server variables counts as the strictest):
+
+| Variable | Where | Default | Meaning |
+| -- | -- | -- | -- |
+| `PAINTER_MCP_STORE_DOWNLOADS` | MCP server | `ask` | `ask`: prompt, or the person's OK in chat for free items when the client has no prompts. `confirm`: only the prompt counts. `off`: no store downloads |
+| `PAINTER_MCP_STORE_SPEND` | MCP server | `confirm` | `confirm`: an item with a cost needs a yes in the prompt. `never`: such items are always refused |
+| `SP_MCP_BRIDGE_STORE_DOWNLOADS` | Painter | | `off`: the plugin refuses every store download, whatever connects to it |
+| `SP_MCP_BRIDGE_STORE_SPEND` | Painter | | `never`: the plugin refuses any item that shows a cost, whatever connects to it |
+
+**Limits.** The default exec mode (`PAINTER_MCP_EXEC=restricted`) keeps Qt and the web
+view away from `painter_exec`, so it cannot reach the store page. With
+`PAINTER_MCP_EXEC=full` a model can run any Python inside Painter and click the store page
+itself, past every check above; keep `full` off if you rely on this gate. Another program on your computer that talks
+to the bridge port directly skips the MCP server's permit; the Painter-side variables still
+stop its `store.download` calls.
 
 `scripts/e2e_assets.py` runs search, download and (with `--apply`) apply against the real
 services and a running Painter.

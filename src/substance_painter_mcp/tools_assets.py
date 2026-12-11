@@ -509,9 +509,20 @@ def painter_store_item(asset_id: str, picture: bool = True, keep_window_open: bo
     return out
 
 
+STORE_DOWNLOADS_ENV = "PAINTER_MCP_STORE_DOWNLOADS"   # ask (default) | confirm | off
+STORE_SPEND_ENV = "PAINTER_MCP_STORE_SPEND"           # confirm (default) | never
+
+
+def _store_setting(name: str, allowed: tuple[str, ...], default: str) -> str:
+    import os
+
+    value = (os.environ.get(name) or default).strip().lower()
+    return value if value in allowed else allowed[-1]  # unknown values fall to the strictest
+
+
 async def _person_ok(ctx: Context | None, item: dict[str, Any]) -> bool | None:
-    """Ask the person directly through the MCP client (elicitation). True/False is their
-    answer; None means the client cannot ask."""
+    """Ask the person directly through the MCP client (elicitation): their answer, not the
+    model's. True/False is their answer; None means the client cannot ask."""
     if ctx is None:
         return None
     try:
@@ -521,42 +532,59 @@ async def _person_ok(ctx: Context | None, item: dict[str, Any]) -> bool | None:
             return None
     except Exception:  # noqa: BLE001
         return None
-    from pydantic import BaseModel
+    from pydantic import BaseModel, Field
 
-    class Confirm(BaseModel):
-        download: bool = False
+    title = item.get("title") or item["asset_id"]
+    if item.get("cost"):
+        class ConfirmSpend(BaseModel):
+            spend: bool = Field(False, description=f"Yes, spend {item['cost']} on this item")
 
-    cost = item.get("cost") or "no price or credit cost shown on the page"
-    msg = (f"Download \"{item.get('title') or item['asset_id']}\" from Adobe Substance 3D Assets into "
-           f"Painter? Button: {item.get('button') or 'Download'}. Cost: {cost}.")
+        schema: Any = ConfirmSpend
+        field = "spend"
+        msg = (f"Spend {item['cost']} on \"{title}\" from Adobe Substance 3D Assets? Painter's Assets "
+               f"window shows this cost on the item (button: {item.get('button') or 'Download'}). "
+               "Nothing is spent unless you tick yes.")
+    else:
+        class Confirm(BaseModel):
+            download: bool = Field(False, description="Yes, download this item")
+
+        schema, field = Confirm, "download"
+        msg = (f"Download \"{title}\" from Adobe Substance 3D Assets into Painter? Button: "
+               f"{item.get('button') or 'Download'}. The page shows no price or credit cost.")
     try:
-        res = await ctx.elicit(msg, schema=Confirm)
+        res = await ctx.elicit(msg, schema=schema)
     except Exception:  # noqa: BLE001
         return None
-    return res.action == "accept" and bool(getattr(res.data, "download", False))
+    return res.action == "accept" and bool(getattr(res.data, field, False))
 
 
 @mcp.tool()
 async def painter_store_download(asset_id: str, quote: str, person_approved: bool = False,
-                                 allow_credit_spend: bool = False, wait_s: int = 90,
-                                 ctx: Context | None = None) -> str:
+                                 wait_s: int = 90, ctx: Context | None = None) -> str:
     """Download one Substance 3D Assets store item through Painter's own Assets window, by
     pressing the item's Download button once. Painter's own downloader saves it to your
     library; the result says where, ready for asset_apply.
 
-    Only after the person said yes to THIS item. When the MCP client supports it, the
-    person is also asked directly in a confirmation prompt and their answer decides.
+    The person decides, not the model: when the MCP client can show a confirmation prompt,
+    the person is asked there and their answer decides. An item that shows a price or credits
+    is only downloaded after the person accepts that cost in such a prompt; without one it is
+    refused (they can buy it in Painter's Assets window themselves).
 
     Args:
         asset_id: the 40-character id from painter_store_search.
         quote: the `quote` from painter_store_item for this item (the page is read again and
             must still match, so what the person agreed to is what gets downloaded).
-        person_approved: set true only when the person explicitly agreed to this item in
-            the conversation. Required when the client cannot show a confirmation prompt.
-        allow_credit_spend: needed when the page shows a price or credits; only with the
-            person's agreement to that cost. Without it such items are refused.
+        person_approved: only for free items on a client without confirmation prompts, and
+            only if the person's settings allow it: set true when the person explicitly agreed
+            to this item in the conversation.
         wait_s: how long to wait for the download to finish.
     """
+    from .bridge import grant_store_download
+
+    mode = _store_setting(STORE_DOWNLOADS_ENV, ("ask", "confirm", "off"), "ask")
+    spend = _store_setting(STORE_SPEND_ENV, ("confirm", "never"), "confirm")
+    if mode == "off":
+        return _err(f"Store downloads are turned off ({STORE_DOWNLOADS_ENV}=off).")
     item, err = _call_raw("store.asset", {"asset_id": asset_id, "picture": False}, timeout=60)
     if item is None:
         return _err(err or _STORE_DOWN)
@@ -564,24 +592,35 @@ async def painter_store_download(asset_id: str, quote: str, person_approved: boo
         return _err("This item's page no longer matches what was shown (or the quote is from another item). "
                     "Show it to the person again with painter_store_item.",
                     now={k: item.get(k) for k in ("title", "download_button", "spend_texts", "quote")})
+    paid = bool(item.get("shows_cost"))
+    cost = ", ".join(item.get("spend_texts") or []) or (str(item.get("download_button")) if paid else "")
+    if paid and spend == "never":
+        return _err(f"This item shows a cost ({cost}) and spending is turned off "
+                    f"({STORE_SPEND_ENV}=never). Nothing was downloaded.")
     asked = await _person_ok(ctx, {"asset_id": asset_id, "title": item.get("title"),
-                                   "button": item.get("download_button"),
-                                   "cost": ", ".join(item.get("spend_texts") or [])})
+                                   "button": item.get("download_button"), "cost": cost if paid else ""})
     if asked is False:
         return _err("The person declined this download. Nothing was downloaded.")
-    if asked is None and not person_approved:
-        return _err("Not downloaded: ask the person first (name, picture, what the button says and any cost), "
-                    "then call again with person_approved=true.")
-    if item.get("shows_cost") and not allow_credit_spend:
-        return _err("This item shows a cost: " + (", ".join(item.get("spend_texts") or [])
-                                                  or str(item.get("download_button")))
-                    + ". Not downloaded. Call again with allow_credit_spend=true only if the person agreed to it.")
+    if asked is None:
+        if paid:
+            return _err(f"This item shows a cost ({cost}). Spending needs the person's own answer in a "
+                        "confirmation prompt, and this MCP client cannot show one, so nothing was "
+                        "downloaded. They can download it themselves in Painter's Assets window.")
+        if mode == "confirm":
+            return _err(f"Not downloaded: {STORE_DOWNLOADS_ENV}=confirm needs the person's answer in a "
+                        "confirmation prompt, and this MCP client cannot show one.")
+        if not person_approved:
+            return _err("Not downloaded: ask the person first (name, picture, what the button says), then "
+                        "call again with person_approved=true.")
+    grant_store_download(asset_id, item["quote"], allow_spend=paid,
+                         by="confirmation prompt" if asked else "conversation (free item)")
     got, err = _call_raw("store.download", {"asset_id": asset_id, "quote": item["quote"],
-                                            "allow_spend": bool(allow_credit_spend), "wait_s": wait_s},
+                                            "allow_spend": paid, "wait_s": wait_s},
                          timeout=wait_s + 90)
     if got is None:
         return _err(err or _STORE_DOWN)
     got.pop("picture_jpeg_b64", None)
+    got["approved_by"] = "confirmation prompt" if asked else "conversation (free item)"
     dl = got.get("download") or {}
     if dl.get("finished") and dl.get("state") == "DownloadCompleted" and dl.get("file"):
         # live: Painter saves into a temp folder, then imports the file into its "your_assets"
