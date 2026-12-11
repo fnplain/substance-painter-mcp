@@ -24,7 +24,7 @@ import substance_painter.textureset as textureset
 import substance_painter.ui as spui
 
 from . import marshal
-from . import exportcfg, review, scope
+from . import exportcfg, projectsettings, review, scope
 from .registry import OpError, dispatch, op, op_names, require
 
 # ---------------------------------------------------------------------------
@@ -202,9 +202,121 @@ def _resource_from_params(params: dict[str, Any], key: str) -> Any:
 # ---------------------------------------------------------------------------
 
 
+def _features() -> list[str]:
+    """What this plugin build offers beyond plain ops, so a client can adapt to an older one."""
+    import importlib.util
+
+    feats = ["restrict", "policy", "reload", "unsupported_errors"]
+    for name in ("sandbox", "selftest"):
+        try:
+            if importlib.util.find_spec(f"{__package__}.{name}") is not None:
+                feats.append(name)
+        except (ImportError, ValueError):
+            pass
+    return feats
+
+
 @op("bridge.ping")
 def bridge_ping(params: dict[str, Any]) -> dict[str, Any]:
-    return {"pong": True, "ops": op_names()}
+    return {"pong": True, "ops": op_names(), "features": _features()}
+
+
+# ---------------------------------------------------------------------------
+# safety policy: what this connection may do (see policy.py)
+# ---------------------------------------------------------------------------
+
+
+@op("bridge.restrict")
+def bridge_restrict(params: dict[str, Any]) -> dict[str, Any]:
+    """Tighten this connection's policy (never loosen it): ``exec`` off | restricted | full,
+    ``read_roots`` / ``write_roots`` lists of folders ("<project>", "<temp>", "<mcp_home>"
+    and "~" allowed). A part that would loosen the policy is ignored and listed."""
+    from . import policy
+
+    session = policy.current_session()
+    if session is None:
+        raise OpError("bridge.restrict applies to a client connection; none is active.",
+                      kind="bad_request")
+    try:
+        wanted = policy.from_params({"exec": params.get("exec"),
+                                     "read_roots": params.get("read_roots"),
+                                     "write_roots": params.get("write_roots")})
+    except policy.PolicyError as exc:
+        raise OpError(str(exc), kind=exc.kind) from exc
+    before = session.policy
+    after = before.tighten(wanted)
+    ignored = []
+    rank = policy.EXEC_MODES.index
+    if params.get("exec") and rank(wanted.exec_mode) > rank(before.exec_mode):
+        ignored.append(f"exec {wanted.exec_mode} (this connection is already {before.exec_mode})")
+    for label, asked, now in (("read_roots", wanted.read_roots, after.read_roots),
+                              ("write_roots", wanted.write_roots, after.write_roots)):
+        for root in asked or ():
+            if now is not None and root not in now:
+                ignored.append(f"{label} {root} (only the part inside the folders "
+                               "already allowed applies)")
+    session.policy = after
+    return {"effective": after.describe(), "ignored": ignored}
+
+
+@op("bridge.policy")
+def bridge_policy(params: dict[str, Any]) -> dict[str, Any]:
+    """The plugin's base policy and the one this connection runs under."""
+    from . import policy
+
+    out = {"base": policy.base().describe(), "effective": policy.effective().describe()}
+    try:
+        from . import sinks
+
+        out["sinks"] = sinks.describe()  # Painter functions whose file arguments are checked
+    except ImportError:
+        pass
+    return out
+
+
+@op("bridge.reload")
+def bridge_reload(params: dict[str, Any]) -> dict[str, Any]:
+    """Reload the plugin from disk (after reinstalling it), without python.exec. Scheduled on a
+    timer because the reload tears down the server answering this request; reconnect after.
+    The reload waits until no request is running: one that lets Qt run timers (a bake, a
+    paint pump) must finish under the plugin and policy it started with."""
+    from PySide6 import QtCore
+
+    from . import policy
+
+    give_up = time.monotonic() + RELOAD_WAIT_SECONDS
+
+    def _reload() -> None:
+        if policy.current_session() is not None:
+            if time.monotonic() < give_up:
+                QtCore.QTimer.singleShot(200, _reload)
+            else:
+                _log_warning("bridge.reload gave up: a request was still running after "
+                             f"{RELOAD_WAIT_SECONDS:.0f} s. Call bridge.reload again.")
+            return
+
+        import importlib
+
+        import substance_painter_plugins
+
+        module = importlib.import_module(__package__)
+        substance_painter_plugins.reload_plugin(module)
+
+    QtCore.QTimer.singleShot(200, _reload)
+    return {"scheduled": True}
+
+
+#: How long a scheduled reload waits for running requests to finish before it gives up.
+RELOAD_WAIT_SECONDS = 300.0
+
+
+def _log_warning(message: str) -> None:
+    try:
+        import substance_painter.logging as splog
+
+        splog.warning(f"[substance_painter_mcp_bridge] {message}")
+    except Exception:  # noqa: BLE001 - logging must never fail the caller
+        print(f"[substance_painter_mcp_bridge] {message}")
 
 
 @op("app.info")
@@ -275,6 +387,11 @@ def project_status(params: dict[str, Any]) -> dict[str, Any]:
 
 @op("project.create")
 def project_create(params: dict[str, Any]) -> dict[str, Any]:
+    """Create a project from a mesh. Settings (all optional): normal_map_format (OpenGL |
+    DirectX), tangent_space_mode (PerVertex | PerFragment), project_workflow (Default | UVTile
+    for UDIMs | TextureSetPerUVTile), default_texture_resolution, import_cameras,
+    mesh_unit_scale, default_save_path, export_path, auto_unwrap (true or options), usd /
+    gltf import options, mesh_map_file_paths, template_file_path."""
     native.invalidate_mesh()
     if project.is_open():
         raise OpError(
@@ -283,34 +400,39 @@ def project_create(params: dict[str, Any]) -> dict[str, Any]:
         )
 
     mesh = require(params, "mesh_file_path")
-    settings = project.Settings()
-
-    if "normal_map_format" in params:
-        settings.normal_map_format = _enum_member(
-            project.NormalMapFormat, params["normal_map_format"], "normal map format"
+    try:
+        settings, applied, notes = projectsettings.create_settings(
+            project, mesh,
+            normal_map_format=params.get("normal_map_format"),
+            tangent_space_mode=params.get("tangent_space_mode"),
+            project_workflow=params.get("project_workflow"),
+            default_texture_resolution=params.get("default_texture_resolution"),
+            import_cameras=params.get("import_cameras"),
+            mesh_unit_scale=params.get("mesh_unit_scale"),
+            default_save_path=params.get("default_save_path"),
+            export_path=params.get("export_path"),
+            auto_unwrap=params.get("auto_unwrap"),
+            usd=params.get("usd"),
+            gltf=params.get("gltf"),
         )
-    if "tangent_space_mode" in params:
-        settings.tangent_space_mode = _enum_member(
-            project.TangentSpace, params["tangent_space_mode"], "tangent space mode"
-        )
-    if "default_texture_resolution" in params:
-        settings.default_texture_resolution = int(params["default_texture_resolution"])
-    if "import_cameras" in params:
-        settings.import_cameras = bool(params["import_cameras"])
-    if "project_workflow" in params:
-        # Default (no UDIM), UVTile (one texture set per material holding its tiles) or
-        # TextureSetPerUVTile (legacy). Only settable when the project is created.
-        settings.project_workflow = _enum_member(
-            project.ProjectWorkflow, params["project_workflow"], "project workflow"
-        )
+    except projectsettings.SettingsError as exc:
+        raise OpError(str(exc), kind="bad_params") from exc
+    maps = params.get("mesh_map_file_paths") or []
+    missing = [m for m in maps if not Path(m).is_file()]
+    if missing:
+        raise OpError(f"Mesh map files not found: {missing}", kind="bad_params")
 
     project.create(
         mesh_file_path=mesh,
-        mesh_map_file_paths=params.get("mesh_map_file_paths") or [],
+        mesh_map_file_paths=maps,
         template_file_path=params.get("template_file_path"),
         settings=settings,
     )
-    return project_info({})
+    out = project_info({})
+    out["settings"] = applied
+    if notes:
+        out["notes"] = notes
+    return out
 
 
 @op("project.open")
@@ -384,6 +506,7 @@ _bake_state: dict[str, Any] = {
     "texture_set": None,
 }
 _bake_stop_source: Any = None
+_bake_ui_mode: dict[str, Any] = {}  # the UI mode painter_bake started from, to go back to
 _events_connected = False
 
 
@@ -395,6 +518,14 @@ def _on_bake_ended(event: Any) -> None:
     _bake_state["running"] = False
     _bake_state["progress"] = 1.0
     _bake_state["status"] = marshal.value(getattr(event, "status", None))
+    if _bake_ui_mode.get("before") is not None:  # a painter_bake bake, not a queue's
+        project.execute_when_not_busy(_leave_baking_mode)
+
+
+def _leave_baking_mode() -> None:
+    from .setops import return_ui_mode
+
+    _bake_state["ui_mode"] = return_ui_mode(_bake_ui_mode.pop("before", None))
 
 
 def connect_events() -> None:
@@ -531,14 +662,28 @@ def baking_bake(params: dict[str, Any]) -> dict[str, Any]:
     """Start an asynchronous bake. Poll ``baking.status`` for completion."""
     global _bake_stop_source
 
-    if _bake_state["running"]:
-        raise OpError("A bake is already running.", kind="bake_in_progress")
+    from .setops import _connect, bake_starting, queue_busy, ui_mode
+
+    if _bake_state["running"] or queue_busy():
+        raise OpError(
+            "A bake is already running (or a bake queue between two sets).",
+            kind="bake_in_progress",
+        )
 
     ts = _texture_set(params.get("texture_set"))
     _bake_state.update(
         {"running": True, "progress": 0.0, "status": None, "texture_set": _tsname(ts)}
     )
-    _bake_stop_source = baking.bake_async(ts)
+    _bake_state.pop("ui_mode", None)
+    _bake_ui_mode["before"] = ui_mode()
+    _connect()  # follows the bake's start and progress, for a later cancel
+    bake_starting()
+    try:
+        _bake_stop_source = baking.bake_async(ts)
+    except Exception:
+        _bake_state["running"] = False
+        _bake_ui_mode.pop("before", None)
+        raise
     return {"started": True, "texture_set": _tsname(ts)}
 
 
@@ -549,10 +694,13 @@ def baking_status(params: dict[str, Any]) -> dict[str, Any]:
 
 @op("baking.cancel")
 def baking_cancel(params: dict[str, Any]) -> dict[str, Any]:
+    """Stop the running painter_bake. The stop is sent once Painter has really started the
+    bake (a stop sent at once wedged Painter 12.2's bake for good)."""
     if not _bake_state["running"] or _bake_stop_source is None:
         return {"cancelled": False, "reason": "no bake running"}
-    _bake_stop_source.request_stop()
-    return {"cancelled": True}
+    from .setops import request_stop
+
+    return {"cancelled": True, **request_stop(_bake_stop_source)}
 
 
 # ---------------------------------------------------------------------------
@@ -1200,13 +1348,25 @@ def bridge_batch(params: dict[str, Any]) -> dict[str, Any]:
     before = review.flatten(_all_trees()) if want_diff and project.is_open() else None
     results: list[Any] = []
     failure = None
+    from . import policy
+
+    # every call runs under this connection's session, whatever happens around it
+    session = policy.current_session()
     with scope.modification(params.get("name", "Claude: batch"), params.get("scoped", True)) as one:
         for i, call in enumerate(calls):
             try:
                 name = call["op"]
                 if name == "bridge.batch":
                     raise OpError("batches cannot be nested", kind="bad_params")
-                results.append(dispatch(name, exportcfg.substitute(call.get("params") or {}, results)))
+                if name == "bridge.reload":
+                    raise OpError("bridge.reload cannot run inside a batch; call it on its own",
+                                  kind="bad_params")
+                call_params = exportcfg.substitute(call.get("params") or {}, results)
+                if session is not None:
+                    with policy.active(session):
+                        results.append(dispatch(name, call_params))
+                else:
+                    results.append(dispatch(name, call_params))
             except Exception as exc:  # noqa: BLE001 - report which call failed
                 failure = {"failed_at": i, "op": call.get("op") if isinstance(call, dict) else None,
                            "error": str(exc), "not_run": len(calls) - i - 1}
@@ -1295,45 +1455,35 @@ def textureset_list(params: dict[str, Any]) -> dict[str, Any]:
 
 @op("textureset.set_channel")
 def textureset_set_channel(params: dict[str, Any]) -> dict[str, Any]:
-    """Add, change or remove a channel (Painter 12 names what it creates by its own scheme:
-    asking for Emissive creates EmissionColor). ``channel``: BaseColor, Height, Roughness, Metallic,
-    Normal, Opacity, Emissive, AO, User0.. ; ``format``: sRGB8, L8, RGB8, L16, RGB16, L16F,
-    RGB16F, L32F, RGB32F (required to add or change); ``remove``: true to delete the channel."""
-    _require_project()
-    stack = _stack(params.get("texture_set"), params.get("stack_name"))
-    ch_type = _enum_member(textureset.ChannelType, require(params, "channel"), "channel type")
-    has = bool(_try(lambda: stack.has_channel(ch_type)))
+    """Add, change or remove a channel of one texture set (Painter 12 names what it creates by
+    its own scheme: asking for Emissive creates EmissionColor). ``channel``: BaseColor, Height,
+    Roughness, Metallic, Normal, Opacity, Emissive, AO, User0.. ; ``format``: sRGB8, L8, RGB8,
+    L16, RGB16, L16F, RGB16F, L32F, RGB32F (required to add or change); ``remove``: true to
+    delete the channel. ``channels.set`` does the same on several sets, with a dry run."""
+    from .setops import channels_set
+
+    one = {k: params[k] for k in ("channel", "format", "remove", "label", "texture_set", "stack_name")
+           if k in params}
+    row = channels_set(one)["texture_sets"][0]
     if params.get("remove"):
-        if not has:
-            return {"removed": False, "note": "the texture set has no such channel"}
-        stack.remove_channel(ch_type)
-        return {"removed": True, "channels": _channel_info(stack)}
-    fmt = _enum_member(textureset.ChannelFormat, require(params, "format"), "channel format")
-    label = params.get("label")
-    if has:
-        stack.edit_channel(ch_type, fmt, label)
-    else:
-        stack.add_channel(ch_type, fmt, label)
-    return {"added": not has, "edited": has, "channels": _channel_info(stack)}
+        if not row.get("removed"):
+            return {"removed": False, "note": row.get("note", "the texture set has no such channel")}
+        return {"removed": True, "channels": row["channels"]}
+    return {"added": row["added"], "edited": row["edited"], "channels": row["channels"]}
 
 
 @op("textureset.set_resolution")
 def textureset_set_resolution(params: dict[str, Any]) -> dict[str, Any]:
-    """Set a texture set's resolution (powers of two, 128 to 8192; non-square as [w, h])."""
-    _require_project()
-    ts = _texture_set(params.get("texture_set"))
-    size = require(params, "size")
-    w, h = (size if isinstance(size, (list, tuple)) else (size, size))
-    for v in (w, h):
-        if int(v) not in (128, 256, 512, 1024, 2048, 4096, 8192):
-            raise OpError(f"Resolution {v} is not a power of two between 128 and 8192.", kind="bad_params")
-    cur = _try(ts.get_resolution)
-    if cur is not None and (cur.width, cur.height) == (int(w), int(h)):
-        # setting the same size still adds a history entry in Painter: skip it
-        return {"texture_set": str(_try(ts.name) or ts), "resolution": [cur.width, cur.height], "unchanged": True}
-    ts.set_resolution(textureset.Resolution(int(w), int(h)))
-    res = ts.get_resolution()
-    return {"texture_set": str(_try(ts.name) or ts), "resolution": [res.width, res.height]}
+    """Set a texture set's resolution (powers of two, 128 to 8192; non-square as [w, h]).
+    ``textureset.resolution`` does several sets at once, or scales them."""
+    from .setops import textureset_resolution
+
+    row = textureset_resolution({"texture_set": params.get("texture_set"),
+                                 "size": require(params, "size")})["texture_sets"][0]
+    out = {"texture_set": row["texture_set"], "resolution": row["after"]}
+    if row["unchanged"]:
+        out["unchanged"] = True
+    return out
 
 
 @op("project.audit")
@@ -1592,12 +1742,22 @@ def ui_screenshot(params: dict[str, Any]) -> dict[str, Any]:
 
 @op("python.exec")
 def python_exec(params: dict[str, Any]) -> dict[str, Any]:
-    """Execute arbitrary Python inside Painter.
+    """Execute Python inside Painter, as the connection's exec mode allows: "full" runs any
+    Python, "restricted" runs it in ``sandbox.py`` (Painter's API only: no files, processes,
+    imports outside a short list or Python internals), "off" refuses (the guard already does).
+    ``timeout`` (seconds, restricted mode) stops runaway Python loops.
 
     Deliberately last-resort: anything used more than once should become a
     first-class op so it is validated and discoverable.
     """
+    from . import policy
+
     code = require(params, "code")
+    mode = policy.effective().exec_mode
+    if mode == "off":
+        raise OpError("python.exec is turned off for this connection.", kind="exec_disabled")
+    if mode == "restricted":
+        return _python_exec_restricted(code, params.get("timeout", 30))
     scope: dict[str, Any] = {
         "substance_painter": __import__("substance_painter"),
         "project": project,
@@ -1608,7 +1768,38 @@ def python_exec(params: dict[str, Any]) -> dict[str, Any]:
         "export": export,
     }
     exec(compile(code, "<mcp>", "exec"), scope)  # noqa: S102 - intentional escape hatch
-    return {"result": marshal.value(scope.get("result"))}
+    return {"result": marshal.value(scope.get("result")), "mode": "full"}
+
+
+#: Longest a restricted run may take: Painter's UI is frozen while Python runs on its thread.
+_RESTRICTED_MAX_SECONDS = 120.0
+
+
+def _python_exec_restricted(code: str, timeout: Any) -> dict[str, Any]:
+    try:
+        from . import sandbox
+    except ImportError as exc:
+        raise OpError("restricted exec needs sandbox.py, which this plugin install lacks; reinstall "
+                      "the plugin (scripts/install_plugin.py)", kind="unsupported") from exc
+    try:
+        seconds = float(timeout)
+    except (TypeError, ValueError) as exc:
+        raise OpError("timeout must be a number of seconds", kind="bad_params") from exc
+    if not 0 < seconds <= _RESTRICTED_MAX_SECONDS:  # also refuses NaN; the caller can't lift the cap
+        raise OpError(f"timeout must be between 0 and {_RESTRICTED_MAX_SECONDS:g} seconds",
+                      kind="bad_params")
+    try:
+        api = sandbox.painter_api(__import__("substance_painter"))
+        out = sandbox.run(code, api, timeout=seconds)
+    except sandbox.SandboxTimeout as exc:
+        raise OpError(f"restricted Python stopped after {seconds:g} s: {exc}",
+                      kind="timeout") from exc
+    except sandbox.SandboxError as exc:
+        problems = getattr(exc, "problems", None) or [str(exc)]
+        raise OpError("restricted Python refused: " + "; ".join(str(p) for p in problems),
+                      kind="sandbox_refused") from exc
+    return {"result": marshal.value(out.get("result")), "output": out.get("output", ""),
+            "mode": "restricted"}
 
 
 def _tsname(ts) -> str:
@@ -1843,14 +2034,25 @@ def surface_scene(params: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # refuse parameters an op does not read (worked out from this file's source)
 # ---------------------------------------------------------------------------
-from . import displayops, eventops, projectops, stackops, storeops, wearops  # noqa: E402,F401  (import registers their ops)
+# importing them registers their ops
+from . import displayops, eventops, exportops, projectops, stackops, storeops, wearops  # noqa: E402,F401
+from . import setops  # noqa: E402,F401  (channels, bake queue, texture sets)
+
+try:  # smoke tests, capabilities report: optional, and never allowed to stop the bridge loading
+    from . import selftest  # noqa: F401
+except Exception:  # noqa: BLE001
+    selftest = None
 
 try:
     from . import paramcheck, registry
 
     _known: dict = {}
-    for _mod in (__file__, stackops.__file__, projectops.__file__, wearops.__file__, storeops.__file__, eventops.__file__,
-                 displayops.__file__):
+    _sources = [__file__, stackops.__file__, projectops.__file__, wearops.__file__,
+                storeops.__file__, eventops.__file__, displayops.__file__, exportops.__file__,
+                setops.__file__]
+    if selftest is not None:
+        _sources.append(selftest.__file__)
+    for _mod in _sources:
         with open(_mod, encoding="utf-8") as _fh:
             _known.update(paramcheck.known_params(_fh.read()))
     registry.set_known_params(_known)

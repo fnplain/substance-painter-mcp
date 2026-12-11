@@ -192,14 +192,72 @@ Settings the person can tighten (an unknown value for the two MCP server variabl
 | `SP_MCP_BRIDGE_STORE_DOWNLOADS` | Painter | | `off`: the plugin refuses every store download, whatever connects to it |
 | `SP_MCP_BRIDGE_STORE_SPEND` | Painter | | `never`: the plugin refuses any item that shows a cost, whatever connects to it |
 
-**Limits.** With `painter_exec` (`python.exec`) allowed, a model can run Python inside
-Painter and click the store page itself, past every check above, so for a firm guarantee
-also turn arbitrary Python off or restrict it. Another program on your computer that talks
+**Limits.** The default exec mode (`PAINTER_MCP_EXEC=restricted`) keeps Qt and the web
+view away from `painter_exec`, so it cannot reach the store page. With
+`PAINTER_MCP_EXEC=full` a model can run any Python inside Painter and click the store page
+itself, past every check above; keep `full` off if you rely on this gate. Another program on your computer that talks
 to the bridge port directly skips the MCP server's permit; the Painter-side variables still
 stop its `store.download` calls.
 
 `scripts/e2e_assets.py` runs search, download and (with `--apply`) apply against the real
 services and a running Painter.
+
+## Export, saved export presets, mesh export and project settings (private fork addition)
+
+Export every texture set in one call and get the written files checked:
+
+```
+painter_export()                                        -> PBR metal-rough for every texture set
+painter_export(preset="pbr_spec_gloss", file_format="tga")
+painter_export(preset="PBR Metallic Roughness")        -> any Painter preset, by name or URL
+painter_export(maps_json=[{"file": "$textureSet_ORM",
+               "channels": {"R": "mesh:ambient_occlusion", "G": "roughness", "B": "metallic"}}])
+painter_export_presets("save", name="Studio ORM", maps_json=[...])   -> a real preset on the shelf
+painter_export_mesh("C:/out/crate.glb", textures=True)  -> one file, textured in any glTF viewer
+```
+
+| Tool | What it does |
+| -- | -- |
+| `painter_export` | Exports every texture set (or some) with a profile, any Painter preset, or maps you list. Profiles are built from the channels each set really has: `pbr_metal_rough`, `pbr_spec_gloss` (from a spec-gloss set, or converted from metal-rough), `unreal`, `unity_urp`, `unity_hdrp`, `godot`, `gltf`, `document_channels`, `mesh_maps`. Size, format, bit depth (checked against the format), padding (infinite, passthrough, transparent, colour, diffusion), dilation, dithering, UDIM tiles, a subset of the preset's files, shader parameters. `dry_run` lists what Painter would write. Returns the files per set, missing or empty files, and channels a set lacks. |
+| `painter_export_presets` | `list` Painter's presets and the profiles; `show` one in the same form `maps_json` takes, so it can be copied and edited; `save` writes a real Painter `.spexp` onto your shelf (and optionally a file to share), only after Painter has read it back correctly in this session; `read` a `.spexp` file; `remove` a preset saved here (moved to the data folder, not deleted); `calibrate` (opt-in, see below). |
+| `painter_export_mesh` | Mesh export to FBX, OBJ, glTF, GLB, USD, DAE or PLY: base, triangulated or tessellated (with the shader's displacement). With `textures` (glTF / GLB), each texture set is exported in the glTF layout and wired into the matching material; `.glb` packs mesh and textures into one file. Lists every file written. |
+| `painter_create_project` | Project settings at creation: normal map format, tangent space (per vertex / per fragment), UDIM workflow, resolution, unit scale, cameras, auto-unwrap (seams, islands, packing, margin, orientation, UV tile count or texel density), USD and glTF import options, mesh maps to import, export and save folders. |
+| `painter_project_file` | `reload_mesh` takes the same auto-unwrap and USD options. |
+| `painter_jobs` | `kind="export"` and `kind="export_mesh"` run these in the background. |
+
+How saving a preset works. Painter's API can import an export preset but has no call to
+write one, so the server writes the `.spexp` itself. The format is Painter's private binary
+serialisation; it was decoded from presets Painter wrote, and the encoder reproduces those
+files byte for byte. A saved preset contains only values seen in those files: the layout
+Painter 10.1 and later write, channel sources as numeric ids of the kinds Painter uses, and
+no bit depth (the format's default; pass `bit_depth` when exporting with it). Before the
+file goes onto a shelf or to `path`, Painter reads it in this session, and it is saved only
+if Painter reads exactly what was asked. Each such read is journalled on disk first
+(`$PAINTER_MCP_DATA` or `~/.substance_painter_mcp/`): if Painter ever dies while reading a
+file written here, the next call says so, and saving stays off for that Painter version
+until you pass `force`.
+
+On Painter 12.2 a saved preset can hold every channel, baked mesh map and converted
+(`virtual:`) map: their ids were measured live and ship with the server. On other versions,
+without calibration, it can hold base colour, metallic, roughness, opacity, emissive, diffuse,
+specular, glossiness, user0, user1, ambient occlusion, the baked ambient occlusion map and
+converted maps. `painter_export_presets(action="calibrate")` is opt-in and finds the other
+channels and mesh maps. It feeds Painter one-map test presets,
+one per call, for the session only, and reads them back. It refuses while the project has
+unsaved changes, because a test preset Painter cannot handle could crash it. A probe
+Painter stopped on is recorded and never sent again.
+
+Limits, honestly:
+
+* A saved preset has one source per channel, fills R, G and B, and cannot hold `black` or
+  `white`. Inline maps in `painter_export` have none of these limits.
+* Painter's API exports meshes as .usd, .obj, .fbx, .dae, .ply and .gltf. `.glb` is packed
+  here from Painter's glTF. Painter writes no textures into a mesh file, so for FBX, OBJ
+  and USD export the textures with `painter_export` next to it. glTF / GLB textures are
+  wired to materials by name (exact, then case and punctuation folded); unmatched ones are
+  reported. UDIM texture sets cannot go into one glTF material.
+* `project_workflow` (UDIM) is fixed when the project is created. Unit scale and the USD /
+  glTF options apply only to those mesh formats.
 
 ## Install
 
@@ -266,24 +324,131 @@ operation was invalid", so it's the right first thing to try when something fail
 | `SP_MCP_BRIDGE_HOST` | `127.0.0.1` | Bind/connect address |
 | `SP_MCP_BRIDGE_PORT` | `60043` | Bridge port |
 | `SP_MCP_BRIDGE_TIMEOUT` | `600` | Client socket timeout, seconds |
-| `PAINTER_MCP_PROFILE` | `full` | Tool set the model sees: `core` (28 tools), `texturing` (68) or `full` (87). Smaller sets cost less context on every request; other ops stay reachable through `painter_call` |
+| `PAINTER_MCP_PROFILE` | `full` | Tool set the model sees: `core` (29 tools), `texturing` (76) or `full` (98). Smaller sets cost less context on every request; other ops stay reachable through `painter_call` |
+| `PAINTER_MCP_EXEC` | `restricted` | What `painter_exec` (and `python.exec` through `painter_call` / `painter_batch`) may run: `restricted` (sandbox), `full` (any Python) or `off` (refused; `painter_exec` is not offered). See [Safety settings](#safety-settings) |
+| `PAINTER_MCP_READ_ROOTS` | | Folders (os.pathsep-separated) that file arguments may be read from. Unset: any folder outside the always-refused places |
+| `PAINTER_MCP_WRITE_ROOTS` | | Folders (os.pathsep-separated) that file arguments may be written to. Unset: any folder outside the always-refused places |
+| `SP_MCP_BRIDGE_EXEC` | `full` | Set in **Painter's** environment: the plugin's floor for every client, tightened further by each MCP server's own settings |
+| `SP_MCP_BRIDGE_READ_ROOTS` / `SP_MCP_BRIDGE_WRITE_ROOTS` | | Set in **Painter's** environment: folder floors for every client |
 | `SP_MCP_ASSET_DIR` | `~/.substance-painter-mcp/assets` | Download cache for asset tools |
 | `SP_MCP_LIBRARY_DIRS` | | Extra folders (os.pathsep-separated) searched as your own library |
 | `SP_MCP_PAINTER_LIBRARY` | `<Documents>/Adobe/Adobe Substance 3D Painter/assets` | Painter's user library, if it is somewhere else |
 | `PAINTER_MCP_TOOLS` | | Extra tool names (comma-separated) kept on top of a profile |
+| `PAINTER_MCP_WORKFLOWS` | `~/.substance-painter-mcp/workflows` | Workflow library, the running recording and the journal of recent calls |
+| `PAINTER_MCP_JOURNAL` | `1` | `0` stops keeping the last 200 changing calls (for "save what we just did") |
 
-The bridge binds to loopback only. It executes arbitrary Python inside Painter by design
-(`painter_exec`), so do not expose the port beyond localhost.
+The bridge binds to loopback only and has no password, so do not expose the port beyond
+localhost: whoever reaches it can drive Painter.
+
+### Safety settings
+
+**Exec mode.** `PAINTER_MCP_EXEC` decides what `python.exec` runs, whichever tool sends it:
+
+* `restricted` (default): a sandbox (`painter_plugin/substance_painter_mcp_bridge/sandbox.py`).
+  The code may use Painter's API (`substance_painter` and its modules `application`,
+  `async_utils`, `baking`, `colormanagement`, `display`, `event`, `export`, `layerstack`,
+  `logging`, `project`, `properties`, `resource`, `source`, `textureset`) and import
+  `math`, `cmath`, `json`, `re`, `colorsys`, `itertools`, `functools`, `collections`,
+  `statistics`, `random`, `datetime`, `fractions` and `decimal`. Not allowed: any other
+  import, `open` and other file access, `eval` / `exec`, `type`, `getattr`, classes,
+  generators, `async`, `match`, names or attributes starting with `_`, `str.format` (use
+  f-strings), `substance_painter.js` and `substance_painter.ui`, and Painter calls that open,
+  write or import a file chosen by the caller (`project.open` / `save_as` / `close`,
+  `export.export_project_textures` / `export_mesh`, `resource.import_*`, shelves, smart
+  material export). Those have tools that check the path. Assign to `result` to return a
+  value; `print` output comes back as `output`. A run stops after `timeout` seconds
+  (default 30, at most 120).
+* `full`: any Python, as before.
+* `off`: refused (kind `exec_disabled`), and `painter_exec` is not offered.
+
+The sandbox checks the code before it runs, hands out read-only stand-ins instead of real
+modules, and enforces the time limit inside every loop. It is a strong guard, not a proof:
+work done entirely in C (`sum(range(10**12))`, a huge string) cannot be stopped and can
+freeze Painter, memory is not limited, and objects returned by Painter's API are real
+objects. Use `off` for a hard guarantee.
+
+**Files.** Every file argument of every op is checked, including paths nested in options
+(an export config's `exportPath`, a bake's high-poly mesh) and each call inside a batch,
+after `$i.field` substitution. Ops declare their path parameters in
+`policy.PATH_PARAMS`; anything else that looks like a path is checked too. These are
+always refused, whatever the settings:
+
+* writing scripts or programs (`.py`, `.pyd`, `.dll`, `.exe`, `.bat`, `.cmd`, `.ps1`,
+  `.js`, `.sh`, `.lnk`, `.jar`, `.qml`, `.pth` and similar);
+* writing into Painter's Python folders (`Adobe Substance 3D Painter/python/...`, which
+  Painter runs at start), the plugin's own folder, autostart folders, dot-files and
+  dot-folders in the home folder (except `~/.substance-painter-mcp`), and system folders;
+* reading or writing credential folders (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`,
+  `~/.kube`, `~/.docker`, `~/.config/gcloud`, `~/.netrc`, `~/.git-credentials`, `~/.pypirc`).
+
+A path is checked as Painter will use it. `~` is not expanded (Painter, Qt and Python's
+`open` take it literally, as a folder named `~`), a relative path is resolved against
+Painter's working folder, links are followed, and on macOS and Windows names are compared
+without regard to case (so `~/.SSH` is `~/.ssh`). A `;`-separated list (a bake's high-poly
+meshes) is checked whole and part by part. Network paths (`\\server\share\x`, `//server/x`,
+`file://server/x`) are refused unless an allowed folder is on that share, because opening
+one sends your Windows sign-in to that computer; administrative shares (`\\localhost\C$`,
+any `$` share) are always refused, as are device paths (`\\.\...`), NUL characters and
+Windows data streams (`x.png:evil`). Names Painter turns into file names
+(`resource.import_shelf`'s `name` and `group`, `resource.save_smart`'s `name`) may not
+contain `/`, `\`, `:` or `..`.
+
+Painter's own file functions are checked again where they are used (`sinks.py`):
+`resource.import_project_resource` / `import_session_resource`, `Shelf.import_resource`,
+`Resource.set_custom_preview`, `project.open` / `create` / `save_as` / `save_as_copy` /
+`save_as_template` / `reload_mesh`, `export.export_mesh` / `export_project_textures`
+(its `exportPath`, and each `fileName` must stay inside it), the smart material and smart
+mask functions, and `baking.BakingParameters.set` (File and FileList properties). These
+checks apply only while a bridge request runs, under that connection's settings, so
+Painter's own UI is never affected; `bridge.policy` lists them.
+
+`PAINTER_MCP_READ_ROOTS` / `PAINTER_MCP_WRITE_ROOTS` add an allowlist: file arguments must
+then be inside one of the folders. A folder may be written as `<project>` (the open
+project's folder), `<temp>`, `<mcp_home>` (`~/.substance-painter-mcp`) or with `~` (the
+home folder: settings are yours, so `~` is expanded there). The
+temp folder and `~/.substance-painter-mcp` are always allowed, because the bridge writes
+screenshots, read-backs, masks and views to the temp folder and the server keeps downloads
+in `~/.substance-painter-mcp`.
+A refusal has kind `path_denied` and names the setting that would allow it. Files the MCP
+server reads itself (reference pictures, the files a layer document names, local assets
+given to `asset_apply`) follow the same rules.
+
+**How it is enforced.** Each connection to the plugin has its own settings. They start at
+the plugin's floor (`SP_MCP_BRIDGE_*` in Painter's environment; exec `full` and no folder
+limits when unset) and can only be tightened, with `bridge.restrict`. The MCP server sends
+its own settings as the first request on every new connection, including after a plugin
+reload, so nothing reaches Painter under looser rules. A request to loosen is ignored and
+listed in the answer; a folder is compared after following links, so a link inside an
+allowed folder that points elsewhere does not widen it. `bridge.policy` shows the floor
+and the connection's settings; `painter_status` shows the server's settings and whether
+the plugin enforces them. A bad setting fails closed: exec turns off.
+`bridge.reload` waits until no request is running (a request that lets Qt run timers,
+such as a bake or a paint pump, finishes under the plugin and settings it started with;
+the reload gives up after five minutes), cannot run inside a batch, and is not available
+through `painter_call` / `painter_batch`.
+
+**Older plugins.** A plugin installed before these settings has no `bridge.restrict`. The
+server then checks each request itself (each call of a batch too) and refuses
+`python.exec` unless the exec mode is `full`, since the old plugin has no sandbox. It also
+refuses a batch whose calls use `"$<i>.<field>"` references, whose values only Painter
+knows.
+Reinstall the plugin to have Painter enforce everything; the self-test tools report
+`plugin_outdated` until then.
+
+**Missing API.** When an op reaches for Painter API this build does not have, the error has
+kind `unsupported` and names it ("... needs substance_painter.x.y, which this Painter
+build does not have (Painter 12.2.0)"), instead of a bare Python error.
+`painter_capabilities` lists what this build has before you rely on it.
 
 ## Tools
 
 | Tool | Purpose |
 | -- | -- |
 | `painter_status` | Reachability and version check |
-| `painter_project_info` / `painter_create_project` / `painter_open_project` / `painter_save_project` | Project lifecycle |
+| `painter_project_info` / `painter_create_project` / `painter_open_project` / `painter_save_project` | Project lifecycle; creation takes Painter's settings (normal format, tangent space, UDIM, auto-unwrap, USD / glTF options) |
 | `painter_search_resources` | Find smart materials, generators, masks, export presets |
 | `painter_get_baking_parameters` / `painter_set_baking_parameters` | Inspect and set bake settings, including high-poly path and cage distance |
-| `painter_bake` / `painter_baking_status` | Bake mesh maps (async, with optional wait) |
+| `painter_bake` / `painter_baking_status` | Bake mesh maps (async, with optional wait); status of the bake and the bake queue, cancel |
 | `painter_layer_tree` | Read the layer stack; every node has a `uid` |
 | `painter_insert_smart_material` | Instantiate a shelf smart material |
 | `painter_insert_layer` / `painter_insert_generator` / `painter_add_mask` | Build stacks (fill set up in the same step, instance layers) |
@@ -293,13 +458,17 @@ The bridge binds to loopback only. It executes arbitrary Python inside Painter b
 | `painter_get_parameters` / `painter_set_parameters` / `painter_apply_preset` | **Tune generators** — the look-dev loop |
 | `painter_list_export_presets` / `painter_export_textures` | Export maps |
 | `painter_export_engine` | Packed export for Unreal, Unity URP / HDRP, Godot or glTF, with the written files verified |
+| `painter_export` | Export every texture set with a profile (metal-rough, spec-gloss, engines), any Painter preset or your own maps; size, format, bit depth, padding, dilation, UDIM tiles; files checked |
+| `painter_export_presets` | List and show export presets; save your own as a Painter `.spexp` on the shelf, verified with Painter's reader |
+| `painter_export_mesh` | Mesh export to FBX, OBJ, glTF / GLB (textures wired in), USD, DAE or PLY |
 | `painter_batch` | Several ops in one round trip, one undo step, one texture recompute; all or nothing, with a dry run that reports what would change |
 | `painter_bake_preflight` | Catch bake settings and UV problems that waste a bake |
-| `painter_texture_sets` / `painter_set_channel` / `painter_set_resolution` | Inspect and change texture sets and channels |
+| `painter_texture_sets` / `painter_set_channel` / `painter_set_resolution` | Inspect texture sets; add, change or remove a channel and set the resolution on one set, several or all (`"*"`), resolution also by scale; a dry run names the layers a channel removal would empty |
+| `painter_channels` | Which channels layers use and which none does (with their memory); hide, show or solo channels of layers (the blending they had is remembered); switch the viewport to one channel or one baked map and back to the material |
 | `painter_audit` | Tidy-up report: default names, hidden or empty layers, unused resources |
 | `painter_set_fill` | A fill layer or fill effect in one call: per-channel colours (sRGB hex), values, bitmaps, procedurals with parameters, anchors, a material, projection (UV, triplanar, planar, ...) and symmetry |
 | `painter_add_wear` | Edge wear, edge scuffs, chips to primer, dirt, cavity grime, dust, rust with drips, water stains, sun fade or any smart mask, as an editable layer built from Painter's own generators: amount, sharpness, breakup, scale, width, seed on the real sliders; limited to mesh parts, a facing direction or a height band; material or colours of your choice. Re-send to tune |
-| `painter_add_effect` | Any effect into a mask or content stack, configured: generator, filter, levels, compare mask, colour selection (ID map), anchor point, fill, paint, smart mask |
+| `painter_add_effect` | Any effect into a mask or content stack, configured: generator, filter, levels (also by a curve's points), compare mask, colour selection (ID map), anchor point, fill, paint, smart mask |
 | `painter_set_layer` | Rename, show / hide, opacity and blending per channel, mask, geometry mask (mesh parts or UV tiles), active channels, select, move, copy (also to another texture set), several layers at once |
 | `painter_find_layers` / `painter_inspect_layer` | Search every texture set by name, type, blending, resource; everything about one node |
 | `painter_stack_recipe` | A layer stack as an editable JSON recipe; re-create it on any texture set or project |
@@ -310,16 +479,27 @@ The bridge binds to loopback only. It executes arbitrary Python inside Painter b
 | `painter_viewport_settings` | Painter's Display Settings by the labels it shows: environment exposure, rotation, blur, opacity, shadows, camera, every post effect and its sliders, TAA, SSS; switch the renderer to Iray or back and set its samples and time. Effects are switched on before their sliders; values Painter clamps are reported |
 | `painter_symmetry` | Paint-tool symmetry: on / off, mirror or radial, axis, plane offset, radial count and angle span, flip U / V, display options (plane, intersection, ...); for a fill layer its own symmetry through the API. Without settings, reads them |
 | `painter_selection` | What is selected (texture set, layers and effects, content / mask / geometry mask / properties, active tool, painting symmetry) or select them |
-| `painter_project_file` | Backup copy, template, mesh export, mesh reload, notes stored in the .spp |
+| `painter_project_file` | Backup copy, template, mesh export, mesh reload (with auto-unwrap and USD options), notes stored in the .spp |
 | `painter_assets` | Shelves, outdated resources, save smart materials / masks, import to a shelf |
-| `painter_texture_set_tools` | Active texture set, per-UDIM-tile resolution, external mesh maps |
-| `painter_bake_sets` | Bake several texture sets in a row, with linked settings |
+| `painter_texture_set_tools` | Active texture set, baked mesh maps per set (and what still needs a bake, written out as images on request), UDIM tiles with names and per-tile resolution, external mesh maps, rename a texture set |
+| `painter_bake_sets` | Bake several texture sets in a row, only some maps (e.g. just AO) and at a size for this bake, each set's settings put back afterwards; link or unlink baking settings across sets |
 | `painter_wait_idle` | Wait until Painter has finished computing before a read-back or export |
 | `painter_events` / `painter_jobs` | What Painter did (bake, export, save, shelf, texture recompute) since a point, or wait for one; start bakes, exports, saves or any op in the background and check, wait for or cancel them |
 | `painter_validate` | Hand-off rules: naming, resolution, texture memory budget, required channels, layer count, nesting |
 | `painter_undo` | Undo / redo history steps |
 | `painter_history` | List recent history entries and the undo cursor |
-| `painter_list_ops` / `painter_call` / `painter_exec` | Escape hatches |
+| `painter_workflow_record` / `painter_workflow_run` / `painter_workflows` | Record tool calls as a named JSON workflow (or save the last few calls), replay it with variables, dry run, trial run (run, report, undo) and rollback; a library to list, show, edit, parameterize and delete them ([WORKFLOWS.md](WORKFLOWS.md)) |
+| `painter_capabilities` | What this Painter build and this server can do: optional API features, what Painter's API lacks, versions, safety settings, tool profile. Read-only |
+| `painter_run_smoke_tests` | Non-destructive end-to-end check: reads the project, stacks, shelves, history, display and bake settings, confirms the safety settings are in force, then makes one small edit as one undo step, undoes it and confirms everything is exactly as before |
+| `painter_verify_undo` | Insert one fill layer, undo it, and confirm the layer stacks and history are back where they were (removes the layer if undo did not) |
+| `painter_probe_api` | Look up a name in Painter's Python API without calling it: exists, kind, signature, docstring, members |
+| `painter_list_ops` / `painter_call` / `painter_exec` | Escape hatches; `painter_exec` follows the exec mode (see [Safety settings](#safety-settings)) |
+
+`painter-cli` (installed with the package) runs any of these tools, any bridge op or any
+workflow from a terminal: `painter-cli insert_layer name=Rust texture_set=Body`,
+`painter-cli run "rusty trim" texture_set=Wings --dry-run`. Exit status 0 / 1 (error or
+`"ok": false`) / 2 (bad command line) / 3 (Painter not reachable). See
+[WORKFLOWS.md](WORKFLOWS.md).
 
 The surface engine (paint by description, offline views, reference pictures, read-back of
 Painter's real result) is described in [SURFACE.md](SURFACE.md). How this server
@@ -406,7 +586,13 @@ python scripts/smoke_test.py --mesh mesh.fbx --force   # also create a project
 ```
 
 `reload_plugin.py` avoids a Painter restart on every edit. Install the plugin with
-`--link` so the files are already in place and only the reload is needed.
+`--link` so the files are already in place and only the reload is needed. It uses the
+plugin's `bridge.reload` op, so it works with exec off.
+
+`painter_run_smoke_tests` (op `bridge.smoke_test`) is the in-Painter counterpart: it runs
+from any MCP client, needs no script, and leaves the project as it was. Its edit check
+refuses (kind `redo_pending`) when undone steps you could still redo would be lost; pass
+`discard_redo` to allow it. Painter may still mark the project as modified afterwards.
 
 ## Notes and limitations
 
@@ -418,7 +604,27 @@ python scripts/smoke_test.py --mesh mesh.fbx --force   # also create a project
   surfaces and produces black patches. Read the real key names with
   `painter_get_baking_parameters` before setting them — they come from Painter, not from
   this server.
-* **One bake at a time.** The bridge rejects a second concurrent bake.
+* **One bake at a time.** The bridge rejects a second concurrent bake, and a single bake
+  while a queue runs (also between two of its sets).
+* **Baking switches Painter to its Baking mode** and leaves it there. `painter_bake` and
+  `painter_bake_sets` put Painter back in the mode it was in when the bake or the queue
+  ends.
+* **Cancelling a bake queue lets the running set finish** and skips the rest.
+  `painter_baking_status(cancel=true, stop_running=true)` also stops that set, but only once
+  Painter has started the bake: on 12.2 a stop sent in the same call that started a bake
+  wedged it for good (no end event; Painter's own Cancel button could not end it either).
+  Leaving the Baking mode and reopening the project recovered.
+* **Hidden channels are blending "Disable".** That is what the layer stack's menu does in
+  Painter. `painter_channels` remembers the mode a channel had in the project's metadata
+  (with the layer's texture set and name, so it is never applied to another layer), so
+  showing it again restores it; a channel hidden in Painter's own UI comes back with
+  Painter's default for a new layer (Height: Linear dodge, Normal: Normal map detail,
+  others Normal) unless a mode is given.
+* **Paint layers count for every channel** in channel usage and removal dry runs: the API
+  does not say which channels hold paint.
+* **Levels gamma is an exponent** (out = in^gamma, measured live): gamma 2 darkens, unlike
+  Photoshop. `painter_add_effect(kind="levels", parameters_json={"curve": [[0, 0],
+  [0.5, 0.25], [1, 1]]})` fits levels settings to points and reports how close they come.
 
 See [api-findings.md](api-findings.md) for what was verified against the
 installed SDK, including several silent-failure modes worth knowing about.

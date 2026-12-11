@@ -23,7 +23,7 @@ import substance_painter.project as project
 import substance_painter.resource as resource
 import substance_painter.textureset as textureset
 
-from . import marshal, scope
+from . import marshal, projectsettings, scope
 from .ops import _enum_member, _main_window, _node, _require_project, _texture_set, _try
 from .registry import OpError, op, require
 from .stackops import _norm, resource_id, tsn
@@ -251,8 +251,8 @@ def project_file(params: dict[str, Any]) -> dict[str, Any]:
     """action: save_copy (path: a backup .spp, the open project stays where it is),
     save_template (path .spt, texture_set), export_mesh (path .obj/.fbx/.gltf/.usd/.dae/.ply,
     mesh: base | triangulated | tessellated | tessellated_recompute_normals),
-    reload_mesh (path, preserve_strokes default true, import_cameras; asynchronous: poll
-    with action reload_status), reload_status."""
+    reload_mesh (path, preserve_strokes default true, import_cameras, auto_unwrap, usd;
+    asynchronous: poll with action reload_status), reload_status."""
     _require_project()
     action = _norm(require(params, "action"))
     path = params.get("path")
@@ -290,10 +290,16 @@ def project_file(params: dict[str, Any]) -> dict[str, Any]:
     if action == "reloadmesh":
         if _reload["running"]:
             raise OpError("A mesh reload is already running.", kind="busy")
-        settings = project.MeshReloadingSettings(
-            import_cameras=bool(params.get("import_cameras", False)),
-            preserve_strokes=bool(params.get("preserve_strokes", True)),
-        )
+        try:
+            settings, applied, notes = projectsettings.reload_settings(
+                project, require(params, "path"),
+                preserve_strokes=params.get("preserve_strokes", True),
+                import_cameras=params.get("import_cameras", False),
+                auto_unwrap=params.get("auto_unwrap"),
+                usd=params.get("usd"),
+            )
+        except projectsettings.SettingsError as exc:
+            raise OpError(str(exc), kind="bad_params") from exc
         _reload.update(
             {
                 "running": True,
@@ -301,6 +307,8 @@ def project_file(params: dict[str, Any]) -> dict[str, Any]:
                 "path": os.path.abspath(require(params, "path")),
                 "started": time.time(),
                 "seconds": None,
+                "settings": applied,
+                "notes": notes,
             }
         )
 
@@ -548,59 +556,16 @@ def textureset_mesh_map(params: dict[str, Any]) -> dict[str, Any]:
 # baking several texture sets, linked settings
 # ---------------------------------------------------------------------------
 
-_queue: dict[str, Any] = {"pending": [], "done": [], "current": None, "connected": False}
-
-
-def _bake_next() -> None:
-    if not _queue["pending"]:
-        _queue["current"] = None
-        return
-    name = _queue["pending"].pop(0)
-    _queue["current"] = {"texture_set": name, "started": time.time()}
-    _queue["stop"] = baking.bake_async(_texture_set(name))  # StopSource: cancels this set
-
-
-def _on_bake_end(evt: Any) -> None:
-    cur = _queue.get("current")
-    if cur is None:
-        return
-    _queue["done"].append(
-        {
-            "texture_set": cur["texture_set"],
-            "status": marshal.value(getattr(evt, "status", None)),
-            "seconds": round(time.time() - cur["started"], 1),
-        }
-    )
-    if "cancel" in str(getattr(evt, "status", "")).lower():
-        _queue["pending"].clear()
-    project.execute_when_not_busy(_bake_next)
-
-
 @op("baking.queue")
 def baking_queue(params: dict[str, Any]) -> dict[str, Any]:
     """Bake several texture sets one after the other (``texture_sets``: names or "*"), or poll
     (no texture_sets) for progress. Each set uses its own baking parameters; link them first
-    with baking.link to share one configuration."""
-    _require_project()
+    with baking.link to share one configuration. The same queue as ``bake.run``, which also
+    takes ``maps``, ``size`` and ``cancel``."""
+    from .setops import bake_run
+
     names = params.get("texture_sets")
-    if names:
-        if _queue["current"] is not None:
-            raise OpError("A bake queue is already running.", kind="bake_in_progress")
-        sets = (
-            textureset.all_texture_sets()
-            if names in ("*", "all")
-            else [_texture_set(n) for n in names]
-        )
-        if not _queue["connected"]:
-            spevent.DISPATCHER.connect_strong(spevent.BakingProcessEnded, _on_bake_end)
-            _queue["connected"] = True
-        _queue.update({"pending": [tsn(s) for s in sets], "done": []})
-        _bake_next()
-    return {
-        "current": _queue["current"],
-        "pending": list(_queue["pending"]),
-        "done": list(_queue["done"]),
-    }
+    return bake_run({"texture_sets": names} if names else {})
 
 
 @op("baking.link")

@@ -13,6 +13,7 @@ import os
 import socket
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 DEFAULT_HOST = os.environ.get("SP_MCP_BRIDGE_HOST", "127.0.0.1")
@@ -97,10 +98,21 @@ class PainterBridge:
         host: str = DEFAULT_HOST,
         port: int = DEFAULT_PORT,
         timeout: float = DEFAULT_TIMEOUT,
+        restrictions: dict[str, Any] | None = None,
+        precheck: Callable[[str, dict[str, Any]], None] | None = None,
     ):
         self.host = host
         self.port = port
         self.timeout = timeout
+        #: sent as ``bridge.restrict`` first on every new connection, so the plugin enforces
+        #: them for everything this connection runs (see safety.py)
+        self.restrictions = restrictions
+        #: run before each request when the plugin cannot enforce ``restrictions`` itself
+        self.precheck = precheck
+        #: True: the plugin enforces the restrictions; False: it predates them; None: unknown
+        self.enforcing: bool | None = None
+        #: the plugin's answer to ``bridge.restrict``: the policy it applies to this connection
+        self.effective_policy: dict[str, Any] | None = None
         self._sock: socket.socket | None = None
         self._reader: Any | None = None
         self._next_id = 0
@@ -122,6 +134,25 @@ class PainterBridge:
         sock.settimeout(self.timeout)
         self._sock = sock
         self._reader = sock.makefile("rb")
+        if self.restrictions is not None:
+            self._handshake()
+
+    def _handshake(self) -> None:
+        """Apply ``restrictions`` to this new connection before anything else runs on it."""
+        try:
+            result = self._roundtrip("bridge.restrict", dict(self.restrictions or {}), 30)
+        except BridgeError as exc:
+            if exc.kind == "unknown_op":  # a plugin from before bridge.restrict existed
+                self.enforcing, self.effective_policy = False, None
+                return
+            self._disconnect()
+            raise BridgeError(f"The Painter plugin refused this server's safety settings: {exc}",
+                              kind=exc.kind) from exc
+        except BaseException:
+            self._disconnect()
+            raise
+        self.enforcing = True
+        self.effective_policy = (result or {}).get("effective")
 
     def _disconnect(self) -> None:
         for closeable in (self._reader, self._sock):
@@ -161,6 +192,12 @@ class PainterBridge:
     ) -> Any:
         if self._sock is None:
             self._connect()
+        if self.enforcing is not True and self.precheck is not None:
+            self.precheck(op, params)
+        return self._roundtrip(op, params, timeout)
+
+    def _roundtrip(self, op: str, params: dict[str, Any], timeout: float | None) -> Any:
+        """Send one request on the open connection and return its result."""
         assert self._sock is not None and self._reader is not None
 
         if timeout is not None:

@@ -3,7 +3,9 @@ smaller set costs less context and leaves the model fewer near-duplicates to cho
 
 PAINTER_MCP_PROFILE = core | texturing | full (default full). PAINTER_MCP_TOOLS adds
 comma-separated tool names on top of a profile. Anything outside the profile is still
-reachable through painter_call (any bridge op by name).
+reachable through painter_call (any bridge op by name), and workflow steps and painter-cli
+can run the hidden tools themselves. painter_exec is in no profile, and with
+PAINTER_MCP_EXEC=off it is not offered at all (see safety.py).
 """
 from __future__ import annotations
 
@@ -18,7 +20,8 @@ CORE = [
     "painter_search_resources", "painter_insert_smart_material",
     "painter_get_parameters", "painter_set_parameters",
     "painter_screenshot", "painter_undo", "painter_history", "painter_batch",
-    "painter_export_textures", "asset_search", "asset_apply", "painter_selection",
+    "painter_export_textures", "painter_export", "asset_search", "asset_apply",
+    "painter_selection",
 ]
 
 TEXTURING = CORE + [
@@ -26,8 +29,10 @@ TEXTURING = CORE + [
     # insert_generator, add_mask. Rare or diagnostic: camera, pick, lookup, audit, baking
     # parameter editing (painter_bake_sets covers the usual bake).
     "painter_create_project", "painter_import_resource", "painter_apply_preset",
-    "painter_export_engine", "painter_bake", "painter_baking_status", "painter_bake_sets",
+    "painter_export_engine", "painter_export_presets", "painter_export_mesh",
+    "painter_bake", "painter_baking_status", "painter_bake_sets",
     "painter_set_channel", "painter_set_resolution", "painter_texture_set_tools",
+    "painter_channels",
     "painter_paint_stroke", "painter_paint_path", "painter_set_brush", "painter_get_brush",
     "painter_surface_load", "painter_surface_view", "painter_surface_readback",
     "painter_surface_reference", "painter_surface_paint", "painter_surface_build",
@@ -37,9 +42,17 @@ TEXTURING = CORE + [
     "asset_download", "asset_library", "painter_store_status", "painter_store_search",
     "painter_store_item", "painter_store_download",
     "painter_shader", "painter_symmetry", "painter_color_management", "painter_viewport_settings",
+    # what works on this machine (read-only); the smoke test, undo check and API probe are
+    # diagnostics and stay in the full set
+    "painter_capabilities",
+    # record / replay workflows (painter-cli runs them too)
+    "painter_workflow_record", "painter_workflow_run", "painter_workflows",
 ]
 
 PROFILES = {"core": CORE, "texturing": TEXTURING}
+
+#: tools a profile took off the model's list; workflows and painter-cli can still run them
+HIDDEN: dict[str, object] = {}
 
 
 def apply(mcp, env: dict[str, str] | None = None) -> list[str]:
@@ -56,6 +69,7 @@ def apply(mcp, env: dict[str, str] | None = None) -> list[str]:
     removed = []
     for tool in list(mcp._tool_manager.list_tools()):
         if tool.name not in keep:
+            HIDDEN[tool.name] = tool
             mcp.remove_tool(tool.name)
             removed.append(tool.name)
     return removed

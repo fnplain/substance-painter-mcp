@@ -1147,11 +1147,23 @@ def _effect_position(params: dict[str, Any]) -> tuple[Any, Any, bool]:
     raise OpError("stack: 'mask' or 'content'.", kind="bad_params")
 
 
-def _levels(node: Any, values: dict[str, Any], channel: Any = None) -> None:
+def _levels(node: Any, values: dict[str, Any], channel: Any = None) -> dict[str, Any] | None:
+    """Set a levels effect's channel and values; ``curve`` ([[in, out], ...]) is fitted to
+    levels settings (curves.fit_levels), and the fit is returned."""
     if channel is not None:
         node.affected_channel = channel
     if not values:
-        return
+        return None
+    fit = None
+    if "curve" in values:
+        from .curves import fit_levels
+
+        values = dict(values)
+        try:
+            fit = fit_levels(values.pop("curve"))
+        except ValueError as exc:
+            raise OpError(str(exc), kind="bad_params") from exc
+        values = {**fit["parameters"], **values}  # explicit values win over the fit
     current = node.get_parameters()
     rgb = isinstance(getattr(current, "input_min", None), (tuple, list))
     for key, val in values.items():
@@ -1161,7 +1173,7 @@ def _levels(node: Any, values: dict[str, Any], channel: Any = None) -> None:
         if key not in ("input_min", "input_max", "gamma", "output_min", "output_max"):
             raise OpError(
                 f"levels has no {key!r} (input_min, input_max, gamma, output_min, output_max, "
-                "clamp).",
+                "clamp, curve).",
                 kind="bad_params",
             )
         if rgb:
@@ -1170,6 +1182,7 @@ def _levels(node: Any, values: dict[str, Any], channel: Any = None) -> None:
             val = float(val[0]) if isinstance(val, list) else float(val)
         setattr(current, key, val)
     node.set_parameters(current)
+    return fit
 
 
 def _compare(node: Any, values: dict[str, Any], stack: Any) -> None:
@@ -1326,7 +1339,14 @@ def effects_insert(params: dict[str, Any]) -> dict[str, Any]:
     """Insert one effect (see insert_effect for the parameters), as one undo step."""
     with scope.modification(f"Claude: {params.get('kind', 'effect')}"):
         nodes = insert_effect(params)
-    return {"inserted": [inspect_node(n) for n in nodes]}
+    out: dict[str, Any] = {"inserted": [inspect_node(n) for n in nodes]}
+    curve = (params.get("parameters") or {}).get("curve")
+    if params.get("kind") == "levels" and curve is not None:  # how close the levels settings came to the asked-for curve
+        from .curves import fit_levels
+
+        fit = fit_levels(curve)
+        out["curve_fit"] = {k: v for k, v in fit.items() if k != "parameters"}
+    return out
 
 
 @op("layers.instance")

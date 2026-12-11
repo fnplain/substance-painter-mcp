@@ -17,6 +17,7 @@ except ModuleNotFoundError:             # mcp 2.x renamed FastMCP to MCPServer
     from mcp.server.mcpserver import Image
     from mcp.server.mcpserver import MCPServer as FastMCP
 
+from . import safety
 from .bridge import BridgeError, PainterBridge
 
 mcp = FastMCP(
@@ -33,7 +34,21 @@ mcp = FastMCP(
         "Anything without a tool: painter_list_ops then painter_call."
     ),
 )
-_bridge = PainterBridge()
+# Every new connection first applies this server's safety settings in the plugin
+# (bridge.restrict); an older plugin that cannot is checked here instead (safety.py).
+_bridge = PainterBridge(restrictions=safety.restrict_params(), precheck=safety.precheck)
+
+
+def _project_dir() -> str | None:
+    """The open project's folder (for the "<project>" folder in the safety settings)."""
+    import os
+
+    info = _bridge.call("project.info", {}, timeout=10)
+    path = (info or {}).get("file_path")
+    return os.path.dirname(os.path.abspath(path)) if path else None
+
+
+safety.P.project_dir_lookup = _project_dir  # for the "<project>" folder, asked only when set
 
 
 def _call(op: str, params: dict[str, Any] | None = None, timeout: float | None = None) -> str:
@@ -58,9 +73,17 @@ def painter_status() -> str:
     """Check whether Substance Painter is reachable and report versions.
 
     Call this first if anything else fails — it distinguishes "Painter isn't
-    running" from "the operation was invalid".
+    running" from "the operation was invalid". Also reports the safety settings (exec mode,
+    allowed folders) and whether the Painter plugin enforces them.
     """
-    return _call("app.info", timeout=10)
+    text = _call("app.info", timeout=10)
+    try:
+        out = json.loads(text)
+    except ValueError:
+        return text
+    if isinstance(out, dict):
+        out["safety"] = safety.describe(_bridge)
+    return json.dumps(out, indent=2, default=str)
 
 
 @mcp.tool()
@@ -74,7 +97,8 @@ def painter_call(op: str, params_json: str = "{}") -> str:
     """Invoke any bridge operation directly.
 
     Escape hatch for operations without a dedicated tool. Use painter_list_ops
-    to discover names.
+    to discover names. The safety settings apply here too: "python.exec" follows the exec
+    mode, and file paths in params are checked (painter_status shows the settings).
 
     Args:
         op: Operation name, e.g. "layers.tree".
@@ -86,7 +110,14 @@ def painter_call(op: str, params_json: str = "{}") -> str:
         return json.dumps({"error": f"params_json is not valid JSON: {exc}"})
     if not isinstance(params, dict):
         return json.dumps({"error": "params_json must be a JSON object"})
+    if op == "bridge.reload":
+        return json.dumps({"error": _RELOAD_REFUSED})
     return _call(op, params)
+
+
+_RELOAD_REFUSED = ("bridge.reload is not available through the MCP tools: it would restart the "
+                   "plugin under requests that are still running. Run scripts/reload_plugin.py, "
+                   "or turn the plugin off and on again in Painter's Python menu.")
 
 
 # ---------------------------------------------------------------------------
@@ -108,34 +139,74 @@ def painter_create_project(
     normal_map_format: str | None = None,
     import_cameras: bool | None = None,
     project_workflow: str | None = None,
+    tangent_space_mode: str | None = None,
+    mesh_unit_scale: float | None = None,
+    auto_unwrap_json: str | bool | dict | None = None,
+    usd_json: str | dict | None = None,
+    gltf_json: str | dict | None = None,
+    mesh_map_file_paths_json: str | list | None = None,
+    export_path: str | None = None,
+    default_save_path: str | None = None,
 ) -> str:
-    """Create a project from a mesh.
+    """Create a project from a mesh, with Painter's project settings.
 
     Args:
-        mesh_file_path: Absolute path to the low-poly mesh (fbx, obj, dae, ply, usd).
-        template_file_path: Optional .spt template.
-        default_texture_resolution: Texture set resolution in pixels, e.g. 4096.
+        mesh_file_path: Absolute path to the low-poly mesh (fbx, obj, dae, ply, abc, gltf, glb,
+            usd, usda, usdc, usdz).
+        template_file_path: Optional .spt template (these settings override it).
+        default_texture_resolution: Texture set size, a power of two from 128 to 8192.
         normal_map_format: "OpenGL" or "DirectX".
+        tangent_space_mode: "PerVertex" or "PerFragment" (per pixel).
         import_cameras: Import cameras from the mesh file.
         project_workflow: "UVTile" for a UDIM mesh (one texture set per material holding its
-            UV tiles; the surface engine paints each tile), "Default" otherwise. Can only be
-            chosen at creation.
+            UV tiles), "Default" otherwise, "TextureSetPerUVTile" (legacy). Only at creation.
+        mesh_unit_scale: Scale for meshes without units (.obj not in centimetres); 0 = the
+            file's own.
+        auto_unwrap_json: true, or options: {"recompute_seams", "recompute_uv_islands",
+            "recompute_packing", "margin_size" (0-20), "island_orientation" (RotateFreely,
+            AlignWith3DMesh, KeepOriginal), "avoid_elongated_uv_islands", "create_fewer_seams",
+            "uv_tiles": {"count": n} or {"texel_density": d, "reference_resolution": r}
+            (UDIM projects)}. Unwraps the mesh on import.
+        usd_json: USD import options {"scope_name": "/root/geo", "variants": [{"primPath",
+            "setName", "selectionName"}], "subdivision_level", "frame"}.
+        gltf_json: glTF import options {"invert_normal_maps": true}.
+        mesh_map_file_paths_json: Baked mesh map images to import with the mesh.
+        export_path: Default texture export folder of the project.
+        default_save_path: Default folder for saving the project.
     """
     params: dict[str, Any] = {"mesh_file_path": mesh_file_path}
-    if template_file_path:
-        params["template_file_path"] = template_file_path
-    if default_texture_resolution:
-        params["default_texture_resolution"] = default_texture_resolution
-    if normal_map_format:
-        params["normal_map_format"] = normal_map_format
-    if import_cameras is not None:
-        params["import_cameras"] = import_cameras
-    if project_workflow:
-        params["project_workflow"] = project_workflow
+    try:
+        for key, value in (("auto_unwrap", auto_unwrap_json), ("usd", usd_json), ("gltf", gltf_json),
+                           ("mesh_map_file_paths", mesh_map_file_paths_json)):
+            if value is None or value == "":
+                continue
+            if isinstance(value, str) and value.strip().lower() in ("true", "false"):
+                value = value.strip().lower() == "true"
+            params[key] = value if isinstance(value, (bool, dict, list)) else _json_arg(value, key)
+    except ValueError as exc:
+        return json.dumps({"error": str(exc)})
+    for key, value in (("template_file_path", template_file_path),
+                       ("default_texture_resolution", default_texture_resolution),
+                       ("normal_map_format", normal_map_format), ("import_cameras", import_cameras),
+                       ("project_workflow", project_workflow), ("tangent_space_mode", tangent_space_mode),
+                       ("mesh_unit_scale", mesh_unit_scale), ("export_path", export_path),
+                       ("default_save_path", default_save_path)):
+        if value is not None and value != "":
+            params[key] = value
     created = _call("project.create", params)
     if '"error"' in created:
         return created
-    return _wait_until_project_ready()
+    try:
+        applied = {k: v for k, v in json.loads(created).items() if k in ("settings", "notes")}
+    except ValueError:
+        applied = {}
+    ready = _wait_until_project_ready()
+    if not applied:
+        return ready
+    try:
+        return json.dumps({**json.loads(ready), **applied}, indent=2, default=str)
+    except ValueError:
+        return ready
 
 
 @mcp.tool()
@@ -277,7 +348,8 @@ def painter_bake(
 
     Baking is asynchronous in Painter's API. With ``wait`` this polls until the
     bake finishes and returns the final status; otherwise it returns as soon as
-    the bake has started and you can poll painter_baking_status yourself.
+    the bake has started and you can poll painter_baking_status yourself. Painter is put
+    back in the mode it was in before the bake (it switches to its Baking mode to bake).
 
     Args:
         texture_set: Texture set name; defaults to the first one.
@@ -315,9 +387,30 @@ def painter_bake(
 
 
 @mcp.tool()
-def painter_baking_status() -> str:
-    """Report progress of the current or most recent bake."""
-    return _call("baking.status", timeout=15)
+def painter_baking_status(cancel: bool = False, stop_running: bool = False) -> str:
+    """Progress of the current or most recent bake (painter_bake) and bake queue
+    (painter_bake_sets): running, progress, sets done with their status and time, sets
+    pending.
+
+    cancel=true on a queue skips the sets not started; the set Painter is baking finishes and
+    the settings the queue changed are put back. stop_running=true also stops that set (and
+    a single painter_bake is always stopped): the stop is sent once Painter has really
+    started the bake, because a stop sent at once wedged Painter 12.2's bake for good.
+    """
+    out: dict[str, Any] = {}
+    stop_single = cancel
+    try:
+        params = {"cancel": True, "stop_running": stop_running} if cancel else {}
+        out["queue"] = _bridge.call("bake.run", params, timeout=15)
+        stop_single = cancel and not out["queue"].get("cancelled")
+    except BridgeError as exc:  # e.g. a bridge without the queue: still report the single bake
+        out["queue"] = {"error": str(exc), "kind": exc.kind}
+    try:
+        op = "baking.cancel" if stop_single else "baking.status"
+        out["bake"] = _bridge.call(op, {}, timeout=15)
+    except BridgeError as exc:
+        out["bake"] = {"error": str(exc), "kind": exc.kind}
+    return json.dumps(out, indent=2, default=str)
 
 
 # ---------------------------------------------------------------------------
@@ -1233,14 +1326,18 @@ def painter_add_reference(
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool()
-def painter_exec(code: str) -> str:
-    """Execute Python inside Substance Painter.
+def painter_exec(code: str, timeout: float = 30) -> str:
+    params: dict[str, Any] = {"code": code}
+    if safety.POLICY.exec_mode == "restricted":
+        params["timeout"] = timeout
+    return _call("python.exec", params, timeout=max(60.0, float(timeout) + 30.0))
 
-    Last resort for things no tool covers. Assign to a variable named `result`
-    to return a value. The substance_painter modules are already in scope.
-    """
-    return _call("python.exec", {"code": code})
+
+# The description says what the exec mode allows; with PAINTER_MCP_EXEC=off the tool is not
+# offered at all (python.exec through painter_call / painter_batch is refused too).
+painter_exec.__doc__ = safety.EXEC_DOCS.get(safety.POLICY.exec_mode, safety.EXEC_DOCS["full"])
+if safety.POLICY.exec_mode != "off":
+    mcp.tool()(painter_exec)
 
 
 def main() -> None:
@@ -1402,6 +1499,9 @@ def painter_batch(calls_json: str | list[Any], name: str = "Claude: batch", dry_
         calls = _json_arg(calls_json, "calls_json")
     except ValueError as exc:
         return json.dumps({"error": str(exc)})
+    if isinstance(calls, list) and any(isinstance(c, dict) and c.get("op") == "bridge.reload"
+                                       for c in calls):
+        return json.dumps({"error": _RELOAD_REFUSED})
     return _call("bridge.batch", {"calls": calls, "name": name, "dry_run": dry_run, "rollback": rollback,
                                   "diff": diff}, timeout=600)
 
@@ -1485,10 +1585,21 @@ def painter_texture_sets() -> str:
     return _call("textureset.list", {})
 
 
+def _sets_arg(value: Any) -> Any:
+    """Texture sets: None, "*" / "all", a bare name, or a JSON list of names."""
+    if value is None or isinstance(value, list):
+        return value
+    text = str(value).strip()
+    if text.lower() in ("*", "all"):
+        return "*"
+    return _json_arg(text, "texture_set") if text.startswith("[") else text
+
+
 @mcp.tool()
 def painter_set_channel(channel: str, channel_format: str | None = None, remove: bool = False,
-                        texture_set: str | None = None, label: str | None = None) -> str:
-    """Add, change or remove a channel of a texture set.
+                        texture_set: str | list[str] | None = None, label: str | None = None,
+                        dry_run: bool = False) -> str:
+    """Add, change or remove a channel, on one texture set, several, or all.
 
     Args:
         channel: BaseColor, Height, Roughness, Metallic, Normal, Opacity, Emissive, AO,
@@ -1496,32 +1607,60 @@ def painter_set_channel(channel: str, channel_format: str | None = None, remove:
         channel_format: required to add or change: sRGB8 (colour), L8 / L16 / L16F / L32F
             (greyscale), RGB8 / RGB16 / RGB16F / RGB32F. E.g. Emissive sRGB8, Opacity L8,
             Height L16F.
-        remove: delete the channel (its painted content in every layer is lost; undoable).
-        texture_set: defaults to the first texture set.
+        remove: delete the channel. Its content in every layer is lost (undoable); the result
+            lists those layers under "content_lost_in".
+        texture_set: a name, "*" for every set, or a JSON list; default the first set.
+            Several sets are one undo step.
+        dry_run: report what would be added, changed or removed (and which layers would lose
+            content) without changing anything. painter_channels(action="usage") shows which
+            channels no layer uses.
     """
-    params: dict[str, Any] = {"channel": channel}
+    try:
+        params: dict[str, Any] = {"channel": channel}
+        sets = _sets_arg(texture_set)
+    except ValueError as exc:
+        return json.dumps({"error": str(exc)})
     if remove:
         params["remove"] = True
     elif not channel_format:
         return json.dumps({"error": "channel_format is required to add or change a channel"})
     else:
         params["format"] = channel_format
-    if texture_set:
-        params["texture_set"] = texture_set
+    if sets:
+        params["texture_set"] = sets
     if label:
         params["label"] = label
-    return _call("textureset.set_channel", params)
+    if dry_run:
+        params["dry_run"] = True
+    return _call("channels.set", params)
 
 
 @mcp.tool()
-def painter_set_resolution(size: int, texture_set: str | None = None) -> str:
-    """Set a texture set's resolution (128 .. 8192, power of two). Procedural layers and
-    this tool's masks are resolution independent; after changing it call painter_surface_load
-    again so new masks are compiled at the new size."""
-    params: dict[str, Any] = {"size": size}
-    if texture_set:
-        params["texture_set"] = texture_set
-    return _call("textureset.set_resolution", params)
+def painter_set_resolution(size: int | None = None, texture_set: str | list[str] | None = None,
+                           scale: float | None = None) -> str:
+    """Set texture set resolution (128 .. 8192, power of two), for one set, several or all in
+    one call.
+
+    Args:
+        size: the new size, e.g. 2048.
+        texture_set: a name, "*" for every set, or a JSON list; default the first set.
+        scale: instead of size, scale each set's own size: 0.5 halves, 2 doubles.
+
+    Sets already at the size are left alone. Procedural layers and this tool's masks are
+    resolution independent; after a change call painter_surface_load again so new masks are
+    compiled at the new size."""
+    try:
+        sets = _sets_arg(texture_set)
+    except ValueError as exc:
+        return json.dumps({"error": str(exc)})
+    params: dict[str, Any] = {}
+    if size is not None:
+        params["size"] = size
+    if scale is not None:
+        params["scale"] = scale
+    if sets:
+        params["texture_set"] = sets
+    return _call("textureset.resolution", params)
 
 
 @mcp.tool()
@@ -1573,6 +1712,7 @@ def painter_surface_reference(image_path: str, view: str = "top", mode: str = "s
     try:
         fit = _json_arg(fit_json, "fit_json")
         hide = _json_arg(hide_parts_json, "hide_parts_json") or []
+        safety.check_local(image_path, "read")
         r = _surface().reference(image_path, view, mode, fit, hide)
     except Exception as exc:  # noqa: BLE001
         return [json.dumps({"error": str(exc)})]
@@ -1728,6 +1868,7 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
     """
     try:
         doc = _json_arg(document_json, "document_json")
+        safety.check_document_files(doc)
         S = _surface()
         res = S.compile(doc)
         from .surface.service import check
@@ -1791,6 +1932,7 @@ def painter_surface_build(document_json: str | dict[str, Any], group: str = "Cla
     """
     try:
         doc = _json_arg(document_json, "document_json")
+        safety.check_document_files(doc)
         doc.setdefault("group", group)
         scene, err = _call_raw("surface.scene", {}, timeout=60)
         if scene is None:
@@ -1821,8 +1963,19 @@ def painter_surface_build(document_json: str | dict[str, Any], group: str = "Cla
 # tools_pro: texturing tools beyond plain wrappers (fills, effects, recipes, display, ...);
 # tools_display: shaders per texture set, colour management, Display Settings, symmetry, selection;
 # tools_assets: finding, downloading and applying materials (Painter may be closed, except
-# for apply); profiles: optional smaller tool set (PAINTER_MCP_PROFILE=core|texturing)
+# for apply); tools_events: events and background jobs; tools_export: export with any preset,
+# saved .spexp presets, mesh export; tools_workflow: record tool calls as named workflows and
+# replay them; profiles: optional smaller tool set (PAINTER_MCP_PROFILE=core|texturing)
 from . import profiles as _profiles  # noqa: E402
-from . import tools_assets, tools_display, tools_events, tools_pro  # noqa: E402,F401
+from . import (  # noqa: E402,F401
+    tools_assets,
+    tools_channels,  # channels, bake maps, texture sets
+    tools_display,
+    tools_events,
+    tools_export,
+    tools_pro,
+    tools_safety,
+    tools_workflow,
+)
 
 _profiles.apply(mcp)
