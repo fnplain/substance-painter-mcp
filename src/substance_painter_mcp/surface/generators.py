@@ -32,8 +32,10 @@ def _grunge(comp, at, dom, seed, scale):
     return comp._noise({"scale": float(scale), "octaves": 4, "seed": int(seed)}, at, dom)
 
 
-def _edge_band(comp, at, dom, kind, min_angle, radius):
+def _edge_band(comp, at, dom, kind, min_angle, radius, min_chain=0.0):
     a = {"kind": kind, "min_angle": float(min_angle)}
+    if min_chain > 0:
+        a["min_chain"] = float(min_chain)
     return F.band_v(at, dom, comp._edges(a, F.band_spacing(radius, comp.mesh.diag)), radius, 1.0)
 
 
@@ -92,24 +94,34 @@ def dirt(comp, a, at, dom):
 
     ``level`` widens the film roughly linearly (occlusion above 1 - level is full strength,
     a linear ramp below), ``contrast`` steepens the ramp around its middle, ``grunge``
-    modulates the film (up to ~60 % at grunge 1, ~30 % at the usual 0.5) instead of
-    thresholding it, so there are no isolated full-strength specks."""
+    modulates the film instead of thresholding it (about 20 % in the core, 40 % at the
+    outer edge at grunge 0.5) and wobbles where the edge falls, so the edge is not an even
+    drawn band. Concave creases thicken the film only where they are occluded, so small
+    surface details do not leave isolated dots."""
     tex = at.tex_med
     dom = np.asarray(dom)
-    crease = _edge_band(comp, at, dom, "concave", 25, tex * 16)
+    # creases from chains shorter than ~3 band widths are the rims of small details (bumps,
+    # fasteners): they would paint isolated round dots, not grime along a junction
+    crease = _edge_band(comp, at, dom, "concave", 25, tex * 16, min_chain=tex * 48)
     # open skin on a convex body still sees ~0.9 of the sky: measure occlusion from there
-    occ = np.clip((0.95 - _ao_broad(comp, at, dom)) / 0.75 + 0.5 * crease, 0, 1)
+    base = np.clip((0.95 - _ao_broad(comp, at, dom)) / 0.75, 0, 1)
+    # creases count only where something actually shadows them: the short concave edges of
+    # small surface details (bumps, fasteners) would otherwise paint rows of round dots
+    occ = np.clip(base + 0.5 * crease * np.clip(base / 0.15, 0, 1), 0, 1)
     level = float(np.clip(a.get("level", 0.75), 0, 1))
     contrast = float(np.clip(a.get("contrast", 0.5), 0, 1))
+    amount = float(np.clip(a.get("grunge", 0.3), 0, 1))
+    on = np.nonzero(occ > 0.002)[0]               # grunge only where there is dirt to break up
+    g = None
+    if amount > 0 and len(on):
+        g = _dirt_grunge(comp, at, dom[on], a.get("seed", 0))
+        occ[on] *= 1 + 0.8 * amount * (g - 0.5)   # moves the edge in and out; no new spots
     film = np.clip(occ / max(1.0 - level, 0.05), 0, 1)
     if contrast > 0:
         film = np.clip((film - 0.5) * (1 + 1.5 * contrast) + 0.5, 0, 1)
-    amount = float(np.clip(a.get("grunge", 0.3), 0, 1))
-    if amount > 0:
-        on = np.nonzero(film > 0.004)[0]          # grunge only where there is dirt to break up
-        if len(on):
-            g = _dirt_grunge(comp, at, dom[on], a.get("seed", 0))
-            film[on] *= 1 - 0.6 * amount * (1 - g)
+    if g is not None:
+        f = film[on]
+        film[on] = f * (1 - amount * (0.4 + 0.6 * (1 - f)) * (1 - g))
     return film.astype(np.float32)
 
 

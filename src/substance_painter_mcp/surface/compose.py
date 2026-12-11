@@ -343,11 +343,13 @@ class Compiler:
 
     def _edges(self, a, spacing):
         key = ("edges", a.get("kind", "convex"), float(a.get("min_angle", 40)), json.dumps(a.get("parts")),
-               bool(a.get("respect_smoothing", True)), spacing)
+               bool(a.get("respect_smoothing", True)), spacing, float(a.get("min_chain", 0)))
         smp = self.shared.get(key)
         if smp is None:
             pl = E.feature_edges(self.mesh, key[2], key[1], a.get("parts"),
                                  respect_smoothing=key[4])
+            if key[6] > 0:
+                pl = E.drop_short_chains(pl, key[6])
             smp = self.shared[key] = F.Samples(pl, spacing)
         return smp
 

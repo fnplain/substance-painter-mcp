@@ -40,3 +40,15 @@ def test_smoothing_keeps_thin_shell_skins_apart_and_joins_texture_sets():
     for k in out:
         assert len(part[k]) == len(out[k])
         assert np.abs(part[k] - out[k]).mean() < 0.02
+
+
+def test_drop_short_chains_keeps_long_junctions_only():
+    from substance_painter_mcp.surface.edges import drop_short_chains
+
+    def e(a, b):
+        return {"points": [np.array(a, float), np.array(b, float)], "normals": [np.zeros(3)] * 2}
+
+    long = [e((i, 0, 0), (i + 1, 0, 0)) for i in range(10)]          # 10 units, one chain
+    bump = [e((0, 5, 0), (0.5, 5, 0)), e((0.5, 5, 0), (0.5, 5.5, 0))]  # 1 unit rim of a small detail
+    kept = drop_short_chains(long + bump, 3.0)
+    assert len(kept) == 10 and all(k["points"][0][1] == 0 for k in kept)
