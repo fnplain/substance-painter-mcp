@@ -356,8 +356,9 @@ def test_rivets_hold_their_size_in_texels_on_stretched_uvs(tmp_path):
     r = A.inspect(mesh, at, res["layers"][0]["masks"])
     assert "subtexel_dots" not in r["issues"], r["issues"]
     assert "speck" not in r["issues"], r["issues"]
-    assert res["adjusted"]["rivets"]["M"]["painted_diameter_max"] >= 2.5 * 10 / (0.1 * 256) * 0.95
+    assert res["adjusted"]["rivets"]["painted_diameter_max"] >= 2.5 * 10 / (0.1 * 256) * 0.95
     assert "rivets_too_small_for_uvs" not in res["adjusted"]
+    assert 0 < res["adjusted"]["rivets"]["grown_past_typical"] < res["adjusted"]["rivets"]["rivets"]
 
 
 def test_lines_hold_their_width_in_texels_on_stretched_uvs(tmp_path):

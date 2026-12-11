@@ -597,8 +597,11 @@ class Compiler:
                                            for wg, pl in groups], short)
             groups, short = got
             if len(groups) > 1 or (groups and groups[0][0] > w):
+                length = {wg: len(sm) * sm.spacing for wg, sm in groups}
                 self.adjusted.setdefault("lines", {})[f"width {w:g}"] = {
                     "painted_width_max": round(max(wg for wg, _ in groups), 4),
+                    "widened_share_of_length": round(sum(v for wg, v in length.items() if wg > w * 1.05)
+                                                     / max(sum(length.values()), 1e-12), 3),
                     "why": f"thinner than {mt:g} texels where the UVs are sparse (it would bead into dots)"}
             if short:
                 self.adjusted.setdefault("lines", {})["too_thin_for_uvs"] = {
@@ -622,11 +625,16 @@ class Compiler:
             if note:
                 self.adjusted["rivets_too_small_for_uvs"] = note
             if any(dg > 2 * r + 1e-9 for dg, _ in groups):
-                big = [dg for dg, sm in groups if dg > 2 * r + 1e-9]
-                self.adjusted.setdefault("rivets", {})[at.material if hasattr(at, "material") else "?"] = {
-                    "asked_diameter": round(2 * r, 3), "painted_diameter_max": round(max(big), 3),
-                    "enlarged": int(sum(sm.n_rivets for dg, sm in groups if dg > 2 * r + 1e-9)),
-                    "why": f"smaller than {mt:g} texels where they sit (local texel size)"}
+                # once per layer (all texture sets share the rivets): the size at a typical
+                # texel, and how many rivets grew past it because the UVs are sparse there
+                # (the largest texture-set median: the size every rivet had on that set before)
+                typical = max(2 * r, mt * max(float(x.tex_med) for x in self.atlases.values()))
+                self.adjusted["rivets"] = {
+                    "asked_diameter": round(2 * r, 4), "typical_diameter": round(typical, 4),
+                    "painted_diameter_max": round(max(dg for dg, _ in groups), 4),
+                    "rivets": int(sum(sm.n_rivets for _, sm in groups)),
+                    "grown_past_typical": int(sum(sm.n_rivets for dg, sm in groups if dg > typical * 1.1 + 1e-12)),
+                    "why": f"at least {mt:g} texels across where each rivet sits"}
             gate = float(a.get("gate_cos", 0.3))
             return np.maximum.reduce([F.curves_v(at, dom, sm, dg, gate) for dg, sm in groups]
                                      + [np.zeros(len(F._dom(at, dom)), np.float32)])
