@@ -102,3 +102,15 @@ def test_near_miss_end_is_welded(tube):
     log = []
     assert LW._weld_ends(lines, surf, tol, 2.5 * tol, log) == 1
     assert not [1 for i, e in LW.free_ends(lines, surf, tol) if i == 1 and e != 0]
+
+
+def test_hook_at_a_line_end_is_cut():
+    """A tracer's sideways jump at the start of a line would paint a blob there."""
+    pts = [[0.4, 5.0, 0.0], [1.3, 4.8, 0.0]] + [[1.5 + 1.0 * i, 0.0, 0.0] for i in range(60)]
+    plain = [[0.0, 20.0, 0.0] for _ in range(1)] + [[1.0 * i, 20.0, 0.0] for i in range(1, 60)]
+    lines = LW._lines([{"points": pts, "normals": None, "closed": False},
+                       {"points": plain, "normals": None, "closed": False}], 0.5)
+    log = []
+    assert LW._trim_hooks(lines, 1.0, 8.0, log) == 1
+    assert abs(lines[0].P[0][1]) < 0.6 and log[0]["end"] == 0
+    assert len(lines[1].P) == len(LW._lines([{"points": plain, "normals": None, "closed": False}], 0.5)[0].P)

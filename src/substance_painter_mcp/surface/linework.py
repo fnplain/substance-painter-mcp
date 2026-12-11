@@ -24,6 +24,8 @@ All tolerances are relative to the model's size.
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 from . import edges as E
@@ -514,6 +516,48 @@ def _drop_orphans(lines, surf, tol, min_len, log):
     return keep, n
 
 
+def _trim_hooks(lines, tol, max_hook, log, min_turn=60.0):
+    """A traced line sometimes starts or ends with a few points that jump sideways (the
+    tracer caught the wall of a recess or a neighbouring edge). Painted, that is a blob at the
+    end of the line. Cut an end piece shorter than max_hook that turns more than min_turn
+    away from the line it belongs to, unless it reaches another line."""
+    ix = _Index(lines)
+    cos_t = math.cos(math.radians(min_turn))
+    n = 0
+    for i, ln in enumerate(lines):
+        if ln.closed or len(ln.P) < 6 or ln.L < 4 * max_hook:
+            continue
+        for e in (0, 1):
+            P = ln.P if e == 0 else ln.P[::-1]
+            seg = np.linalg.norm(np.diff(P, axis=0), axis=1)
+            arc = np.concatenate([[0.0], np.cumsum(seg)])
+            cut = 0
+            for k in range(1, len(P) - 2):
+                if arc[k] > max_hook:
+                    break
+                j = int(np.searchsorted(arc, arc[k] + 2 * tol))
+                j = min(max(j, k + 1), len(P) - 1)
+                a, b = P[k] - P[0], P[j] - P[k]
+                la, lb = np.linalg.norm(a), np.linalg.norm(b)
+                if la < 1e-9 or lb < 1e-9:
+                    continue
+                if (a @ b) / (la * lb) < cos_t:
+                    cut = k
+            if not cut:
+                continue
+            end_idx = 0 if e == 0 else len(ln.P) - 1
+            if ix.others(ln.P[end_idx], tol, i, end_idx, 6) is not None:
+                continue
+            if e == 0:
+                ln.P, ln.N = ln.P[cut:], (None if ln.N is None else ln.N[cut:])
+            else:
+                ln.P, ln.N = ln.P[:len(ln.P) - cut], (None if ln.N is None else ln.N[:len(ln.N) - cut])
+            ln.L = _length(ln.P)
+            n += 1
+            log.append({"trimmed_hook": int(ln.meta.get("id", i)), "end": e, "points": int(cut)})
+    return n
+
+
 def _trim_stubs(lines, surf, tol, max_stub, log):
     """A free end that found nothing to meet is a stub poking into a panel. Cut it back to
     the last junction on its line when that is close; drop short lines that touch nothing."""
@@ -605,6 +649,7 @@ def repair(chains, surf: Surface, tol: float | None = None, reg_tol: float | Non
     lines, _ = _drop_orphans(lines, surf, tol, 0.006 * surf.diag, log)
     merged = _merge_views(lines, surf, reg_tol, log)
     lines, _ = _trim_doubles(lines, 1.6 * tol, step, log)
+    hooks = _trim_hooks(lines, tol, 2.5 * tol, log)
     ext = _extend(lines, surf, step, tol, log)
     lines, _ = _trim_doubles(lines, 1.6 * tol, step, log)
     welded = _weld_ends(lines, surf, tol, 2.5 * tol, log)
@@ -625,4 +670,5 @@ def repair(chains, surf: Surface, tol: float | None = None, reg_tol: float | Non
     keys = ("lines", "free_ends", "double_runs", "orphans", "off_surface_runs")
     return out, {"before": {k: before[k] for k in keys},
                  "after": {k: after[k] for k in keys},
-                 "merged_view_groups": merged, "extended_ends": ext, "welded_ends": welded, "trimmed_stubs": stubs, "audit": after, "log": log}
+                 "merged_view_groups": merged, "extended_ends": ext, "welded_ends": welded, "trimmed_stubs": stubs,
+                 "trimmed_hooks": hooks, "audit": after, "log": log}
