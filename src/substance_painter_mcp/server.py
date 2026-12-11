@@ -1820,8 +1820,9 @@ def painter_surface_build(document_json: str | dict[str, Any], group: str = "Cla
 
 # tools_pro: texturing tools beyond plain wrappers (fills, effects, recipes, display, ...);
 # tools_assets: finding, downloading and applying materials (Painter may be closed, except
-# for apply); profiles: optional smaller tool set (PAINTER_MCP_PROFILE=core|texturing)
+# for apply); tools_workflow: record tool calls as named workflows and replay them;
+# profiles: optional smaller tool set (PAINTER_MCP_PROFILE=core|texturing)
 from . import profiles as _profiles  # noqa: E402
-from . import tools_assets, tools_events, tools_pro  # noqa: E402,F401
+from . import tools_assets, tools_events, tools_pro, tools_workflow  # noqa: E402,F401
 
 _profiles.apply(mcp)
