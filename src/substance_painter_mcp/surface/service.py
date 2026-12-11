@@ -627,6 +627,7 @@ def check(session: Session, result: dict, layers=None, symmetric: bool = True) -
                                "double_runs": v["audit"]["double_runs"], "orphans": v["audit"]["orphans"],
                                "before_repair": v["before"], "extended_ends": v["extended_ends"],
                                "merged_view_groups": v["merged_view_groups"],
+                               "trimmed_hooks": v.get("trimmed_hooks", 0),
                                "look_at (free ends, world xyz)": v["audit"]["free_end_points"][:12],
                                "look_at (doubles, world xyz)": v["audit"]["double_points"][:8]}
                            for k, v in lw.items()}
