@@ -28,6 +28,9 @@ def fibonacci_dirs(n: int) -> np.ndarray:
 
 
 _AO_LOCK = threading.Lock()
+_AO_STRIDE = 3        # shadow look-ups on every n-th texel; smoothing fills the rest
+_SEED_CELL = 1.0      # smoothing seed voxel, in smoothing radii
+_SEED_K = 32          # seeds looked up per texel: room for every seed within the taper (~8 per sheet)
 
 
 def ambient_occlusion(mesh: Mesh, atlases: dict[str, Atlas], directions: int = 128, px: int = 1024,
@@ -39,7 +42,7 @@ def ambient_occlusion(mesh: Mesh, atlases: dict[str, Atlas], directions: int = 1
     with _AO_LOCK:          # texture sets compile in parallel threads: bake once, share
         if all(key in a.cache for a in atlases.values()):
             return {k: a.cache[key] for k, a in atlases.items()}
-        name = f"ao3_{directions}_{px}_{bias_px:g}_{smooth or 0:g}"
+        name = f"ao4_{directions}_{px}_{bias_px:g}_{smooth or 0:g}"
         disk = {k: a.aux_load(name) for k, a in atlases.items()}      # 6 s on the jet, once per mesh
         if all(v is not None for v in disk.values()):
             for k, a in atlases.items():
@@ -48,7 +51,7 @@ def ambient_occlusion(mesh: Mesh, atlases: dict[str, Atlas], directions: int = 1
         if smooth:
             # smoothing pools texels into seeds of ~2.5 texels, so shadow lookups on every
             # 3rd texel carry the same information at a third of the cost
-            sub = {k: np.arange(0, a.N, 3) for k, a in atlases.items()}
+            sub = {k: np.arange(0, a.N, _AO_STRIDE) for k, a in atlases.items()}
             raw = _bake(mesh, atlases, directions, px, bias_px, sub=sub)
             tex = float(np.median([a.tex_med for a in atlases.values()]))
             out = smooth_surface(atlases, raw, smooth * tex, sub=sub)
@@ -73,7 +76,7 @@ def broad_occlusion(mesh: Mesh, atlases: dict[str, Atlas], radius: float = 16.0)
     with _AO_LOCK:
         if all(key in a.cache for a in atlases.values()):
             return {k: a.cache[key] for k, a in atlases.items()}
-        name = f"aobroad3_{radius:g}"
+        name = f"aobroad4_{radius:g}"
         disk = {k: a.aux_load(name) for k, a in atlases.items()}
         if any(v is None for v in disk.values()):
             tex = float(np.median([a.tex_med for a in atlases.values()]))
@@ -87,9 +90,11 @@ def broad_occlusion(mesh: Mesh, atlases: dict[str, Atlas], radius: float = 16.0)
         return {k: a.cache[key] for k, a in atlases.items()}
 
 
-def depth_map(mesh: Mesh, cam, budget: int = 1 << 22) -> np.ndarray:
+def depth_map(mesh: Mesh, cam, budget: int = 1 << 22, far: bool = False):
     """Nearest depth per pixel (inf = empty), depth-only rasterization (no G-buffer).
-    Fragments are reduced with a sort instead of ufunc.at, which is several times faster."""
+    Fragments are reduced with a sort instead of ufunc.at, which is several times faster.
+    ``far=True`` also returns the farthest depth (-inf = empty): the nearest surface seen
+    from the opposite direction, so one rasterization serves two shadow directions."""
     W, H = cam.width, cam.height
     sx, sy, sd = cam.project(mesh.V)
     Fv = mesh.F_v
@@ -105,6 +110,7 @@ def depth_map(mesh: Mesh, cam, budget: int = 1 << 22) -> np.ndarray:
     bw, bh = x1[keep] - x0 + 1, y1[keep] - y0 + 1
     cnt = bw * bh
     z = np.full(H * W, np.inf)
+    zf = np.full(H * W, -np.inf) if far else None
     cs = np.cumsum(cnt)
     start, n = 0, len(cnt)
     while start < n:
@@ -129,7 +135,14 @@ def depth_map(mesh: Mesh, cam, budget: int = 1 << 22) -> np.ndarray:
         zc = np.full(H * W, np.inf)
         zc[pix[o]] = d[o]
         np.minimum(z, zc, out=z)
+        if far:
+            o = o[::-1]                              # near first: the farthest write wins
+            zc[:] = -np.inf
+            zc[pix[o]] = d[o]
+            np.maximum(zf, zc, out=zf)
         start = stop
+    if far:
+        return z.reshape(H, W), zf.reshape(H, W)
     return z.reshape(H, W)
 
 
@@ -147,40 +160,48 @@ def _bake(mesh, atlases, directions, px, bias_px, max_dist=None, sub=None):
                 at.NRM[sel[k]].astype(np.float32)) for k, at in atlases.items()}
 
     def one(d):
+        # one rasterization, two light directions: +d reads the nearest depth, -d the farthest
         cam = R.Camera.ortho(-d, (0, 1, 0) if abs(d[1]) < 0.99 else (1, 0, 0), c, diag * 1.02, px, px)
-        z = depth_map(mesh, cam)
-        out = {}
+        z_near, z_far = depth_map(mesh, cam, far=True)
+        out = []
         for k, (p, n) in base.items():
-            w = np.clip(n @ d.astype(np.float32), 0, None)
-            on = np.nonzero(w > 0)[0]
-            if not len(on):
-                continue
-            x, y, dep = cam.project(p[on])
-            wo = w[on]
-            slope = np.sqrt(np.clip(1 - wo ** 2, 0, 1)) / np.maximum(wo, 0.2)
-            tol = pix_w * (bias_px + slope)
-            # bilinear percentage-closer lookup: soft shadow edges instead of pixel stairs
+            x, y, dep = cam.project(p)
             fx, fy = x - 0.5, y - 0.5
             x0, y0 = np.floor(fx).astype(np.int64), np.floor(fy).astype(np.int64)
             ax, ay = (fx - x0).astype(np.float32), (fy - y0).astype(np.float32)
-            lit = np.zeros(len(on), np.float32)
-            for dy, wy in ((0, 1 - ay), (1, ay)):
-                yi = np.clip(y0 + dy, 0, px - 1)
-                for dx, wx in ((0, 1 - ax), (1, ax)):
-                    xi = np.clip(x0 + dx, 0, px - 1)
-                    zz = z[yi, xi]
-                    hit = dep > zz + tol
-                    if max_dist:
-                        hit &= dep - zz <= max_dist
-                    lit += wx * wy * ~hit
-            out[k] = (on, lit * wo, wo)
+            nd = n @ d.astype(np.float32)
+            for sign, z in ((1.0, z_near), (-1.0, z_far)):
+                w = np.clip(sign * nd, 0, None)
+                on = np.nonzero(w > 0)[0]
+                if not len(on):
+                    continue
+                wo = w[on]
+                slope = np.sqrt(np.clip(1 - wo ** 2, 0, 1)) / np.maximum(wo, 0.2)
+                tol = pix_w * (bias_px + slope)
+                dn = dep[on]
+                xo, yo, axo, ayo = x0[on], y0[on], ax[on], ay[on]
+                # bilinear percentage-closer lookup: soft shadow edges instead of pixel stairs
+                lit = np.zeros(len(on), np.float32)
+                for dy, wy in ((0, 1 - ayo), (1, ayo)):
+                    yi = np.clip(yo + dy, 0, px - 1)
+                    for dx, wx in ((0, 1 - axo), (1, axo)):
+                        xi = np.clip(xo + dx, 0, px - 1)
+                        zz = z[yi, xi]
+                        gap = (dn - zz) * sign          # > 0: something lies between texel and light
+                        hit = gap > tol
+                        if max_dist:
+                            hit &= gap <= max_dist
+                        lit += wx * wy * ~hit
+                out.append((k, on, lit * wo, wo))
         return out
 
     vis = {k: np.zeros(len(b[0]), np.float32) for k, b in base.items()}
     wsum = {k: np.zeros(len(b[0]), np.float32) for k, b in base.items()}
     with ThreadPoolExecutor(4) as ex:
-        for res in ex.map(one, list(fibonacci_dirs(directions))):
-            for k, (on, v, w) in res.items():
+        # the upper half of a Fibonacci sphere plus its antipodes: an even spread of directions
+        half = fibonacci_dirs(max(2, directions))[: max(1, directions // 2)]
+        for res in ex.map(one, list(half)):
+            for k, on, v, w in res:
                 vis[k][on] += v
                 wsum[k][on] += w
     return {k: (vis[k] / np.maximum(wsum[k], 1e-9)).astype(np.float32) for k in atlases}
@@ -220,7 +241,7 @@ def smooth_surface(atlases: dict[str, Atlas], vals: dict[str, np.ndarray], radiu
                    sub: dict[str, np.ndarray] | None = None) -> dict[str, np.ndarray]:
     """Gaussian smoothing of per-texel values over the surface in world space.
 
-    Texels are pooled into seeds (voxel of 0.75 radius x normal octant), and every texel takes
+    Texels are pooled into seeds (voxel of one radius x normal octant), and every texel takes
     the Gaussian-weighted mean of its nearest seeds whose normals agree with its own. Being
     world-space and pooled across texture sets, it is seam-free by construction; the normal
     gate keeps the two skins of thin shells (wing trailing edges) apart. With ``sub``,
@@ -238,7 +259,7 @@ def smooth_surface(atlases: dict[str, Atlas], vals: dict[str, np.ndarray], radiu
     fallback = np.ones(len(P))          # texels with no agreeing seed nearby: own value, else open
     fallback[src] = A
     Ps, Ns = P[src], N[src]
-    vox = np.floor((Ps - Ps.min(0)) / (radius * 0.75)).astype(np.int64)
+    vox = np.floor((Ps - Ps.min(0)) / (radius * _SEED_CELL)).astype(np.int64)
     m = vox.max(0) + 1
     octant = (Ns[:, 0] > 0) * 1 + (Ns[:, 1] > 0) * 2 + (Ns[:, 2] > 0) * 4
     key = ((vox[:, 0] * m[1] + vox[:, 1]) * m[2] + vox[:, 2]) * 8 + octant
@@ -260,7 +281,7 @@ def smooth_surface(atlases: dict[str, Atlas], vals: dict[str, np.ndarray], radiu
         # within it (about 14 per surface sheet): a hard k-nearest cut-off would switch seeds
         # between neighbouring texels and leave single-texel steps (pinholes once dirt
         # multiplies the occlusion)
-        d, j = tree.query(P[b:b + step], k=40, distance_upper_bound=cut, workers=-1)
+        d, j = tree.query(P[b:b + step], k=_SEED_K, distance_upper_bound=cut, workers=-1)
         ok = np.isfinite(d)
         j = np.where(ok, j, 0)
         g = np.maximum(np.exp(-0.5 * (np.where(ok, d, cut) / radius) ** 2) - floor, 0) * ok
