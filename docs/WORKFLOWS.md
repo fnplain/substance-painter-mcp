@@ -76,8 +76,10 @@ number, and the other way round.
 * **Trial** (`trial=true`): runs it for real, reports what changed in the layer stacks,
   then undoes it and checks nothing was left behind. Steps whose effect is outside Painter's
   undo history are skipped and listed: export, bake, save, open, downloads, project and
-  texture set settings, `painter_exec`, background jobs, event waits, and batches or raw ops
-  that hold such calls. Camera and brush changes run, and are listed as not put back.
+  texture set settings, shaders, colour management and display settings, `painter_exec`,
+  background jobs, event waits, and batches or raw ops that hold such calls. Camera, brush,
+  symmetry and selection changes run (later paint steps need them), and are listed as not
+  put back.
 * **Errors** (`on_error`): `rollback` (default) undoes what the run did and checks the layer
   stacks are back as they were; `stop` keeps what ran; `continue` carries on. A step marked
   `"optional": true` may fail without stopping the run.
@@ -90,7 +92,7 @@ result or the error, seconds), and when it applies `failed_at`, `error`, `rolled
 
 ## The format
 
-A workflow is a JSON file in the library folder (`~/.substance_painter_mcp/workflows`, or
+A workflow is a JSON file in the library folder (`~/.substance-painter-mcp/workflows`, or
 `$PAINTER_MCP_WORKFLOWS`), one file per workflow, or any `.json` file passed by path.
 
 ```json
@@ -182,8 +184,12 @@ painter-cli workflow export "rusty trim" rusty.json
 
 | Variable | Default | Meaning |
 | -- | -- | -- |
-| `PAINTER_MCP_WORKFLOWS` | `~/.substance_painter_mcp/workflows` | Workflow library, running recording and journal |
+| `PAINTER_MCP_WORKFLOWS` | `~/.substance-painter-mcp/workflows` | Workflow library, running recording and journal |
 | `PAINTER_MCP_JOURNAL` | `1` | `0` turns off the journal of recent calls |
+
+Files named by path (a workflow file, an included workflow, `name=@file`, `--out`,
+`workflow export`) go through the same file checks as the tools' own file arguments. The
+library folder itself is always allowed.
 
 ## Limits
 

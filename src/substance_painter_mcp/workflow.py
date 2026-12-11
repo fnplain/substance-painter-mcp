@@ -63,7 +63,7 @@ READ_ONLY_OPS = frozenset({
     "app.info", "bridge.ping", "project.info", "project.status", "project.idle",
     "project.validate", "project.audit", "layers.tree", "layers.find", "layers.inspect",
     "layers.snapshot", "history.list", "textureset.list", "stack.capture", "paint.viewport",
-    "paint.surface_lookup", "paint.get_brush", "surface.scene",
+    "paint.surface_lookup", "paint.get_brush", "surface.scene", "color.convert",
 })
 _READ_OP_VERBS = ("list", "info", "get", "tree", "find", "inspect", "snapshot", "status", "ping",
                   "search", "preflight", "audit")
@@ -85,10 +85,20 @@ OUTSIDE_HISTORY = {
     "painter_set_channel": "changes a texture set's channels",
     "painter_texture_set_tools": "changes texture set settings",
     "painter_display": "changes viewport display settings",
+    "painter_viewport_settings": "changes viewport display settings",
+    "painter_color_management": "changes colour management settings",
+    "painter_shader": "changes texture set shaders",
     "painter_exec": "runs arbitrary Python",
     "asset_download": "downloads files",
     "asset_apply": "imports resources into the project",
     "painter_store_download": "downloads from Adobe's store",
+}
+#: tools that only read when none of these arguments is given
+_SETTINGS_TOOLS = {
+    "painter_viewport_settings": ("settings_json", "renderer", "iray_settings_json"),
+    "painter_symmetry": ("enabled", "mode", "axis", "offset", "count", "angle_span", "flip_u", "flip_v",
+                         "display_json"),
+    "painter_selection": ("uids_json", "part", "texture_set", "tool"),
 }
 #: run in a trial (later paint steps need them) but not put back by an undo
 NOT_RESTORED = {
@@ -96,6 +106,10 @@ NOT_RESTORED = {
     "painter_set_brush": "changes the brush settings",
     "paint.set_camera": "moves the viewport camera",
     "paint.set_brush": "changes the brush settings",
+    "painter_symmetry": "changes symmetry settings",
+    "painter_selection": "changes the selection and the active tool",
+    "symmetry.set": "changes symmetry settings",
+    "selection.set": "changes the selection and the active tool",
 }
 #: op prefixes whose effect is in Painter's undo history (everything else counts as outside)
 _UNDOABLE_OP_PREFIXES = ("layers.", "fill.", "effects.", "effect.", "stack.apply", "mask.",
@@ -169,9 +183,28 @@ def read_text_file(f: Path) -> str:
 
 
 def workflow_dir() -> Path:
-    d = Path(os.environ.get("PAINTER_MCP_WORKFLOWS") or Path.home() / ".substance_painter_mcp" / "workflows")
+    """The library (also holds the running recording and the journal). The server's own
+    data lives in ~/.substance-painter-mcp, like the asset cache."""
+    d = Path(os.environ.get("PAINTER_MCP_WORKFLOWS") or Path.home() / ".substance-painter-mcp" / "workflows")
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def check_file(path: Path | str, access: str) -> Path:
+    """A file a caller named, outside the library: the server's safety settings decide
+    (safety.check_local, where this server has it; it raises ValueError when refused)."""
+    path = Path(path).expanduser()
+    try:
+        if path.resolve().is_relative_to(workflow_dir().resolve()):
+            return path
+    except OSError:
+        pass
+    try:
+        from . import safety
+    except ImportError:
+        return path
+    check = getattr(safety, "check_local", None)
+    return Path(check(str(path), access)) if check else path
 
 
 def safe_name(name: str) -> str:
@@ -249,6 +282,7 @@ def load(ref: Any) -> tuple[dict[str, Any], Path | None]:
         pass
     for f in candidates:
         if f.is_file():
+            f = check_file(f, "read")           # the library's own files pass as they are
             try:
                 wf = normalize(json.loads(read_text_file(f)))
             except json.JSONDecodeError as exc:
@@ -706,6 +740,13 @@ def is_read_only(tool: str, args: dict[str, Any] | None) -> bool:
         return (action or "poll") != "wait"
     if tool == "painter_jobs":
         return (action or "list") in ("status", "list")
+    if tool == "painter_shader":
+        return (action or "list") == "list" or (
+            action in ("parameters", "params") and args.get("values_json") is None and not args.get("reset"))
+    if tool == "painter_color_management":
+        return args.get("convert_json") is not None or (args.get("profile") is None and args.get("picking") is None)
+    if tool in _SETTINGS_TOOLS:
+        return not any(args.get(k) is not None for k in _SETTINGS_TOOLS[tool])
     return False
 
 
@@ -1410,7 +1451,7 @@ class Run:
                 else:
                     try:
                         sub, f = self.loader(step["workflow"])
-                    except WorkflowError as exc:
+                    except (ValueError, OSError) as exc:   # also a refused file
                         self.problems.append(f"{tag}: {exc}")
                     else:
                         ident = str(f) if f else step["workflow"]
@@ -1742,7 +1783,7 @@ class Run:
             return None, f"workflows included more than {MAX_DEPTH} deep"
         try:
             sub, f = self.loader(step["workflow"])
-        except WorkflowError as exc:
+        except (ValueError, OSError) as exc:
             return None, str(exc)
         ident = str(f) if f else step["workflow"]
         if ident in self._chain:
@@ -1777,6 +1818,6 @@ async def run(host: Host, ref: Any, provided: dict[str, Any] | None = None, *, d
     try:
         wf, f = loader(ref)
         runner = Run(host, dry_run=dry_run, trial=trial, on_error=on_error, verbose=verbose, loader=loader)
-    except (WorkflowError, OSError) as exc:
+    except (ValueError, OSError) as exc:      # WorkflowError, or a file the safety settings refuse
         return {"ok": False, "error": str(exc)}
     return await runner.execute(wf, dict(provided or {}), f)

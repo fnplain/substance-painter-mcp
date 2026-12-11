@@ -255,7 +255,8 @@ async def painter_workflow_run(workflow: str | dict[str, Any], vars_json: str | 
     trial: run it for real, report what changed in the layer stacks, then undo all of it and
       check that nothing was left behind. Steps whose effect is outside Painter's undo history
       (export, bake, save, downloads, project settings, batches holding such calls) are
-      skipped and listed; camera and brush changes run and are listed as not put back.
+      skipped and listed; camera, brush, symmetry and selection changes run and are listed
+      as not put back.
     on_error: "rollback" (default: undo what the run did and check the layer stacks are back),
       "stop" (keep it) or "continue".
     verbose: full step results instead of shortened ones.
@@ -281,7 +282,7 @@ async def painter_workflow_run(workflow: str | dict[str, Any], vars_json: str | 
 def painter_workflows(action: str = "list", name: str | None = None,
                       workflow_json: str | dict[str, Any] | None = None,
                       values_json: str | dict[str, Any] | None = None) -> str:
-    """The WORKFLOW LIBRARY (~/.substance_painter_mcp/workflows, or $PAINTER_MCP_WORKFLOWS).
+    """The WORKFLOW LIBRARY (~/.substance-painter-mcp/workflows, or $PAINTER_MCP_WORKFLOWS).
 
     action: "list"; "show" ``name``; "save" ``name`` + workflow_json (new or edited);
     "delete" ``name``; "parameterize" ``name`` + values_json {"var": recorded value}: every
@@ -325,7 +326,7 @@ def painter_workflows(action: str = "list", name: str | None = None,
                 return _err("parameterize needs values_json {\"variable\": recorded value}")
             wf, f = W.load(name)
             wf, counts = W.parameterize(wf, values)
-            W.save_to(f, wf) if f is not None else W.save(name, wf)
+            W.save_to(W.check_file(f, "write"), wf) if f is not None else W.save(name, wf)
             unused = [k for k, n in counts.items() if not n]
             out: dict[str, Any] = {"saved": wf.get("name") or name, "replaced": counts,
                                    "variables": {k: v.get("default") for k, v in wf["variables"].items()}}

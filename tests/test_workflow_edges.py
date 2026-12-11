@@ -197,6 +197,27 @@ def test_background_jobs_and_event_waits():
     assert args[3]["job_id"] == 3          # a job from before the recording stays as it was
 
 
+def test_display_tools_read_or_change():
+    ro = W.is_read_only
+    assert ro("painter_shader", {}) and ro("painter_shader", {"action": "parameters", "texture_set": "Body"})
+    assert not ro("painter_shader", {"action": "parameters", "values_json": {"Emissive": 1}})
+    assert not ro("painter_shader", {"action": "switch", "shader": "pbr-coated"})
+    assert ro("painter_color_management", {}) and ro("painter_color_management", {"convert_json": "#ff0000"})
+    assert not ro("painter_color_management", {"profile": "ACES"})
+    assert ro("painter_viewport_settings", {"include_iray": True})
+    assert not ro("painter_viewport_settings", {"settings_json": {"Shadows": True}})
+    assert ro("painter_symmetry", {"layer_uid": 5}) and not ro("painter_symmetry", {"enabled": True})
+    assert ro("painter_selection", {}) and not ro("painter_selection", {"uids_json": [5]})
+    assert W.op_is_read_only("color.convert") and W.op_is_read_only("symmetry.get")
+    out = W.outside_history
+    assert out({"tool": "painter_shader"}, {"action": "switch"}) and out({"tool": "painter_viewport_settings"}, {})
+    assert out({"tool": "painter_symmetry"}, {"enabled": True}) is None      # a trial runs it ...
+    assert W.not_restored({"tool": "painter_symmetry"})                        # ... and lists it
+    assert out({"op": "selection.set"}, {}) is None and W.not_restored({"op": "selection.set"})
+    assert out({"op": "color.set"}, {})
+    assert W.arg_ids({"uids_json": "[12, 13]"}) == [("i", 12), ("i", 13)]
+
+
 # ---------------------------------------------------------------------------
 # library and parameterize
 # ---------------------------------------------------------------------------
@@ -212,6 +233,43 @@ def test_parameterize_leaves_dollar_signs_and_refs_alone():
     assert W.resolve(args["name"], look) == "cost$Body"
     assert W.resolve(args["n"], look) == "US$ Wings"
     assert counts == {"ts": 2}
+
+
+def test_files_named_by_path_go_through_the_safety_check(painter, monkeypatch, tmp_path, capsys):  # noqa: F811
+    import types
+
+    import substance_painter_mcp as pkg
+
+    asked = []
+
+    def check_local(path, access, base_dir=None):
+        asked.append((access, path))
+        if "secret" in path:
+            raise ValueError(f"{path} is outside the allowed folders")
+        return path
+
+    fake = types.SimpleNamespace(check_local=check_local)
+    monkeypatch.setattr(pkg, "safety", fake, raising=False)
+    monkeypatch.setitem(__import__("sys").modules, "substance_painter_mcp.safety", fake)
+    P = painter
+    ok = tmp_path / "ok.json"
+    ok.write_text(json.dumps({"steps": [{"tool": "painter_status"}]}))
+    (tmp_path / "secret.json").write_text(ok.read_text())
+    assert P.tool("painter_workflow_run", workflow=str(ok), dry_run=True)["ok"]
+    refused = P.tool("painter_workflow_run", workflow=str(tmp_path / "secret.json"), dry_run=True)
+    assert not refused["ok"] and "outside the allowed folders" in refused["error"]
+    inc = P.tool("painter_workflow_run", dry_run=True,
+                 workflow={"steps": [{"workflow": str(tmp_path / "secret.json")}]})
+    assert not inc["ok"] and "outside the allowed folders" in inc["problems"][0]
+    P.tool("painter_workflows", action="save", name="lib", workflow_json={"steps": [{"tool": "painter_status"}]})
+    asked.clear()
+    assert P.tool("painter_workflow_run", workflow="lib", dry_run=True)["ok"]
+    assert asked == []                                  # the library's own files are not asked about
+    assert cli.main(["workflow", "export", "lib", str(tmp_path / "secret-out.json")]) == 1
+    assert "outside the allowed folders" in _out(capsys)["error"]
+    assert not (tmp_path / "secret-out.json").exists()
+    assert cli.main(["workflow", "save", "x", str(tmp_path / "secret.json")]) == 1
+    capsys.readouterr()
 
 
 def test_listing_skips_hidden_files(painter):  # noqa: F811

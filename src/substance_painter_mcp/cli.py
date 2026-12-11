@@ -88,10 +88,11 @@ def _read_at(value: str) -> str:
     if value == "@-":
         return sys.stdin.read().lstrip("\ufeff")
     if value.startswith("@"):
-        from .workflow import read_text_file
+        from .workflow import check_file, read_text_file
 
+        path = check_file(value[1:], "read")       # the server's safety settings, as for tools
         try:
-            return read_text_file(Path(value[1:]).expanduser())
+            return read_text_file(path)
         except (OSError, ValueError) as exc:
             raise UsageError(f"cannot read {value[1:]}: {exc}") from exc
     return value
@@ -219,7 +220,7 @@ class Cli:
             ext = "." + ("jpg" if fmt in ("jpeg", "jpg") else fmt)
             want = self.opts.get("--out")
             if want:
-                target = Path(want).expanduser()
+                target = self.W.check_file(want, "write")
                 if len(images) > 1:
                     target = target.with_name(f"{target.stem}-{i + 1}{target.suffix or ext}")
                 elif not target.suffix:
@@ -372,11 +373,12 @@ class Cli:
             if len(rest) != 2:
                 raise UsageError("workflow export NAME FILE")
             wf, _ = self.W.load(rest[0])
+            target = self.W.check_file(rest[1], "write")
             try:
-                Path(rest[1]).expanduser().write_text(json.dumps(wf, indent=1, ensure_ascii=False), encoding="utf-8")
+                target.write_text(json.dumps(wf, indent=1, ensure_ascii=False), encoding="utf-8")
             except OSError as exc:
                 raise UsageError(f"cannot write {rest[1]}: {exc}") from exc
-            self.emit_json({"exported": rest[0], "file": str(Path(rest[1]).expanduser())})
+            self.emit_json({"exported": rest[0], "file": str(target)})
             return EXIT_OK
         if sub == "parameterize":
             if len(rest) < 2:
