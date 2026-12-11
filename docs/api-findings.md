@@ -592,3 +592,64 @@ at 256 px and comparing with a baseline. Scripts and results: `wear-presets/live
   than map values around 0.5 (fitted from 7 balances); `position_invert` flips the side
   after the cut. With that, "bottom / top N % of the height" lands within about 3 % of the
   model's height (coverage 84 % vs 88 % of texels expected, 97 % vs 97 %, 3 % vs 3 %).
+
+## Display, shaders, colour, symmetry and selection, confirmed live (12.2, scratch copy, 2026-12-11)
+
+Two read-only widget probes, then two live runs of the new ops (48 of 50 steps, then the two
+fixed steps and 23 more). Viewport brightness was measured as the mean grey of the 3D view
+in a window capture taken after the view had redrawn.
+
+**Shaders.** `alg.shaders.instances()` lists `{id, label, shader, url}`;
+`alg.shaders.materials(id)` returns `{}` on 12.2. `alg.shaders.shaderInstancesToObject()`
+holds which texture set uses which instance (`texturesets: {name: {shader: label}}`) and
+every instance's parameters; `shaderInstancesFromObject(obj)` applies such an object, which
+is how one texture set gets its own instance (and how a saved setup is restored: the extra
+instance disappears again). `updateShaderInstance(id, url)` replaces an instance's shader
+for all its users, with `url` from `resource.identifier().url()` of a shelf shader
+(`pbr-metal-rough-with-alpha-blending`, `open-pbr`, `pbr-coated`, ...).
+`alg.shaders.parameters(id)` gives each parameter's label, group, range and default under
+`description.properties.default`, so parameters can be set by label and reset.
+`alg.texturesets.structure(name)` also has `shaderId` but is about 5 MB; avoid it.
+
+**Colour management.** In a colour-managed project `display.get_tone_mapping()` raises
+("The project is color managed ..."). `colormanagement.Color(...).working` is the working
+space value; `Color.convert(name)` accepts the configuration's colour-space names
+(`Linear`, `sRGB`, `ACES - ACEScg`, ...) but returns the input unchanged for a name it does
+not know, so names are checked against the configuration first: the list is the items of
+Display Settings' environment colour-space menu (`envmap_colorspace_combobox`) minus
+`Auto`. The view transform has no API: it is an unnamed combo box under
+`Alg::DisplayTransformsView` in each viewer's colour button (`Viewer3D`, `TextureViewer`),
+items "Default - sRGB", "Default - ACES sRGB", "Default - Display P3", "Default - Rec709",
+"Default - Rec2020", "Default - False Color", "Default - Raw". Setting it needs
+`setCurrentIndex` and `activated`: sRGB 67.4 → ACES 40.7 → sRGB 67.4 mean grey. The colour
+picker has its own `displaytransformsCombobox`, which does not change the viewport; the
+picking space is the combo under `Alg::PickingColorSpaceView`.
+
+**Display Settings.** No API for exposure, environment rotation, blur, shadows, post effects,
+camera or render settings; they are widgets of the `displaySettings` dock
+(`Alg::ViewerSettings`). Painter's sliders are `Alg::Slider` with a `title` label and a
+`value` line edit, set with `QMetaObject.invokeMethod(slider, "setValue", float)`. Effect
+groups are `Alg::GroupWidget` with a title button and an `enable` tool button; their sliders
+are disabled while the effect is off, so switches go first when turning on and last when
+turning off. "Activate Post Effects" is a checkable `QGroupBox`: PySide6 binds its
+`clicked` to the no-argument overload, so `clicked.emit(True)` raises; `clicked[bool]` works.
+Exposure +2 EV: 67.4 → 105.6, back to 67.4. Vignette (amount 1) with post effects on:
+67.4 → 52.8, back to 67.4. There is no MSAA setting; anti-aliasing is "Activate Temporal
+Anti-Aliasing / Accumulations". The renderer switch is the checkable action
+`rendering_mode` ("Rendering (Iray)", F10) and Iray's settings are the `irayParametersView`
+dock (found, not toggled).
+
+**Paint symmetry.** The toolbar's `symmetry` button (`Alg::ToolButtonMenu`) carries the
+checkable action `SYMMETRY` ("Enable symmetry", L); its popup builds
+`Alg::SymmetryParametersView` with a `type` combo (Mirror / Radial), radios `axis_x/y/z`,
+`flip_copy_u/v`, sliders `position_x/y/z` (only the current axis is enabled),
+`radial_count`, `radial_angle_span` and a "display" group. The widgets exist while hidden,
+so they are read and set without opening the popup. With a fill layer selected the same
+toolbar edits the fill's symmetry and is disabled under UV projection; fill symmetry is set
+through the API (`set_symmetry`, needs a 3D projection). With a lookup cache each symmetry
+read or write takes 0.1 to 0.2 s.
+
+**Widget lookups.** `QApplication.allWidgets()` lists thousands of widgets and one Python
+scan costs about 0.5 s; selection reads that scanned once per tool took about 5 s. Docks,
+menus, tool buttons and actions are now found once and reused while Painter keeps them
+(selection.get 0.5 s on the first call, then under 10 ms).
