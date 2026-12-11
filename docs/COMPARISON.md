@@ -36,15 +36,22 @@ masks from a description; they hand the model Painter's raw calls.
 | One undo step per call, undo / redo, batch with dry run and rollback | ✓ live | ✓ | ~ (vvvssfffg) |
 | Engine export profiles with file check | ✓ live | ✓ | ✓ |
 | Baking, bake preflight | ✓ live | ✓ | ✓ |
-| Baking several sets with linked settings, bake queue | ~ offline only | ✓ | ✗ |
-| Mesh reload | ~ offline only | ✓ | ✓ (dcc-mcp) |
+| Baking several sets with linked settings, bake queue | ✓ live | ✓ | ✗ |
+| Bake only some maps, at a size, for this bake only (each set's settings put back); list baked / missing mesh maps per set | ✓ live | ✓ (per-baker tools, list baked maps) | ✗ |
+| Mesh reload | ✓ live (same file, strokes kept); auto-unwrap settings offline | ✓ | ✓ (dcc-mcp) |
+| Channels on several texture sets at once; channel usage and unused channels; removal dry run naming the layers that would lose content | ✓ live | ~ (one set per call) | ~ |
+| Hide / show / solo a layer's channels (blending Disable, previous mode remembered) | ✓ live | ✓ | ✗ |
+| Viewport single-channel and mesh-map view | ✓ live | ? | ~ (MrReverso: per-channel capture) |
+| Resolution of many texture sets in one call, by size or scale; UDIM tile names; rename texture sets | ✓ live (no UDIM project tried) | ✓ | ~ |
+| Curves on content | ~ through levels: a curve by points is fitted to levels settings, with the fit's error (no curves effect in Painter's API) | ✓ claimed | ✗ |
+| Switch a texture set's UV set | ✗ (no API in 12.2, checked live; a fill can project from another UV set) | ✓ claimed | ✗ |
 | Display: environment map, LUT, tone mapping, shader parameters | ✓ live | ✓ | ~ |
 | Environment exposure and rotation | ✗ (no API in 12.2, checked live) | ✓ claimed | ✗ claimed by dcc-mcp, but the module it looks for does not exist in 12.2 |
 | Renderer and MSAA settings | ✗ (no API in 12.2) | ✓ claimed | ✗ |
 | Events (poll / wait for bake, export, save, shelf ...) and background jobs (bake, export, save, any op) | ✓ live | ✓ | ✗ |
 | Validation (naming, budgets, required channels) and project audit | ✓ live | ✓ | ✗ |
 | ID map colours named by mesh part | ✓ live | ✗ | ✗ |
-| Tool profiles to cut context | ✓ (`PAINTER_MCP_PROFILE`: core 27, texturing 61, full 80) | ✓ | ✗ |
+| Tool profiles to cut context | ✓ (`PAINTER_MCP_PROFILE`: core 27, texturing 64, full 83) | ✓ | ✗ |
 | Sandboxed code execution, filesystem allowlists | ✗ | ? | ✓ (Navelol, vvvssfffg) |
 | No plugin to install | ✗ | ✓ | ✓ (vvvssfffg) |
 | macOS / Linux | ✗ untested | ? | ✓ (MrReverso: macOS) |
@@ -88,9 +95,9 @@ masks from a description; they hand the model Painter's raw calls.
 4. **Only Windows and Painter 12.2 tested**, on one project.
 5. **Unused project resources cannot be deleted** by anyone: no API. `painter_audit` counts
    them; File > Clean removes them.
-6. **Context cost.** The full set is 80 tools (about 90k characters of descriptions). Use
-   `PAINTER_MCP_PROFILE=texturing` (61) or `core` (27) when the paint and surface tools are
-   not needed; everything else stays reachable through `painter_call`.
+6. **Context cost.** The full set is 83 tools (about 100k characters of descriptions and
+   parameters). Use `PAINTER_MCP_PROFILE=texturing` (64) or `core` (27) when the paint and
+   surface tools are not needed; everything else stays reachable through `painter_call`.
 7. **Adobe Substance 3D Assets needs Painter running.** Adobe has no public API for the
    library and its terms (General Terms 6.6) allow access only through Adobe's own
    interfaces, so the store tools drive Painter's built-in Substance 3D Assets window, not
@@ -107,7 +114,12 @@ masks from a description; they hand the model Painter's raw calls.
   download and staging from Poly Haven and ambientCG were checked offline against recorded
   API answers; the API shapes were checked live in a browser.
 
-* Bake queue, bake linking across sets, mesh reload.
+* Channels, bakes and texture sets: cancelling a queued bake, the return from Baking mode
+  when a bake ends, hiding channels on a new fill, and levels by curve were fixed or added
+  after the first live run (which confirmed the queue, linking, mesh reload, the viewport
+  view, batch resolution and renaming); their second live check is pending. UDIM tile names
+  and auto-unwrap on mesh reload were not run live (no UDIM project; auto-unwrap settings
+  were built but not applied).
 * Offline previews of edge wear and dirt only approximate Painter's generators; use
   `painter_surface_build` and a read-back for the exact result.
 * Lines traced automatically from a reference are topologically clean but only as accurate
@@ -123,10 +135,10 @@ parameters, so "a rough red-brown fill, triplanar, scale 2, only on the canopy" 
 | Layer stack (25) | `painter_insert_layer`, `painter_set_layer` (rename, visibility, opacity / blending per channel, move, copy, many at once), `painter_add_effect`, `painter_delete_layer` |
 | Masks (10) | `painter_set_layer(mask, geometry_mask_json)`, `painter_add_effect`, `painter_add_wear` |
 | Materials (15) | `painter_insert_smart_material`, `painter_set_fill`, `painter_assets(save_smart_material)`, `painter_stack_recipe` |
-| Channels & properties (13) | `painter_set_channel`, `painter_inspect_layer`, `painter_get_parameters` / `painter_set_parameters` |
-| Baking & mesh maps (11) | `painter_bake`, `painter_bake_sets`, `painter_bake_preflight`, `painter_texture_set_tools(mesh_map)` |
+| Channels & properties (13) | `painter_set_channel` (one, several or all sets, removal dry run), `painter_channels` (usage, hide / show / solo per layer, viewport channel view), `painter_add_effect(levels curve)`, `painter_inspect_layer`, `painter_get_parameters` / `painter_set_parameters` |
+| Baking & mesh maps (11) | `painter_bake`, `painter_bake_sets` (several sets, only some maps, size, linking), `painter_baking_status` (progress, cancel), `painter_bake_preflight`, `painter_texture_set_tools(mesh_maps, mesh_map)` |
 | Engine export (16) | `painter_export_engine`, `painter_export_textures` |
-| Texture sets & UV (10) | `painter_texture_sets`, `painter_set_resolution`, `painter_texture_set_tools` |
+| Texture sets & UV (10) | `painter_texture_sets`, `painter_set_resolution` (several sets, by size or scale), `painter_texture_set_tools` (uv_tiles, rename, tile resolution), `painter_project_file(reload_mesh, auto_unwrap_json)` |
 | Project & search (14) | project tools, `painter_project_file`, `painter_find_layers` |
 | Colour, shader & display (15) | `painter_display` (no exposure, renderer, MSAA: see above) |
 | Symmetry & selection (7) | `painter_display(painting_symmetry)`, `painter_set_fill(symmetry_json)`, `painter_set_layer(select)` |

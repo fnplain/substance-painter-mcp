@@ -592,3 +592,45 @@ at 256 px and comparing with a baseline. Scripts and results: `wear-presets/live
   than map values around 0.5 (fitted from 7 balances); `position_invert` flips the side
   after the cut. With that, "bottom / top N % of the height" lands within about 3 % of the
   model's height (coverage 84 % vs 88 % of texels expected, 97 % vs 97 %, 3 % vs 3 %).
+
+## Channels, bakes and texture sets (12.2, scratch copy, 2026-12-11)
+
+A read-only probe, then one live run of every new op; the project was closed without saving.
+Scripts: `channels-bake/probe_channels_bake.py`, `channels-bake/live_channels_bake*.py`.
+
+* **Viewport view.** The 3D view's view menu is a `QComboBox` whose parent's object name is
+  `viewermode_viewport_combobox` (a hidden twin is `viewmodebox`). Entries: Lighting,
+  Material, a "Single channel" header, one entry per channel, Mask, a "Mesh maps" header, one
+  entry per mesh map. Choosing an entry (and emitting `activated`) really changes the
+  viewport (checked by screenshot). The viewer's own actions `DISPLAY_MATERIAL` (M),
+  `DISPLAY_NEXT_CHANNEL` (C) and `DISPLAY_NEXT_ADDITIONAL_MAP` (B) step through the same
+  menu; no `DISPLAY_` action leads to Lighting.
+* **Hidden channel = blending `Disable`**, as the layer stack's menu does. New fill and paint
+  layers blend Height with `LinearDodge`, Normal with `NormalMapDetail`, the rest `Normal`.
+* **A new fill has no active channel** (`active_channels` is empty) but still has a blending
+  mode per channel. **Paint layers have no `active_channels`** at all: which channels hold
+  paint cannot be read.
+* `TextureSet.name` / `description` and `UVTile.name` / `description` are **properties with
+  setters** on 12.2: renaming a texture set and setting its description round-trip.
+  `TextureSet` has no member for its UV set; the "UV set 0..7" choosers belong to the fill
+  projection (`UVSetToUVSetProjectionParams.source_uv_set`).
+* `textureset.set_resolutions(sets, Resolution)` changes several sets in one call (one history
+  entry); halving two 2048 sets and putting them back took one call each.
+* Baking: `OutputSize` is `(log2 width, log2 height)`, e.g. `(11, 11)`.
+  `BakingParameters.set_enabled_bakers` plus `BakingParameters.set({OutputSize: ...})` before
+  `bake_async` bakes only those maps at that size; putting both back after
+  `BakingProcessEnded` restored the sets' settings exactly. AO on two sets at 1024 took
+  about 2 s. Links (common settings and per baker) were read, changed and put back.
+* **Baking switches Painter to its Baking mode and leaves it there.** The bridge reads the
+  mode with `substance_painter.ui.get_current_mode()` before a bake and goes back with
+  `switch_to_mode(...)` (UIMode: Edition, Visualisation, Baking) once Painter is not busy.
+* `MeshReloadingSettings(import_cameras, preserve_strokes, mesh_settings,
+  auto_unwrap_settings)`: reloading the same mesh with strokes kept took about 6 s and left
+  the texture sets and every layer as they were. `AutoUnwrapSettings(...)` builds with
+  margin, island orientation and UV tile settings (not applied live).
+* **Levels gamma is an exponent**: a uniform 0.25 under levels gamma 2 exports as 0.0627
+  (0.25² = 0.0625); stacking a second levels with input_max 0.5 gives 0.1255 (0.0625 / 0.5).
+  Gamma above 1 darkens, unlike Photoshop's levels.
+* The shelf has no curves filter. Curve-like filters: gradient_curve, color_correct,
+  hsl_perceptive, threshold, contrast_luminosity, gradient, gradient_dynamic, height_adjust,
+  invert, histogram_scan, histogram_shift.

@@ -269,7 +269,7 @@ The bridge binds to loopback only. It executes arbitrary Python inside Painter b
 | `painter_audit` | Tidy-up report: default names, hidden or empty layers, unused resources |
 | `painter_set_fill` | A fill layer or fill effect in one call: per-channel colours (sRGB hex), values, bitmaps, procedurals with parameters, anchors, a material, projection (UV, triplanar, planar, ...) and symmetry |
 | `painter_add_wear` | Edge wear, edge scuffs, chips to primer, dirt, cavity grime, dust, rust with drips, water stains, sun fade or any smart mask, as an editable layer built from Painter's own generators: amount, sharpness, breakup, scale, width, seed on the real sliders; limited to mesh parts, a facing direction or a height band; material or colours of your choice. Re-send to tune |
-| `painter_add_effect` | Any effect into a mask or content stack, configured: generator, filter, levels, compare mask, colour selection (ID map), anchor point, fill, paint, smart mask |
+| `painter_add_effect` | Any effect into a mask or content stack, configured: generator, filter, levels (also by a curve's points), compare mask, colour selection (ID map), anchor point, fill, paint, smart mask |
 | `painter_set_layer` | Rename, show / hide, opacity and blending per channel, mask, geometry mask (mesh parts or UV tiles), active channels, select, move, copy (also to another texture set), several layers at once |
 | `painter_find_layers` / `painter_inspect_layer` | Search every texture set by name, type, blending, resource; everything about one node |
 | `painter_stack_recipe` | A layer stack as an editable JSON recipe; re-create it on any texture set or project |
@@ -384,11 +384,21 @@ python scripts/smoke_test.py --mesh mesh.fbx --force   # also create a project
   `painter_get_baking_parameters` before setting them — they come from Painter, not from
   this server.
 * **One bake at a time.** The bridge rejects a second concurrent bake, and a single bake
-  while a queue runs.
+  while a queue runs (also between two of its sets).
+* **Baking switches Painter to its Baking mode** and leaves it there. `painter_bake` and
+  `painter_bake_sets` put Painter back in the mode it was in when the bake or the queue
+  ends.
 * **Hidden channels are blending "Disable".** That is what the layer stack's menu does in
-  Painter. `painter_channels` remembers the mode a channel had in the project's metadata,
-  so showing it again restores it; a channel hidden in Painter's own
-  UI comes back as Normal (Height: Linear dodge) unless a mode is given.
+  Painter. `painter_channels` remembers the mode a channel had in the project's metadata
+  (with the layer's texture set and name, so it is never applied to another layer), so
+  showing it again restores it; a channel hidden in Painter's own UI comes back with
+  Painter's default for a new layer (Height: Linear dodge, Normal: Normal map detail,
+  others Normal) unless a mode is given.
+* **Paint layers count for every channel** in channel usage and removal dry runs: the API
+  does not say which channels hold paint.
+* **Levels gamma is an exponent** (out = in^gamma, measured live): gamma 2 darkens, unlike
+  Photoshop. `painter_add_effect(kind="levels", parameters_json={"curve": [[0, 0],
+  [0.5, 0.25], [1, 1]]})` fits levels settings to points and reports how close they come.
 
 See [api-findings.md](api-findings.md) for what was verified against the
 installed SDK, including several silent-failure modes worth knowing about.

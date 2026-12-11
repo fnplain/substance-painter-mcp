@@ -31,8 +31,8 @@ Where it is behind:
 
 * MCP Pro (paid) has many more tools (215 by its own count) and needs no plugin.
 * No sandbox: `painter_exec` runs any Python. Fine on your own machine, not for sharing.
-* Tested only on Windows with Painter 12.2, on one project. A few features (bake queue,
-  mesh reload) are covered by tests but not yet checked in Painter.
+* Tested only on Windows with Painter 12.2, on one project. A few features (UDIM tile
+  names, auto-unwrap on mesh reload) are covered by tests but not yet checked in Painter.
 
 ## Results
 
@@ -148,8 +148,8 @@ running with a project open.
 Set `PAINTER_MCP_PROFILE` in the server's environment to send fewer tools to the model:
 
 * `core`: 27 tools (layers, wear, screenshots, export, finding materials)
-* `texturing`: 61 tools (adds baking, strokes, surface tools, Adobe's store)
-* `full` (default): all 80
+* `texturing`: 64 tools (adds baking, channels, strokes, surface tools, Adobe's store)
+* `full` (default): all 83
 
 ## More
 
