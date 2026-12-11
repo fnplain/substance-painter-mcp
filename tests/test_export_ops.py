@@ -83,9 +83,11 @@ def test_painter_presets_by_name_and_url(P):
     # skipped with the reason, not as missing
     assert names == ["fakemesh_Body_BaseColor.png", "fakemesh_Body_Roughness.png"]
     assert out["missing_files"] == []
+    # Painter's template has optional parts: "$mesh_$textureSet_Emissive(_$colorSpace)(.$udim)"
     assert [(os.path.basename(s["file"]), s["reason"]) for s in out["skipped_files"]] == [
-        ("fakemesh_Body_Emissive.png", "Body has no emissive"),
-        ("fakemesh_Wings_Emissive.png", "Wings has no emissive")]
+        ("fakemesh_Body_Emissive_sRGB.png", "Body has no emissive"),
+        ("fakemesh_Wings_Emissive_sRGB.1001.png", "Wings has no emissive"),     # UDIM set
+        ("fakemesh_Wings_Emissive_sRGB.1002.png", "Wings has no emissive")]
     out = P.call("export.run", preset="export-preset-generator://doc-channels", only_maps=["$textureSet_height"],
                  out_dir=str(P.tmp / "q"))
     assert [os.path.basename(p) for p in out["files"]["Body"]] == ["Body_height.png"]
@@ -428,4 +430,36 @@ def test_output_map_templates_match_painters_file_names(P):
     assert not match("$mesh_$textureSet_Emissive", "Body", "tornado_Body_Emissive_sRGB")
     assert match("$mesh_$textureSet_Emissive", "Body", "tornado_Body_Emissive_sRGB", suffix=True)
     assert match("$textureSet_BaseColor.$udim", "Body", "Body_BaseColor.1001")
+    opt = "$mesh_$textureSet_Emissive(_$colorSpace)(.$udim)"
+    assert match(opt, "Body", "tornado_Body_Emissive_sRGB")
+    assert match(opt, "Body", "tornado_Body_Emissive")
+    assert match(opt, "Body", "tornado_Body_Emissive_sRGB.1002")
+    assert not match(opt, "Body", "tornado_Body_EmissiveX")
     assert not match("$textureSet_Base", "Body", "Body_BaseColor")
+
+
+def test_remove_takes_only_presets_saved_here_off_the_shelf(P):
+    P.state["shelf_root"] = str(P.tmp / "shelves")
+    P.call("export.preset_save", name="Temp ORM", maps=ORM)
+    preset_file = P.tmp / "shelves" / "user" / "export-presets" / "Temp ORM.spexp"
+    assert preset_file.exists()
+    with pytest.raises(P.OpError, match="not saved by this server|was saved by this server"):
+        P.call("export.preset_remove", name="PBR Metallic Roughness")
+    out = P.call("export.preset_remove", name="Temp ORM")
+    assert not preset_file.exists() and not Path(str(preset_file) + ".alg_meta").exists()
+    moved = Path(out["moved_to"])
+    assert sorted(f.name for f in moved.iterdir()) == ["Temp ORM.spexp", "Temp ORM.spexp.alg_meta"]
+    assert moved.is_relative_to(P.tmp / "data")
+    assert P.state["refreshed"] == 1
+    assert "Temp ORM" not in {p["name"] for p in P.call("export.presets")["painter_presets"]}
+    with pytest.raises(P.OpError, match="No preset called"):
+        P.call("export.preset_remove", name="Temp ORM")
+
+
+def test_a_file_changed_since_saving_is_left_alone(P):
+    P.state["shelf_root"] = str(P.tmp / "shelves")
+    P.call("export.preset_save", name="Edited", maps=ORM)
+    f = P.tmp / "shelves" / "user" / "export-presets" / "Edited.spexp"
+    f.write_bytes(f.read_bytes() + b"edited in Painter")
+    out = P.call("export.preset_remove", name="Edited")
+    assert out["moved"] == [] and out["not_found"] and f.exists()

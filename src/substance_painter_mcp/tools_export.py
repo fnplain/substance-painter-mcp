@@ -94,6 +94,7 @@ def calibrate_steps(call, force: bool = False, allow_unsaved: bool = False,
     """Run export.spexp_calibrate one probe per call until it is complete. If Painter stops
     answering, say which probe it was reading (the bridge journals it and skips it next time)."""
     last: dict[str, Any] = {}
+    ran: list[str] = []
     params: dict[str, Any] = {"force": force, "allow_unsaved": allow_unsaved, "max_probes": 0}
     for _ in range(max_calls):
         try:
@@ -106,12 +107,14 @@ def calibrate_steps(call, force: bool = False, allow_unsaved: bool = False,
                 out["note"] = ("If Painter crashed, restart it; that probe is recorded and "
                                "skipped from then on. Calibrate again to go on.")
             if last:
-                out["progress"] = {k: last.get(k) for k in ("left", "crashed", "rejected")}
+                out["progress"] = {"ran": ran, **{k: last.get(k) for k in ("left", "crashed",
+                                                                           "rejected")}}
             return out
+        ran += last.get("ran") or []
         if last.get("complete"):
-            return last
+            return {**last, "ran": ran, "bridge_calls": len(ran) + 1}
         params = {"allow_unsaved": allow_unsaved, "max_probes": 1}
-    return {**last, "note": "Not finished yet; call calibrate again to go on."}
+    return {**last, "ran": ran, "note": "Not finished yet; call calibrate again to go on."}
 
 
 @mcp.tool()
@@ -138,6 +141,9 @@ def painter_export_presets(action: str = "list", name: str | None = None, maps_j
                  map; other sources only after calibrate. Use painter_export maps_json for
                  anything else.
       read       ``path``: what a .spexp file contains.
+      remove     ``name`` (``shelf``): take a preset saved here off its shelf. Only presets
+                 this server saved; the file is moved to the server's data folder, not
+                 deleted.
       calibrate  OPT-IN. Finds the .spexp ids of the other channels and mesh maps by
                  feeding Painter one-map test presets (session only) and reading them back.
                  A malformed preset could crash Painter, so it refuses while the project has
@@ -163,6 +169,13 @@ def painter_export_presets(action: str = "list", name: str | None = None, maps_j
             if shelf:
                 params["shelf"] = shelf
             return _call("export.preset_save", params, timeout=600)
+        if action == "remove":
+            if not name:
+                return _err(ValueError("remove needs the preset's name"))
+            params = {"name": name}
+            if shelf:
+                params["shelf"] = shelf
+            return _call("export.preset_remove", params)
         if action == "read":
             if not path:
                 return _err(ValueError("read needs a path to a .spexp file"))
@@ -173,7 +186,7 @@ def painter_export_presets(action: str = "list", name: str | None = None, maps_j
             return json.dumps(result, indent=2, default=str)
     except ValueError as exc:
         return _err(exc)
-    return _err(ValueError("action: list, show, save, read, calibrate"))
+    return _err(ValueError("action: list, show, save, read, remove, calibrate"))
 
 
 @mcp.tool()

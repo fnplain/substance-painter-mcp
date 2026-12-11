@@ -33,7 +33,7 @@ STARTER = {"PBR Metallic Roughness": [
     {"fileName": "$mesh_$textureSet_Roughness", "channels": [
         {"destChannel": "L", "srcChannel": "L", "srcMapType": "documentMap", "srcMapName": "roughness"}],
      "parameters": {"fileFormat": "png", "bitDepth": "8"}},
-    {"fileName": "$mesh_$textureSet_Emissive", "channels": [
+    {"fileName": "$mesh_$textureSet_Emissive(_$colorSpace)(.$udim)", "channels": [
         {"destChannel": c, "srcChannel": c, "srcMapType": "documentMap", "srcMapName": "emissive"} for c in "RGB"],
      "parameters": {"fileFormat": "png", "bitDepth": "8"}}]}
 
@@ -138,10 +138,28 @@ def install() -> dict[str, Any]:
         if usage == rs.Usage.EXPORT:
             S["presets"][rid.url()] = Path(path).read_bytes()
             S["shelf"][:] = [r for r in S["shelf"] if r.identifier() != rid]
+            if S.get("shelf_root"):                 # Painter copies it into the shelf folder
+                folder = Path(self.path()) / "export-presets"
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / f"{rid.name}.spexp").write_bytes(Path(path).read_bytes())
+                (folder / f"{rid.name}.spexp.alg_meta").write_text("{}")
         S["shelf"].append(res)
         return res
 
     shelf_cls.import_resource = shelf_import
+    fake_path = shelf_cls.path
+    shelf_cls.path = lambda self: (os.path.join(S["shelf_root"], self.name()) if S.get("shelf_root")
+                                   else fake_path(self))
+
+    def refresh_all():
+        S["refreshed"] = S.get("refreshed", 0) + 1
+        root = S.get("shelf_root")
+        if root:
+            S["shelf"][:] = [r for r in S["shelf"] if r.usage != rs.Usage.EXPORT or os.path.isfile(
+                os.path.join(root, r.identifier().context, "export-presets",
+                             r.identifier().name + ".spexp"))]
+
+    rs.Shelves.refresh_all = refresh_all
 
     # ---- texture export
     def preset_maps(config, entry):
@@ -186,6 +204,9 @@ def install() -> dict[str, Any]:
                         continue
                 fmt = glob.get("fileFormat") or (m.get("parameters") or {}).get("fileFormat") or "png"
                 base = m["fileName"].replace("$textureSet", ts_name).replace("$mesh", "fakemesh")
+                if not tset.tiles:                       # optional parts, like Painter's ( )
+                    base = base.replace("(.$udim)", "")
+                base = base.replace("$colorSpace", "sRGB").replace("(", "").replace(")", "")
                 if "$udim" in base:
                     for t in tset.tiles:
                         if tiles and [t.u, t.v] not in tiles:
