@@ -1590,7 +1590,7 @@ def python_exec(params: dict[str, Any]) -> dict[str, Any]:
 def _tsname(ts) -> str:
     """A texture set's name. TextureSet.name is a method in Painter 12 (str() of it gave
     "<bound method ...>", which then failed when passed back as a texture set)."""
-    n = getattr(ts, "name", None)
+    n = getattr(ts, "name", "")
     return str(n() if callable(n) else n)
 
 

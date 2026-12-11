@@ -43,7 +43,7 @@ Painter's real textures. `scripts/anomaly_bench.py` runs a standard document on 
 |---|---|---|---|---|---|
 | P1 | Painter crashed during a UV-overlap job | `bytes(QImage.constBits())` on Painter's main thread | `pixels.rgb_bytes`: copy through Qt's PPM writer | `test_regressions::test_plugin_never_reads_raw_image_memory`, `::test_ppm_copy_parses` | fixed; live check pending |
 | P2 | Roughness and metallic missing from exports on Painter 12 | channels renamed (SpecularRoughness, BaseMetalness) | `exportcfg.doc_map_name` | `test_readback::test_openpbr_channel_names_map_to_export_names` | fixed |
-| P3 | Texture-set names returned as "<bound method …>" | `TextureSet.name` is a method on 12.2 | `ops._tsname` | `test_regressions::test_texture_set_name_is_called` | fixed |
+| P3 | Texture-set names returned as "<bound method …>" | `TextureSet.name` is a method on 12.2 | `ops._tsname` (also `stackops.tsn`): call it when callable | `test_regressions::test_texture_set_name_is_called` | fixed |
 | P4 | Undo failed about one time in three | main-window wrapper garbage-collected, children died | `ops._main_window` keeps one reference | live (9 consecutive calls) | fixed |
 | P5 | Undo hit dead Edit-menu actions | actions rebuilt after each step | Painter's QUndoStack via QUndoView | live | fixed |
 | P6 | Unknown parameters silently ignored | ops read params with `.get` | `paramcheck` + `registry.dispatch` refuse unknown keys | `test_paramcheck.py` | fixed |

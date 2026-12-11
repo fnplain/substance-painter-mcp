@@ -35,8 +35,10 @@ def _quads(tmp_path, scale=1.0):
     vt = [(0.05, 0.05), (0.45, 0.05), (0.45, 0.45), (0.05, 0.45),
           (0.55, 0.55), (0.95, 0.55), (0.95, 0.95), (0.55, 0.95)]
     L = [f"v {-10*s} 0 0", "v 0 0 0", f"v 0 0 {10*s}", f"v {-10*s} 0 {10*s}", f"v {10*s} 0 0", f"v {10*s} 0 {10*s}"]
-    L += [f"vt {u} {v}" for u, v in vt] + ["vn 0 1 0", "g Left", "usemtl M", "f 1/1/1 2/2/1 3/3/1",
-                                           "f 1/1/1 3/3/1 4/4/1", "g Right", "f 2/5/1 5/6/1 6/7/1", "f 2/5/1 6/7/1 3/8/1"]
+    L += [f"vt {u} {v}" for u, v in vt] + ["vn 0 1 0", "g Left", "usemtl M", "f 1/1/1 3/3/1 2/2/1",
+                                           "f 1/1/1 4/4/1 3/3/1", "g Right", "f 2/5/1 6/7/1 5/6/1", "f 2/5/1 3/8/1 6/7/1"]
+    # wound counter-clockwise seen from +y, so geometric and shading normals agree (the seam
+    # check skips samples whose texel faces away from the face: the other skin of a thin shell)
     p = tmp_path / "q.obj"
     p.write_text("\n".join(L) + "\n")
     m = load_obj(str(p))
