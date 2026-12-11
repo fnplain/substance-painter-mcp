@@ -79,8 +79,13 @@ def test_painter_presets_by_name_and_url(P):
     out = P.call("export.run", preset="pbr metallic roughness", out_dir=str(P.tmp / "p"))
     assert out["preset"]["url"] == "resource://starter_assets/PBR Metallic Roughness"
     names = sorted(os.path.basename(p) for p in out["files"]["Body"])
-    # Painter's own preset skips the emissive map the texture set cannot fill
+    # Painter's own preset skips the emissive map the texture set cannot fill: reported as
+    # skipped with the reason, not as missing
     assert names == ["fakemesh_Body_BaseColor.png", "fakemesh_Body_Roughness.png"]
+    assert out["missing_files"] == []
+    assert [(os.path.basename(s["file"]), s["reason"]) for s in out["skipped_files"]] == [
+        ("fakemesh_Body_Emissive.png", "Body has no emissive"),
+        ("fakemesh_Wings_Emissive.png", "Wings has no emissive")]
     out = P.call("export.run", preset="export-preset-generator://doc-channels", only_maps=["$textureSet_height"],
                  out_dir=str(P.tmp / "q"))
     assert [os.path.basename(p) for p in out["files"]["Body"]] == ["Body_height.png"]
@@ -304,7 +309,10 @@ def test_mesh_export_formats_and_options(P):
     with pytest.raises(P.OpError, match="nothing to tessellate"):
         P.call("export.mesh", path=str(P.tmp / "ship.usd"), mesh="tessellated")
     P.state["tessellation"] = True
-    assert P.call("export.mesh", path=str(P.tmp / "ship.usd"), mesh="tessellated")["format"] == "usd"
+    usd = P.call("export.mesh", path=str(P.tmp / "ship.usd"), mesh="tessellated")
+    assert usd["format"] == "usd"
+    # the .fbx written just before has the same stem but is not part of the USD export
+    assert [Path(f["path"]).name for f in usd["files"]] == ["ship.usd"]
     assert P.state["mesh_option"] == "TessellationNormalsBaseMesh"
     with pytest.raises(P.OpError, match="not .stl"):
         P.call("export.mesh", path=str(P.tmp / "ship.stl"))
@@ -410,3 +418,14 @@ def test_export_and_mesh_export_run_as_background_jobs(P):
     assert done["state"] == "done", done
     assert done["result"]["files"]
     assert P.call("jobs.status", id=mesh["id"])["state"] == "done"
+
+
+def test_output_map_templates_match_painters_file_names(P):
+    from substance_painter_mcp_bridge.exportops import _template_match as match
+
+    assert match("$mesh_$textureSet_Emissive", "Body", "tornado_Body_Emissive")
+    assert not match("$mesh_$textureSet_Emissive", "Body", "tornado_Wings_Emissive")
+    assert not match("$mesh_$textureSet_Emissive", "Body", "tornado_Body_Emissive_sRGB")
+    assert match("$mesh_$textureSet_Emissive", "Body", "tornado_Body_Emissive_sRGB", suffix=True)
+    assert match("$textureSet_BaseColor.$udim", "Body", "Body_BaseColor.1001")
+    assert not match("$textureSet_Base", "Body", "Body_BaseColor")

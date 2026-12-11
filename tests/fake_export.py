@@ -158,7 +158,9 @@ def install() -> dict[str, Any]:
                 return p.list_output_maps(ts), False
         raise ValueError(f"Unknown export preset {name}")
 
-    def listing(config):
+    def listing(config, writing=False):
+        """Like Painter: the prediction lists a shelf preset's maps even when the set lacks
+        their channels; the export then skips them."""
         out = {}
         glob = {}
         for rule in config.get("exportParameters") or []:
@@ -180,7 +182,8 @@ def install() -> dict[str, Any]:
                 if lacks:
                     if inline:
                         raise ValueError(f"Missing channel {lacks[0]} in texture set {ts_name}")
-                    continue
+                    if writing:
+                        continue
                 fmt = glob.get("fileFormat") or (m.get("parameters") or {}).get("fileFormat") or "png"
                 base = m["fileName"].replace("$textureSet", ts_name).replace("$mesh", "fakemesh")
                 if "$udim" in base:
@@ -197,7 +200,7 @@ def install() -> dict[str, Any]:
     ex.list_project_textures = listing
 
     def export_textures(config):
-        files = listing(config)
+        files = listing(config, writing=True)
         S["exports"].append(json.loads(json.dumps(config)))
         for paths in files.values():
             for p in paths:

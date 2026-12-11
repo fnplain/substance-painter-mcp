@@ -178,6 +178,7 @@ def build_export(params: dict[str, Any], preset: Any = None, maps: Any = None,
     out_dir = os.path.abspath(str(out_dir))
     expected: list = []
     omitted: dict = {}
+    preset_maps: list = []
     if maps:
         try:
             files = exportcfg.maps_to_files(maps)
@@ -219,6 +220,7 @@ def build_export(params: dict[str, Any], preset: Any = None, maps: Any = None,
         config = {"exportPath": out_dir, "exportShaderParams": False, "defaultExportPreset": p["url"],
                   "exportList": export_list, "exportParameters": [{"parameters": base}]}
         chosen = _public(p)
+        preset_maps = _try(lambda: _output_maps(p)) or []
     else:
         raise OpError("Give a preset (a profile such as pbr_metal_rough, or a Painter preset name / URL) "
                       "or maps.", kind="bad_params")
@@ -229,7 +231,55 @@ def build_export(params: dict[str, Any], preset: Any = None, maps: Any = None,
         for entry in config["exportList"]:
             entry.setdefault("filter", {})["outputMaps"] = [str(o) for o in only]
     return {"config": config, "preset": chosen, "expected": expected, "omitted": omitted, "out_dir": out_dir,
-            "texture_sets": list(info)}
+            "texture_sets": list(info), "info": info, "preset_maps": preset_maps}
+
+
+def _template_match(template: str, ts: str, stem: str, suffix: bool = False) -> bool:
+    """Whether a file stem is what Painter makes of an output-map template for set ``ts``
+    (``suffix``: allow something Painter appended, such as a colour space)."""
+    rx = re.escape(template)
+    rx = rx.replace(re.escape("$textureSet"), re.escape(ts)).replace(re.escape("$udim"), r"\d{4}")
+    rx = re.sub(r"\\\$[A-Za-z]+", ".+?", rx)
+    return re.fullmatch(rx + (r"(?:[_.-].+)?" if suffix else ""), stem) is not None
+
+
+def explain_missing(missing: list[str], listed: dict[str, list[str]],
+                    built: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]]]:
+    """Split files Painter predicted but did not write: a Painter preset's map whose every
+    source is a channel or baked map the texture set lacks is skipped by Painter, not lost."""
+    if not missing or not built.get("preset_maps"):
+        return missing, []
+    owner = {p: key.split("/")[0] for key, files in listed.items() for p in files}
+    still, skipped = [], []
+    for path in missing:
+        ts = owner.get(path, "")
+        have = built["info"].get(ts) or {}
+        stem = os.path.splitext(os.path.basename(path))[0]
+        reason = None
+        maps = built["preset_maps"]
+        hits = ([m for m in maps if _template_match(str(m.get("fileName") or ""), ts, stem)]
+                or [m for m in maps if _template_match(str(m.get("fileName") or ""), ts, stem, True)])
+        for m in sorted(hits, key=lambda m: -len(str(m.get("fileName") or "")))[:1]:
+            lacks = []
+            real = 0
+            for c in m.get("channels") or []:
+                kind, name = c.get("srcMapType"), str(c.get("srcMapName") or "")
+                if kind == "documentMap":
+                    real += 1
+                    name = exportcfg.doc_map_name(name)
+                    if name not in have.get("channels", []):
+                        lacks.append(name)
+                elif kind == "meshMap":
+                    real += 1
+                    if name not in have.get("mesh_maps", []):
+                        lacks.append(f"mesh:{name}")
+            if real and len(lacks) == real:
+                reason = f"{ts} has no {', '.join(sorted(set(lacks)))}"
+        if reason:
+            skipped.append({"file": path, "reason": reason})
+        else:
+            still.append(path)
+    return still, skipped
 
 
 def run_export(built: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
@@ -267,6 +317,9 @@ def run_export(built: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
         missing = [c["file"] for c in check if not c["files"]]
     else:
         missing = [p for p in expected_paths if not os.path.isfile(p)]
+        missing, skipped = explain_missing(missing, listed, built)
+        if skipped:
+            out["skipped_files"] = skipped
     present = [p for files in written.values() for p in files if os.path.isfile(p)]
     empty = [p for p in present if os.path.getsize(p) == 0]
     out.update({"status": status, "message": str(_try(lambda: result.message) or ""),
@@ -794,14 +847,21 @@ _MESH_OPTION = {"base": "BaseMesh", "triangulated": "TriangulatedMesh",
                 "tessellatedrecomputenormals": "TessellationRecomputeNormals"}
 
 
+#: files a mesh format writes beside the main one (glTF's .bin and images come from the file)
+COMPANIONS = {".obj": (".mtl",), ".fbx": (), ".usd": (), ".dae": (), ".ply": ()}
+
+
 def _companions(main: str, since: float) -> list[str]:
-    """Files written next to ``main`` with the same stem since ``since`` (.mtl, .bin, ...)."""
+    """Files the export wrote next to ``main``: same stem, a companion extension of its format
+    (an earlier export of the same mesh in another format is not one), written since ``since``."""
     folder, stem = os.path.dirname(main), os.path.splitext(os.path.basename(main))[0]
+    allowed = COMPANIONS.get(os.path.splitext(main)[1].lower(), ())
     out = []
     try:
         for f in sorted(os.listdir(folder)):
             p = os.path.join(folder, f)
-            if (p != main and os.path.isfile(p) and os.path.splitext(f)[0] == stem
+            root, ext = os.path.splitext(f)
+            if (p != main and os.path.isfile(p) and root == stem and ext.lower() in allowed
                     and os.path.getmtime(p) >= since):
                 out.append(p)
     except OSError:
