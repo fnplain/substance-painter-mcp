@@ -397,19 +397,20 @@ def colour_managed() -> bool:
 def _combos_under(class_name: str) -> list[Any]:
     """QComboBoxes whose ancestor is a widget of ``class_name``."""
     _, QtWidgets = uipanel._qt()
-    out = []
-    for w in uipanel.live_widgets():
+
+    def match(w: Any) -> bool:
         if not isinstance(w, QtWidgets.QComboBox):
-            continue
+            return False
         p = w.parentWidget()
         for _ in range(3):
             if p is None:
-                break
+                return False
             if uipanel.cls(p) == class_name:
-                out.append(w)
-                break
+                return True
             p = p.parentWidget()
-    return out
+        return False
+
+    return uipanel.cached_widgets(f"combos:{class_name}", match)
 
 
 def _viewer_of(w: Any) -> str:
@@ -432,10 +433,10 @@ def view_transform_combos() -> dict[str, Any]:
 def config_spaces() -> list[str] | None:
     """Colour spaces of the project's configuration, from the environment map's colour-space
     menu (Painter fills it from the configuration); None when it is not built."""
-    for w in uipanel.live_widgets():
-        if w.objectName() == "envmap_colorspace_combobox":
-            return [w.itemText(i) for i in range(w.count()) if w.itemText(i) and w.itemText(i) != "Auto"]
-    return None
+    w = uipanel.cached_widget("envmap_colorspace", lambda w: w.objectName() == "envmap_colorspace_combobox")
+    if w is None:
+        return None
+    return [w.itemText(i) for i in range(w.count()) if w.itemText(i) and w.itemText(i) != "Auto"]
 
 
 def _space(spec: Any, spaces: list[str] | None) -> Any:
@@ -615,14 +616,7 @@ def display_panel() -> Any:
 
 
 def _rendering_action() -> Any:
-    for w in uipanel.live_widgets():
-        try:
-            for a in w.actions():
-                if a.objectName() == "rendering_mode":
-                    return a
-        except RuntimeError:
-            continue
-    return None
+    return uipanel.cached_action("rendering_mode", lambda a: a.objectName() == "rendering_mode")
 
 
 @op("viewport.settings")
@@ -666,17 +660,12 @@ _SYM_KEYS = ("enabled", "mode", "axis", "offset", "count", "angle_span", "flip_u
 
 
 def symmetry_menu() -> Any:
-    for w in uipanel.live_widgets():
-        if uipanel.cls(w) == "Alg::SymmetryMenu":
-            return w
-    return None
+    return uipanel.cached_widget("symmetry_menu", lambda w: uipanel.cls(w) == "Alg::SymmetryMenu")
 
 
 def _toolbar_button() -> Any:
-    for w in uipanel.live_widgets():
-        if uipanel.cls(w) == "Alg::ToolButtonMenu" and w.objectName() == "symmetry":
-            return w
-    return None
+    return uipanel.cached_widget(
+        "symmetry_button", lambda w: w.objectName() == "symmetry" and uipanel.cls(w) == "Alg::ToolButtonMenu")
 
 
 def _paint_state() -> dict[str, Any]:
@@ -859,9 +848,12 @@ def _active_tool() -> str | None:
         from . import native
     except Exception:  # noqa: BLE001
         return None
+    names = {button_name for button_name, _ in native.TOOLS.values()}
+    buttons = uipanel.cached_widgets(
+        "tool_buttons", lambda w: isinstance(w, QtWidgets.QAbstractButton) and w.objectName() in names)
     for key, (button_name, action_text) in native.TOOLS.items():
-        for b in uipanel.live_widgets():
-            if not isinstance(b, QtWidgets.QAbstractButton) or b.objectName() != button_name:
+        for b in buttons:
+            if b.objectName() != button_name:
                 continue
             try:
                 if not (b.isCheckable() and b.isChecked()):

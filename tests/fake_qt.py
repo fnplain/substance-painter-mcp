@@ -24,6 +24,29 @@ class Signal:
             fn(*args)
 
 
+class ClickedSignal(Signal):
+    """``clicked(bool checked = false)`` as PySide6 binds it: plain ``clicked`` is the
+    no-argument overload, ``clicked[bool]`` the other; both reach the same listeners."""
+
+    def emit(self, *args):
+        if args:
+            raise TypeError(f"clicked() only accepts 0 argument(s), {len(args)} given!")
+        super().emit()
+
+    def __getitem__(self, kind):
+        if kind is not bool:
+            raise KeyError(kind)
+        return _BoolOverload(self)
+
+
+class _BoolOverload:
+    def __init__(self, sig):
+        self._sig = sig
+
+    def emit(self, checked):
+        Signal.emit(self._sig, checked)
+
+
 class _Meta:
     def __init__(self, name):
         self._name = name
@@ -65,7 +88,17 @@ class QWidget:
         App.widgets.append(self)
 
     def objectName(self):
+        if getattr(self, "_deleted", False):
+            raise RuntimeError("Internal C++ object (QWidget) already deleted.")
         return self._name
+
+    def delete(self):
+        """Painter destroying the widget: its wrapper goes stale."""
+        self._deleted = True
+        if self in App.widgets:
+            App.widgets.remove(self)
+        if self._parent is not None and self in self._parent._children:
+            self._parent._children.remove(self)
 
     def metaObject(self):
         return _Meta(self._cls)
@@ -248,7 +281,7 @@ class QGroupBox(QWidget):
         self._checkable = checkable
         self._checked = checked
         self.toggled = Signal()
-        self.clicked = Signal()
+        self.clicked = ClickedSignal()
 
     def title(self):
         return self._title
@@ -367,4 +400,5 @@ def install(monkeypatch):
     App.widgets = []
     App._inst = App()
     monkeypatch.setattr(uipanel, "_qt", lambda: (QtCore, QtWidgets))
+    monkeypatch.setattr(uipanel, "_CACHE", {})
     return App

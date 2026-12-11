@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Callable
 from typing import Any
 
 from .registry import OpError
@@ -79,6 +80,67 @@ def live_widgets():
     for w in QtWidgets.QApplication.allWidgets():
         if _alive(w):
             yield w
+
+
+#: widgets found by a full scan, kept while they live. Painter has thousands of widgets and a
+#: scan costs about half a second, so lookups of long-lived ones (docks, the symmetry menu,
+#: viewport menus, tool buttons) go through here.
+_CACHE: dict[str, Any] = {}
+
+
+def _still(w: Any, match: Callable[[Any], bool]) -> bool:
+    if w is None or not _alive(w):
+        return False
+    try:
+        return bool(match(w))
+    except RuntimeError:
+        return False
+
+
+def cached_widget(key: str, match: Callable[[Any], bool]) -> Any:
+    """The first live widget for which ``match`` holds (None if there is none), remembered
+    under ``key`` until Painter deletes it."""
+    w = _CACHE.get(key)
+    if _still(w, match):
+        return w
+    _CACHE.pop(key, None)
+    for w in live_widgets():
+        if _still(w, match):
+            _CACHE[key] = w
+            return w
+    return None
+
+
+def cached_action(key: str, match: Callable[[Any], bool]) -> Any:
+    """The first action of any live widget for which ``match`` holds, remembered under
+    ``key`` until Painter deletes it."""
+    a = _CACHE.get(key)
+    if _still(a, match):
+        return a
+    _CACHE.pop(key, None)
+    for w in live_widgets():
+        try:
+            acts = list(w.actions())
+        except RuntimeError:
+            continue
+        for a in acts:
+            if _still(a, match):
+                _CACHE[key] = a
+                return a
+    return None
+
+
+def cached_widgets(key: str, match: Callable[[Any], bool]) -> list[Any]:
+    """All live widgets for which ``match`` holds, remembered under ``key`` while every one
+    of them lives (an empty result is not remembered)."""
+    ws = _CACHE.get(key)
+    if ws and all(_still(w, match) for w in ws):
+        return list(ws)
+    _CACHE.pop(key, None)
+    ws = [w for w in live_widgets() if _still(w, match)]
+    if ws:
+        _CACHE[key] = ws
+    return list(ws)
 
 
 # ---------------------------------------------------------------------------
@@ -343,6 +405,16 @@ def combo_index(c: Control, value: Any) -> int:
     raise OpError(f"{c.key}: no option {value!r}. Options: {', '.join(o for o in opts if o)}", kind="bad_params")
 
 
+def _emit_clicked(w: Any, checked: bool) -> None:
+    """Emit a button's ``clicked`` as a real click would. PySide6 binds ``w.clicked`` to the
+    no-argument overload ``clicked()`` (confirmed live: ``clicked.emit(True)`` raises), so
+    ask for ``clicked(bool)`` and fall back to ``clicked()``."""
+    try:
+        w.clicked[bool].emit(checked)
+    except (KeyError, IndexError, TypeError, AttributeError):
+        w.clicked.emit()
+
+
 def write(c: Control, value: Any, emit_activated: bool = True) -> Any:
     """Set a control as a person would and return the value it shows afterwards."""
     QtCore, QtWidgets = _qt()
@@ -362,7 +434,7 @@ def write(c: Control, value: Any, emit_activated: bool = True) -> Any:
             if isinstance(w, QtWidgets.QGroupBox):
                 # a checkable group box has no click(): set it, then tell click listeners too
                 w.setChecked(want)
-                w.clicked.emit(want)
+                _emit_clicked(w, want)
             else:
                 w.click()
     elif c.kind == "radio":
@@ -446,26 +518,19 @@ def set_many(root: Any, values: dict[str, Any], *, emit_activated: bool = True) 
 def dock(object_name: str | None = None, title: str | None = None) -> Any:
     """A dock widget by object name or window title (None when Painter has not built it)."""
     _, QtWidgets = _qt()
-    for w in live_widgets():
+
+    def match(w: Any) -> bool:
         if not isinstance(w, QtWidgets.QDockWidget):
-            continue
-        if object_name and w.objectName() == object_name:
-            return w
-        if title and _norm(w.windowTitle()) == _norm(title):
-            return w
-    return None
+            return False
+        return bool((object_name and w.objectName() == object_name)
+                    or (title and _norm(w.windowTitle()) == _norm(title)))
+
+    return cached_widget(f"dock:{object_name}:{title}", match)
 
 
 def toggle_action(text: str) -> Any:
     """The checkable window-menu action that shows a dock ("Display Settings")."""
-    for w in live_widgets():
-        try:
-            for a in w.actions():
-                if _norm(a.text()) == _norm(text) and a.isCheckable():
-                    return a
-        except RuntimeError:
-            continue
-    return None
+    return cached_action(f"toggle:{_norm(text)}", lambda a: _norm(a.text()) == _norm(text) and a.isCheckable())
 
 
 def ensure_dock(object_name: str, title: str) -> Any:

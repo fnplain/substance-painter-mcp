@@ -169,6 +169,20 @@ def test_panel_reports_clamping_and_disabled_controls(P):
         uipanel.set_many(root, {"Shadows": True, "Computation mode": "Ultra"})
 
 
+def test_widget_lookups_scan_once_until_painter_deletes_the_widget(P, monkeypatch):
+    scans = []
+    real = Q.App.allWidgets.__func__
+    monkeypatch.setattr(Q.App, "allWidgets", classmethod(lambda cls: scans.append(1) or real(cls)))
+    first = Q.QWidget(None, "SymmetryMenu", cls="Alg::SymmetryMenu")
+    assert P.ops.symmetry_menu() is first and P.ops.symmetry_menu() is first
+    assert len(scans) == 1
+    first.delete()
+    second = Q.QWidget(None, "SymmetryMenu", cls="Alg::SymmetryMenu")
+    assert P.ops.symmetry_menu() is second and len(scans) == 2
+    second.delete()
+    assert P.ops.symmetry_menu() is None
+
+
 def test_viewport_settings_op_lists_and_sets(P):
     display_settings()
     listed = P.call("viewport.settings")
