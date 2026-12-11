@@ -29,6 +29,7 @@ dev = [
 
 [project.scripts]
 substance-painter-mcp = "substance_painter_mcp.server:main"
+painter-cli = "substance_painter_mcp.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/substance_painter_mcp"]

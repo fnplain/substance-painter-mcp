@@ -292,11 +292,13 @@ operation was invalid", so it's the right first thing to try when something fail
 | `SP_MCP_BRIDGE_HOST` | `127.0.0.1` | Bind/connect address |
 | `SP_MCP_BRIDGE_PORT` | `60043` | Bridge port |
 | `SP_MCP_BRIDGE_TIMEOUT` | `600` | Client socket timeout, seconds |
-| `PAINTER_MCP_PROFILE` | `full` | Tool set the model sees: `core` (29 tools), `texturing` (71) or `full` (90). Smaller sets cost less context on every request; other ops stay reachable through `painter_call` |
+| `PAINTER_MCP_PROFILE` | `full` | Tool set the model sees: `core` (29 tools), `texturing` (74) or `full` (93). Smaller sets cost less context on every request; other ops stay reachable through `painter_call` |
 | `SP_MCP_ASSET_DIR` | `~/.substance-painter-mcp/assets` | Download cache for asset tools |
 | `SP_MCP_LIBRARY_DIRS` | | Extra folders (os.pathsep-separated) searched as your own library |
 | `SP_MCP_PAINTER_LIBRARY` | `<Documents>/Adobe/Adobe Substance 3D Painter/assets` | Painter's user library, if it is somewhere else |
 | `PAINTER_MCP_TOOLS` | | Extra tool names (comma-separated) kept on top of a profile |
+| `PAINTER_MCP_WORKFLOWS` | `~/.substance-painter-mcp/workflows` | Workflow library, the running recording and the journal of recent calls |
+| `PAINTER_MCP_JOURNAL` | `1` | `0` stops keeping the last 200 changing calls (for "save what we just did") |
 
 The bridge binds to loopback only. It executes arbitrary Python inside Painter by design
 (`painter_exec`), so do not expose the port beyond localhost.
@@ -348,7 +350,14 @@ The bridge binds to loopback only. It executes arbitrary Python inside Painter b
 | `painter_validate` | Hand-off rules: naming, resolution, texture memory budget, required channels, layer count, nesting |
 | `painter_undo` | Undo / redo history steps |
 | `painter_history` | List recent history entries and the undo cursor |
+| `painter_workflow_record` / `painter_workflow_run` / `painter_workflows` | Record tool calls as a named JSON workflow (or save the last few calls), replay it with variables, dry run, trial run (run, report, undo) and rollback; a library to list, show, edit, parameterize and delete them ([WORKFLOWS.md](WORKFLOWS.md)) |
 | `painter_list_ops` / `painter_call` / `painter_exec` | Escape hatches |
+
+`painter-cli` (installed with the package) runs any of these tools, any bridge op or any
+workflow from a terminal: `painter-cli insert_layer name=Rust texture_set=Body`,
+`painter-cli run "rusty trim" texture_set=Wings --dry-run`. Exit status 0 / 1 (error or
+`"ok": false`) / 2 (bad command line) / 3 (Painter not reachable). See
+[WORKFLOWS.md](WORKFLOWS.md).
 
 The surface engine (paint by description, offline views, reference pictures, read-back of
 Painter's real result) is described in [SURFACE.md](SURFACE.md). How this server
