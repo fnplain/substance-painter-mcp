@@ -10,9 +10,8 @@ from 0 to 1 over about a texel) or *soft* (noise, gradients, generators).
 | seam_break | paint changes at a UV seam | both sides of every seam edge, beyond the local slope |
 | thin_lines | lines shimmer and bead at this resolution | line width (area / half perimeter) < 2 texels |
 | beading | a line's brightness pulses along its length | ridge texels well below their neighbours on the ridge |
-| uneven_width | one layer's lines differ in width | per piece width spread, in world units |
+| uneven_width | line width follows texel density | per piece world width vs. texel size |
 | hard_edges | stair-stepped edges, no anti-aliasing | edge texels with no partial value |
-| halo | a faint fringe around crisp shapes | low values more than 2.5 texels from the shape |
 | pinhole | single texels that disagree with all 8 neighbours | 3x3 neighbourhood |
 | speck | tiny isolated blobs nobody asked for | small components with no paint near them in 3D |
 | subtexel_dots | features one texel across: flicker, vanish at distance | lone bright texels in a crisp mask |
@@ -93,14 +92,28 @@ class _Out:
             e["where"] = (e["where"] + np.round(pick, self.nd).tolist())[:8]
 
 
+def _judged(at: Atlas) -> np.ndarray:
+    """Island texels that show one 3D point: stacked (overlapping) UV texels are left out,
+    since they can only ever show one of their copies (load() reports them)."""
+    ov = getattr(at, "_overlap_flat", None)
+    if ov is None or not len(ov):
+        return at.inside_img
+    def mk():
+        m = at.inside_img.copy().reshape(-1)
+        m[ov] = False
+        return m.reshape(at.inside_img.shape)
+    return at._lazy("_judged", mk)
+
+
 class _Win:
     """An atlas cropped to the painted box (plus gutter), so sparse layers cost little."""
 
     def __init__(self, at: Atlas, y0, y1, x0, x1):
         self.res, self.pad, self.tex_med = at.res, at.pad, at.tex_med
-        self.inside_img = at.inside_img[y0:y1, x0:x1]
+        self.inside_img = _judged(at)[y0:y1, x0:x1]
         self.pos = at.pos[y0:y1, x0:x1]
         self.texel = at.texel[y0:y1, x0:x1]
+        self.part = at.part[y0:y1, x0:x1]
         self.W = x1 - x0
         dil = getattr(at, "_dil", None)
         self._dil = None
@@ -118,13 +131,12 @@ def _window(at: Atlas, v: np.ndarray):
     ys = np.nonzero(v.max(1) > 1 / 512)[0]
     xs = np.nonzero(v.max(0) > 1 / 512)[0]
     if not len(ys):
-        return at, v
+        return _Win(at, 0, at.res, 0, at.res), v
     g = at.pad + 12
     y0, y1 = max(0, ys[0] - g), min(at.res, ys[-1] + g + 1)
     x0, x1 = max(0, xs[0] - g), min(at.res, xs[-1] + g + 1)
     if (y1 - y0) * (x1 - x0) > 0.6 * at.res * at.res:
-        at.W = at.res
-        return at, v
+        y0, x0, y1, x1 = 0, 0, at.res, at.res
     return _Win(at, y0, y1, x0, x1), v[y0:y1, x0:x1]
 
 
@@ -133,7 +145,8 @@ def _pos(at: Atlas, ys, xs):
     return p[np.isfinite(p).all(1)]
 
 
-def _checks_image(at: Atlas, v: np.ndarray, kind: str, out: _Out, ts: str, stats: dict, painted_pts: list):
+def _checks_image(at, v: np.ndarray, kind: str, out: _Out, ts: str, stats: dict, painted_pts: list,
+                  nparts: int = 1):
     from scipy import ndimage
 
     ins = at.inside_img
@@ -205,7 +218,10 @@ def _checks_image(at: Atlas, v: np.ndarray, kind: str, out: _Out, ts: str, stats
 
     # anti-aliasing: edge texels should carry partial values
     rng = ndimage.maximum_filter(v, 3) - ndimage.minimum_filter(v, 3)
-    edge = ins & (rng > 0.6)
+    edge = full & (rng > 0.6)            # island borders excluded: a boundary may lie on a seam
+    # an edge on the texel grid's own axes may be exact 0 | 1; slanted and curved ones may not
+    ang = np.degrees(np.arctan2(np.abs(gy), np.abs(gx)))
+    edge &= (ang > 15) & (ang < 75)
     if edge.sum() > 50:
         partial = float(((v[edge] > 0.1) & (v[edge] < 0.9)).mean())
         st["edge_partial_share"] = round(partial, 3)
@@ -214,15 +230,10 @@ def _checks_image(at: Atlas, v: np.ndarray, kind: str, out: _Out, ts: str, stats
             out.add("hard_edges", int(edge.sum()), "edges have no partial values (not anti-aliased): they "
                     "stair-step in the viewport and in renders", _pos(at, ys[:3000], xs[:3000]))
 
-    # halo: low values far from the shape
-    if B.any():
-        dist = ndimage.distance_transform_edt(~B)
-        tail = ins & (v > 0.04) & (v < 0.4) & (dist > 2.5) & (dist < 10)
-        if tail.sum() > max(20, 0.05 * edge.sum()):
-            ys, xs = np.nonzero(tail)
-            out.add("halo", int(tail.sum()), "a faint fringe more than 2.5 texels around crisp shapes",
-                    _pos(at, ys, xs))
-
+    # how many texels an edge takes to go from 0 to 1 (coarea: soft texels / perimeter);
+    # about 1 for anti-aliased crisp shapes, more for bands with a falloff (edge wear)
+    ramp = float((ins & (v > 0.06) & (v < 0.94)).sum()) / max(perim, 1e-6)
+    st["edge_ramp_texels"] = round(ramp, 2)
     # components: width, beading, specks
     lab, n = ndimage.label(ins & (v > 0.25), structure=np.ones((3, 3)))
     if not n:
@@ -254,13 +265,25 @@ def _checks_image(at: Atlas, v: np.ndarray, kind: str, out: _Out, ts: str, stats
         if line.sum() >= 4:
             lo, hi = np.percentile(ww, [10, 90])
             st["line_width_spread"] = round(float(hi / max(lo, 1e-12)), 2)
-            if hi > 1.6 * lo:
+            # the MCP's own failure mode: widths set in texels or UV units, so they follow
+            # texel density. Widths that differ for geometric reasons (a band on one face of
+            # an open border vs. both faces of a crease) do not track the texel size.
+            # the MCP's own failure mode: widths set in texels or UV units, so the width is
+            # constant in texels while texel density (and so the world width) varies.
+            # Widths that differ for geometric reasons do not stay constant in texels.
+            tl = tex_c[line]
+            wt_l = w_tex[line]
+            t10, t90 = np.percentile(tl, [10, 90])
+            cv_tex = float(np.std(wt_l) / max(np.mean(wt_l), 1e-9))
+            st["width_cv_in_texels"] = round(cv_tex, 3)
+            if hi > 1.4 * lo and t90 > 1.4 * t10 and cv_tex < 0.12:
                 big = idx[line][ww > hi * 0.98][:4]
                 sml = idx[line][ww < lo * 1.02][:4]
                 pts = [at.pos[int(y), int(x)] for y, x in ndimage.center_of_mass(np.ones_like(v), lab,
                                                                                  np.r_[big, sml])]
                 out.add("uneven_width", int(line.sum()), f"line pieces in this layer range from {lo:.3g} to "
-                        f"{hi:.3g} world units wide (10th-90th percentile)",
+                        f"{hi:.3g} world units wide (10th-90th percentile) and the width follows texel density: "
+                        "it was set in texels or UV units somewhere, not world units",
                         [p for p in pts if np.isfinite(p).all()])
 
     # beading: a ridge texel far darker than the brightest ridge texels around it
@@ -284,6 +307,8 @@ def _checks_image(at: Atlas, v: np.ndarray, kind: str, out: _Out, ts: str, stats
         k = np.linspace(0, len(ys) - 1, 400_000).astype(int)
         ys, xs = ys[k], xs[k]
     painted_pts.append((ts, at.pos[ys, xs], lab[ys, xs]))
+    st["_part_painted"] = np.bincount(at.part[B], minlength=nparts)
+    st["_part_all"] = np.bincount(at.part[ins & (at.part >= 0)], minlength=nparts)
     st["_at"] = at
     st["_mass"] = mass
 
@@ -301,6 +326,9 @@ def _specks(out: _Out, atlases, stats, painted_pts):
     if not len(P):
         return
     tree = cKDTree(P)
+    pp = sum(st.get("_part_painted", 0) for st in stats.values())
+    pa = sum(st.get("_part_all", 0) for st in stats.values())
+    share = pp / np.maximum(pa, 1) if np.ndim(pa) else None
     found = []
     for i, (ts, _, _) in enumerate(painted_pts):
         st = stats[ts]
@@ -321,13 +349,18 @@ def _specks(out: _Out, atlases, stats, painted_pts):
             nb = tree.query_ball_point(pts.mean(0), r + float(np.ptp(pts, 0).max()))
             others = [j for j in nb if not (owner[j] == i and labs[j] == c)]
             if not others:
-                found.append(pts.mean(0))
+                part = at.part[sl][ys[0], xs[0]]
+                # a small part painted whole (a screw head inside a painted area) is not a speck
+                if share is None or part < 0 or share[part] < 0.5:
+                    found.append(pts.mean(0))
     out.add("speck", len(found), "tiny isolated blobs with no other paint within 3 texels in 3D", found)
     for ts in stats:
         stats[ts].pop("_lab", None)
         stats[ts].pop("_small", None)
         stats[ts].pop("_mass", None)
         stats[ts].pop("_at", None)
+        stats[ts].pop("_part_painted", None)
+        stats[ts].pop("_part_all", None)
 
 
 def inspect(mesh, atlases: dict[str, Atlas], images: dict, kind: str = "auto", seams: bool = True,
@@ -369,7 +402,7 @@ def inspect(mesh, atlases: dict[str, Atlas], images: dict, kind: str = "auto", s
         ins = atlases[ts].inside_img
         stats[ts]["coverage"] = round(float(v[ins].mean()), 5) if ins.any() else 0.0
         win, vc = _window(atlases[ts], v)
-        _checks_image(win, vc, k, out, ts, stats, painted)
+        _checks_image(win, vc, k, out, ts, stats, painted, len(mesh.parts))
     _specks(out, atlases, stats, painted)
     if seams and arrays:
         th = threshold or THRESH[k]

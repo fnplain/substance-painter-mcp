@@ -136,6 +136,13 @@ def seams(mesh: Mesh, masks: dict, samples: int = 5, inset: float = 0.25, res: i
                 # facing the other way): that texel is not this side of the seam
                 flip = np.einsum("esc,ec->es", np.nan_to_num(at.nrm[y, x]), mesh.F_normal[f[sel]]) < 0.3
                 ok[sel] &= ~(far | flip)
+            # a triangle under ~1.5 texels across (bevels, slivers) cannot show a defined
+            # value at this resolution: its texels belong to its neighbours as much as to it
+            u = mesh.tri_uv[f[sel]] * R
+            a2 = np.abs((u[:, 1, 0] - u[:, 0, 0]) * (u[:, 2, 1] - u[:, 0, 1])
+                        - (u[:, 1, 1] - u[:, 0, 1]) * (u[:, 2, 0] - u[:, 0, 0]))
+            longest = np.linalg.norm(u - np.roll(u, 1, axis=1), axis=2).max(1)
+            ok[sel] &= (a2 / np.maximum(longest, 1e-9) >= 1.5)[:, None]
         vals.append(v)
         slope.append(g)
         edge.append(v0)
