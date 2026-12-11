@@ -31,6 +31,7 @@ TEXTURING = CORE + [
     "painter_paint_stroke", "painter_paint_path", "painter_set_brush", "painter_get_brush",
     "painter_surface_load", "painter_surface_view", "painter_surface_readback",
     "painter_surface_reference", "painter_surface_paint", "painter_surface_build",
+    "painter_surface_document",
     "painter_stack_recipe", "painter_id_map_colors", "painter_display", "painter_assets",
     "painter_validate", "painter_wait_idle", "painter_project_file",
 ]
