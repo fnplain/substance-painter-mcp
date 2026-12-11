@@ -1591,8 +1591,10 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
     "mask": <expression>}, ...]}, bottom layer first. Re-sending a layer with the
     same name updates it in place.
 
-    Every call also self-checks each layer: parts it lands on (catch overspill), breaks
-    across UV seams, and (with "expect_symmetry": true in the document) left/right symmetry.
+    Every call also self-checks each layer: parts it lands on (catch overspill), anomalies
+    the result would show (breaks across UV seams, lines too thin for the texel grid,
+    beading, pinholes, stray specks, sub-texel dots, island-gutter faults, posterised
+    gradients), and (with "expect_symmetry": true in the document) left/right symmetry.
 
     Mask expressions (world units, Painter axes; read coordinates from painter_surface_view):
       "all" | {"parts": [names]} | {"not_parts": [names]}

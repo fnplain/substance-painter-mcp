@@ -1,0 +1,223 @@
+"""One test per past defect that had none (docs/ERRORS.md names the test for each row).
+
+Each test fails if its fix is reverted."""
+import os
+import re
+import sys
+import types
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "painter_plugin"))
+pkg = types.ModuleType("smb")
+pkg.__path__ = [str(ROOT / "painter_plugin" / "substance_painter_mcp_bridge")]
+sys.modules.setdefault("smb", pkg)
+pytest.importorskip("scipy")
+pytest.importorskip("PIL")
+
+from substance_painter_mcp.surface import anomaly as A  # noqa: E402
+from substance_painter_mcp.surface import compose as C  # noqa: E402
+from substance_painter_mcp.surface import fields as F  # noqa: E402
+from substance_painter_mcp.surface import verify as V  # noqa: E402
+from substance_painter_mcp.surface.atlas import Atlas  # noqa: E402
+from substance_painter_mcp.surface.mesh import load_obj  # noqa: E402
+
+PLUGIN = ROOT / "painter_plugin" / "substance_painter_mcp_bridge"
+
+
+def _quads(tmp_path, scale=1.0):
+    """Two 10x10 quads sharing the edge x=0, each its own UV island (a UV seam on x=0)."""
+    s = scale
+    vt = [(0.05, 0.05), (0.45, 0.05), (0.45, 0.45), (0.05, 0.45),
+          (0.55, 0.55), (0.95, 0.55), (0.95, 0.95), (0.55, 0.95)]
+    L = [f"v {-10*s} 0 0", "v 0 0 0", f"v 0 0 {10*s}", f"v {-10*s} 0 {10*s}", f"v {10*s} 0 0", f"v {10*s} 0 {10*s}"]
+    L += [f"vt {u} {v}" for u, v in vt] + ["vn 0 1 0", "g Left", "usemtl M", "f 1/1/1 2/2/1 3/3/1",
+                                           "f 1/1/1 3/3/1 4/4/1", "g Right", "f 2/5/1 5/6/1 6/7/1", "f 2/5/1 6/7/1 3/8/1"]
+    p = tmp_path / "q.obj"
+    p.write_text("\n".join(L) + "\n")
+    m = load_obj(str(p))
+    return m, {"M": Atlas(m, "M", 256, pad=6)}
+
+
+def _compile(mesh, atlases, mask, tmp_path, name="L"):
+    return C.Compiler(mesh, atlases).compile({"layers": [{"name": name, "mask": mask}]}, str(tmp_path / name))
+
+
+# -- Painter crash (round 2): never read QImage memory directly --------------------------------
+def test_plugin_never_reads_raw_image_memory():
+    raw = re.compile(r"\.(constBits|bits|scanLine|constScanLine)\(")
+    hits = [f"{p.name}:{i}" for p in PLUGIN.glob("*.py") if p.name != "pixels.py"
+            for i, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1) if raw.search(line)]
+    assert not hits, f"raw QImage memory read (crashed Painter before): {hits}"
+
+
+def test_ppm_copy_parses():
+    from smb.pixels import parse_ppm
+
+    body = bytes(range(2 * 3 * 3))
+    w, h, rgb = parse_ppm(b"P6\n# comment\n3 2\n255\n" + body)
+    assert (w, h, rgb) == (3, 2, body)
+    with pytest.raises(ValueError):
+        parse_ppm(b"P6\n3 2\n255\n" + body[:-1])
+
+
+# -- TextureSet.name is a method on Painter 12: never str() the bound method --------------------
+def test_texture_set_name_is_called():
+    src = (PLUGIN / "ops.py").read_text(encoding="utf-8")
+    assert "str(ts.name)" not in src
+
+
+# -- island gutters continue the surface (a boundary on a UV seam broke 0.75 | 0.25) -------------
+def test_crisp_edge_on_uv_seam_is_continuous(tmp_path):
+    mesh, at = _quads(tmp_path)
+    res = _compile(mesh, at, {"halfspace": {"origin": [0, 0, 0], "normal": [1, 0, 0]}}, tmp_path)
+    r = V.seams(mesh, res["layers"][0]["masks"], threshold=0.2, atlases=at)
+    assert r["painted_seam_edges"] >= 1 and r["breaks"] == 0
+    # the first gutter texel left of the right island shows the continued surface (x < 0)
+    a = at["M"]
+    row = 256 - int(0.75 * 256)
+    x_edge = int(0.55 * 256)
+    assert a.pos[row, x_edge - 1, 0] < 0 < a.pos[row, x_edge + 1, 0]
+
+
+# -- degenerate UV/3D triangles: anti-aliasing uses the clamped texel size everywhere ------------
+def test_halfspace_survives_zero_area_faces(tmp_path):
+    mesh, at = _quads(tmp_path)
+    a = at["M"]
+    a.TEX[:] = 0.0                                   # what zero-area 3D faces produce
+    v = F.halfspace_v(a, a.ALL, [0, 0, 0], [1, 0, 0])
+    assert np.isfinite(v).all()
+    big = a.TEXC.copy()
+    a.TEX[:] = 1e6                                   # zero-UV-area faces: huge texels
+    assert np.array_equal(a.TEXC, big)               # the clamp, not the raw size, drives the ramp
+
+
+# -- chains without normals were silently skipped by repair and rivets ---------------------------
+def test_rivets_on_chains_without_normals(tmp_path):
+    mesh, at = _quads(tmp_path)
+    chains = [{"points": [[-8, 0, 5], [8, 0, 5]]}]
+    res = _compile(mesh, at, {"rivets": {"chains": chains, "radius": 0.3, "pitch": 2, "offset": 0.6}}, tmp_path)
+    assert res["layers"][0]["coverage"].get("M", 0) > 0
+
+
+# -- long 3D chords across hidden geometry painted dotted fragments ------------------------------
+def test_long_chords_are_split():
+    pl = [{"points": [[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0], [40, 0, 0], [41, 0, 0], [42, 0, 0]],
+           "normals": [[0, 1, 0]] * 7}]
+    out = F.split_long_chords(pl, factor=4.0, min_points=2)
+    assert len(out) == 2 and max(len(c["points"]) for c in out) == 4
+
+
+# -- bridge: never draw a straight UV chord longer than max_uv_jump (stray wing line) ------------
+def test_uv_mask_never_draws_long_uv_chord(tmp_path):
+    import smb.meshindex as M
+    import smb.uvmask as U
+
+    n, size = 10, 100.0
+    L = []
+    for j in range(n + 1):
+        for i in range(n + 1):
+            L += [f"v {i * size / n} 0 {j * size / n}", f"vt {i / n} {j / n}"]
+    for j in range(n):
+        for i in range(n):
+            a = j * (n + 1) + i + 1
+            b, c, d = a + 1, a + n + 2, a + n + 1
+            L += [f"f {a}/{a} {d}/{d} {c}/{c}", f"f {a}/{a} {c}/{c} {b}/{b}"]
+    p = tmp_path / "plane.obj"
+    p.write_text("\n".join(L))
+    idx = M.MeshIndex.from_obj(str(p))
+    import smb.geometry as G
+
+    pts = [G._snap(idx, q, None, (0, 1, 0)) for q in [(5, 0, 5), (6, 0, 5), (95, 0, 95), (96, 0, 95)]]
+    items = U.lines_from_chains(idx, {"points": pts, "closed": False}, width=1.0)
+    for it in items:
+        uv = np.asarray(it["uv"])
+        assert np.linalg.norm(np.diff(uv, axis=0), axis=1).max() <= 0.05
+
+
+# -- the checker finds each defect it claims to, and passes clean output -------------------------
+def _disc_line_mask(at):
+    """A clean anti-aliased line and disc from the engine itself."""
+    w = F.curves_v(at, at.ALL, F.Samples([{"points": [[-8, 0, 3], [8, 0, 7]], "normals": [[0, 1, 0]] * 2}], 0.05),
+                   1.2)
+    d = F.disc_v(at, at.ALL, [-5, 0, 7], 1.5, [0, 1, 0])
+    return C.dilate(at.image(np.maximum(w, d)), at, 8)
+
+
+def test_checker_passes_clean_engine_output(tmp_path):
+    mesh, at = _quads(tmp_path)
+    r = A.inspect(mesh, at, {"M": _disc_line_mask(at["M"])})
+    assert r["ok"], r["issues"]
+    assert r["kind"] == "crisp"
+
+
+@pytest.mark.parametrize("defect", ["pinhole", "speck", "hard_edges", "out_of_range", "edge_fringe",
+                                    "seam_break", "subtexel_dots"])
+def test_checker_finds_seeded_defect(tmp_path, defect):
+    mesh, at = _quads(tmp_path)
+    a = at["M"]
+    img = _disc_line_mask(a)
+    ins = a.inside_img
+    if defect == "pinhole":
+        ys, xs = np.nonzero(ins & (img > 0.99))
+        k = len(ys) // 2
+        img[ys[k], xs[k]] = 0.0
+    elif defect == "speck":
+        img[100:102, 228:230] = 1.0                      # a 2x2 blob far from everything
+    elif defect == "hard_edges":
+        img = (img > 0.5).astype(np.float32)             # no anti-aliasing
+    elif defect == "out_of_range":
+        img = img * 1.5
+    elif defect == "edge_fringe":
+        dst, src, d = a._dil
+        far = d > a.pad + 1
+        img.reshape(-1)[src[far]] = 1.0
+        img.reshape(-1)[dst[far]] = 0.0                  # gutter not copied
+    elif defect == "seam_break":
+        right = a.part == mesh.parts.index("Right")
+        img[right] = 0.0                                 # the line stops dead at the seam
+    elif defect == "subtexel_dots":
+        ys, xs = np.nonzero(ins & (img == 0))
+        for k in range(0, 40, 4):
+            y, x = ys[len(ys) // 3 + k * 97], xs[len(xs) // 3 + k * 97]
+            img[y, x] = 1.0
+    r = A.inspect(mesh, at, {"M": img})
+    assert defect in r["issues"], r["issues"]
+
+
+def test_checker_flags_lines_thinner_than_two_texels(tmp_path):
+    mesh, at = _quads(tmp_path)
+    a = at["M"]
+    lines = [{"points": [[-9, 0, z], [9, 0, z + 0.7]], "normals": [[0, 1, 0]] * 2} for z in (1, 3, 5, 7)]
+    v = F.curves_v(a, a.ALL, F.Samples(lines, 0.02), 0.4 * a.tex_med)
+    r = A.inspect(mesh, at, {"M": C.dilate(a.image(v), a, 8)})
+    assert "thin_lines" in r["issues"]
+
+
+def test_checker_flags_width_set_in_texels(tmp_path):
+    """The bridge once sized lines in UV units: width followed texel density."""
+    p = tmp_path / "d.obj"
+    # three quads of equal size whose UV islands differ 1x / 2x / 3x in texel density
+    L, k = [], 0
+    for i, s in enumerate((0.3, 0.15, 0.1)):
+        x0 = i * 12.0
+        L += [f"v {x0} 0 0", f"v {x0+10} 0 0", f"v {x0+10} 0 10", f"v {x0} 0 10"]
+        u0 = 0.02 + i * 0.33
+        L += [f"vt {u0} 0.02", f"vt {u0+s} 0.02", f"vt {u0+s} {0.02+s}", f"vt {u0} {0.02+s}"]
+        b = 4 * i
+        L += [f"g P{i}", "usemtl M", f"f {b+1}/{b+1} {b+2}/{b+2} {b+3}/{b+3}", f"f {b+1}/{b+1} {b+3}/{b+3} {b+4}/{b+4}"]
+        k += 4
+    p.write_text("\n".join(L) + "\n")
+    mesh = load_obj(str(p))
+    a = Atlas(mesh, "M", 512, pad=6)
+    img = np.zeros((512, 512), np.float32)
+    for i, s in enumerate((0.3, 0.15, 0.1)):     # 3-texel-wide bars, same in texels everywhere
+        x0 = int((0.02 + i * 0.33) * 512) + 4
+        for yy in (60, 90, 120):
+            img[512 - yy - 2:512 - yy + 1, x0:x0 + int(s * 512) - 8] = 1.0
+    r = A.inspect(mesh, {"M": a}, {"M": C.dilate(img, a, 8)}, seams=False)
+    assert "uneven_width" in r["issues"], r["stats"]

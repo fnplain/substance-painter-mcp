@@ -57,6 +57,14 @@ def _aa(signed_inside, texel):
     return np.clip(signed_inside / texel + 0.5, 0.0, 1.0).astype(np.float32)
 
 
+def _gate(cos_val, max_angle: float):
+    """Soft facing gate: 1 within ``max_angle`` of the axis, 0 beyond, ramped over about
+    4 degrees. A hard cut aliased and could differ across a UV seam with the gutter."""
+    lim = math.cos(math.radians(max_angle))
+    w = max(math.cos(math.radians(max(max_angle - 2, 0))) - math.cos(math.radians(min(max_angle + 2, 180))), 1e-3)
+    return np.clip((cos_val - lim) / w + 0.5, 0.0, 1.0)
+
+
 def _in_box(at: Atlas, dom, lo, hi):
     """Subset of dom whose positions lie in the world box [lo, hi]."""
     lo = np.asarray(lo, np.float32)
@@ -403,9 +411,10 @@ def decal_v(at: Atlas, dom, image, center, right, up, size, max_angle: float = 7
     c = at.NRM[sub].astype(np.float64) @ fwd
     if two_sided:
         c = np.abs(c)
-    ok = (s >= 0) & (s < 1) & (t >= 0) & (t < 1) & (c > math.cos(math.radians(max_angle)))
+    g = _gate(c, max_angle)
+    ok = (s >= 0) & (s < 1) & (t >= 0) & (t < 1) & (g > 0)
     ok &= np.abs(depth) < max(size) * 0.5
-    sub, s, t = sub[ok], s[ok], t[ok]
+    sub, s, t, g = sub[ok], s[ok], t[ok], g[ok]
     x = np.clip(s * W - 0.5, 0, W - 1)
     y = np.clip(t * H - 0.5, 0, H - 1)
     x0, y0 = np.floor(x).astype(int), np.floor(y).astype(int)
@@ -415,13 +424,13 @@ def decal_v(at: Atlas, dom, image, center, right, up, size, max_angle: float = 7
            img[y1, x0] * (1 - fx) * fy + img[y1, x1] * fx * fy)
     pos = np.searchsorted(dom, sub) if dom is not at.ALL else sub
     if C in (2, 4):
-        cov[pos] = smp[:, -1]
+        cov[pos] = smp[:, -1] * g
         if rgb_out is not None:
             rgb_out[pos] = smp[:, :-1]
     elif C == 1:
-        cov[pos] = smp[:, 0]
+        cov[pos] = smp[:, 0] * g
     else:
-        cov[pos] = 1.0
+        cov[pos] = g
         rgb_out[pos] = smp
     return cov, rgb_out
 
@@ -441,7 +450,7 @@ def disc_v(at: Atlas, dom, center, radius: float, normal=None, max_angle: float 
     if normal is not None:
         n = np.asarray(normal, np.float64)
         n /= np.linalg.norm(n)
-        r = r * (at.NRM[sub].astype(np.float64) @ n > math.cos(math.radians(max_angle)))
+        r = r * _gate(at.NRM[sub].astype(np.float64) @ n, max_angle)
     pos = np.searchsorted(dom, sub) if dom is not at.ALL else sub
     out[pos] = r
     return out
