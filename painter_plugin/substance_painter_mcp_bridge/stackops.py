@@ -392,7 +392,7 @@ def _all_nodes(texture_set: Any = None) -> list[Any]:
     return [n for st in _stacks(texture_set) for n, _, _ in _walk(st)]
 
 
-tsn = _tsname  # a texture set's name: a method on Painter 12, a property on some APIs
+tsn = _tsname  # a texture set's name: a property on Painter 11+, a method before
 
 
 def _ts_name(node: Any) -> str:

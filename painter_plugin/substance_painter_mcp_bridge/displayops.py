@@ -30,7 +30,7 @@ import substance_painter.layerstack as layerstack
 import substance_painter.textureset as textureset
 
 from . import uipanel
-from .ops import _node, _require_project, _texture_set, _try
+from .ops import _node, _require_project, _texture_set, _try, _tsname
 from .projectops import _symmetry_action, js_eval
 from .registry import OpError, op, require
 from .stackops import _norm, resource_id, set_symmetry, symmetry_out
@@ -871,7 +871,7 @@ def _active_tool() -> str | None:
 def selection_state() -> dict[str, Any]:
     stack = textureset.get_active_stack()
     ts = _try(lambda: stack.material())
-    out: dict[str, Any] = {"texture_set": _try(lambda: ts.name()) if ts is not None else None}
+    out: dict[str, Any] = {"texture_set": _try(lambda: _tsname(ts)) if ts is not None else None}
     stack_name = _try(lambda: stack.name())
     if stack_name:
         out["stack"] = stack_name
@@ -919,7 +919,7 @@ def selection_set(params: dict[str, Any]) -> dict[str, Any]:
     if params.get("uids") is not None:
         uids = params["uids"] if isinstance(params["uids"], (list, tuple)) else [params["uids"]]
         nodes = [_node(u) for u in uids]
-        sets = {str(_try(lambda n=n: n.get_texture_set().name())) for n in nodes}
+        sets = {str(_try(lambda n=n: _tsname(n.get_texture_set()))) for n in nodes}
         if len(sets) > 1:
             raise OpError(f"Select nodes of one texture set at a time (got {sorted(sets)}).", kind="bad_params")
         stack = _try(lambda: nodes[0].get_stack())

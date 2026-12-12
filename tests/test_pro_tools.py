@@ -573,3 +573,47 @@ def test_every_import_gets_a_fresh_name(P, tmp_path):
     P.call("fill.set", uid=uid, channels={"BaseColor": {"file": str(png)}})
     fills = [r.identifier().name for r in F.STATE["project_resources"]][-2:]
     assert len(set(fills)) == 2 and all(n.startswith("m_bolt_bg_") for n in fills), fills
+
+
+def test_texture_set_names_are_read_as_properties_without_the_deprecated_call(P, monkeypatch):
+    # Painter 11+ made TextureSet.name a property; the string it returns can still be called
+    # for old scripts, and each call puts "This method is deprecated, use the property with
+    # the same name instead." in Painter's status bar. The bridge called it everywhere.
+    deprecated = []
+
+    class Name(str):
+        def __call__(self):
+            deprecated.append(str.__str__(self))
+            return self
+
+    cls = type(F.STATE["sets"][0])
+    monkeypatch.setattr(cls, "name", property(lambda self: Name(self._name)))
+    tile = type(F.STATE["sets"][1].tiles[0])
+    monkeypatch.setattr(tile, "name", property(lambda self: Name(f"tile{self.u}")))
+    import types
+
+    import substance_painter.project as project
+
+    box = types.SimpleNamespace(center=[0, 0, 0], radius=1.0, dimensions=[1, 1, 1])
+    monkeypatch.setattr(project, "get_scene_bounding_box", lambda: box, raising=False)
+    uid = fill(P, "Paint here")
+    P.call("selection.set", uids=[uid])
+    reads = {
+        "textureset.list": {}, "layers.tree": {}, "layers.find": {"name": "Paint"},
+        "selection.get": {}, "channels.usage": {},
+    }
+    for op, params in reads.items():
+        P.call(op, **params)
+    assert set(P.call("surface.scene")["meshes"]) == {"Body", "Wings"}
+    tiles = P.call("textureset.uv_tiles", texture_set="Wings")["uv_tiles"]
+    assert [t["name"] for t in tiles] == ["tile0", "tile1"]
+    from substance_painter_mcp_bridge import native, ops, surfacelayers
+
+    assert native._active_texture_set_name() == "Body"
+    assert surfacelayers._udim_key("Wings.1002") == ("Wings", 1, 0, 1002)
+    assert surfacelayers._legacy_tile_set("Body.1002") is None
+    assert deprecated == [], f"deprecated TextureSet.name() called for {sorted(set(deprecated))}"
+    assert type(ops._tsname(F.STATE["sets"][0])) is str
+    # older Painter: name is only a method, and it is still called
+    monkeypatch.undo()
+    assert ops._tsname(F.STATE["sets"][1]) == "Wings"

@@ -1209,7 +1209,7 @@ def _texture_set_info(names: list[str] | None = None) -> dict[str, dict[str, Any
     because one unresolvable map fails the whole export."""
     out: dict[str, dict[str, Any]] = {}
     for ts in textureset.all_texture_sets():
-        name = str(_try(ts.name) or ts)
+        name = str(_try(lambda ts=ts: _tsname(ts)) or ts)
         if names and name not in names:
             continue
         channels: list[str] = []
@@ -1321,7 +1321,7 @@ def _all_trees() -> dict[str, list[dict[str, Any]]]:
     """Deep layer trees of every stack, keyed "texture set" (or "texture set/stack")."""
     out: dict[str, list[dict[str, Any]]] = {}
     for ts in textureset.all_texture_sets():
-        name = str(_try(ts.name) or ts)
+        name = str(_try(lambda ts=ts: _tsname(ts)) or ts)
         stacks = _try(ts.all_stacks) or []
         for st in stacks:
             key = name if len(stacks) == 1 else f"{name}/{_try(st.name) or len(out)}"
@@ -1429,7 +1429,7 @@ def baking_preflight(params: dict[str, Any]) -> dict[str, Any]:
     info = _texture_set_info([params["texture_set"]] if params.get("texture_set") else None)
     reports = []
     for ts in textureset.all_texture_sets():
-        name = str(_try(ts.name) or ts)
+        name = str(_try(lambda ts=ts: _tsname(ts)) or ts)
         if name not in info:
             continue
         bake_params = baking.BakingParameters.from_texture_set(ts)
@@ -1456,7 +1456,7 @@ def textureset_list(params: dict[str, Any]) -> dict[str, Any]:
     info = _texture_set_info()
     out = []
     for ts in textureset.all_texture_sets():
-        name = str(_try(ts.name) or ts)
+        name = str(_try(lambda ts=ts: _tsname(ts)) or ts)
         res = _try(ts.get_resolution)
         stacks = _try(ts.all_stacks) or []
         out.append({"name": name,
@@ -1819,11 +1819,25 @@ def _python_exec_restricted(code: str, timeout: Any) -> dict[str, Any]:
             "mode": "restricted"}
 
 
+def prop_or_method(obj: Any, attr: str, default: Any = None) -> Any:
+    """Read a member that is a property on this Painter and a method on older ones.
+
+    Painter 11.0 (Python API 0.3.4) made ``TextureSet.name`` / ``description`` (and
+    ``UVTile``'s) properties and deprecated the methods. For old scripts the string the
+    property returns can also be called, and each call writes "[Python] This method is
+    deprecated, use the property with the same name instead." to Painter's log and status
+    bar. So a string is used as is, never called; only anything else that is callable (the
+    method of an older Painter) is called. Never ``str()`` a bound method: that gave
+    "<bound method ...>" (P3)."""
+    v = getattr(obj, attr, default)
+    if isinstance(v, str):
+        return str.__str__(v)  # a plain str, even from a callable str subclass
+    return v() if callable(v) else v
+
+
 def _tsname(ts) -> str:
-    """A texture set's name. TextureSet.name is a method in Painter 12 (str() of it gave
-    "<bound method ...>", which then failed when passed back as a texture set)."""
-    n = getattr(ts, "name", "")
-    return str(n() if callable(n) else n)
+    """A texture set's name (property on Painter 11+, method before): see prop_or_method."""
+    return str(prop_or_method(ts, "name", ""))
 
 
 def _try(getter: Any) -> Any:
@@ -2038,7 +2052,7 @@ def surface_scene(params: dict[str, Any]) -> dict[str, Any]:
 
     bb = project.get_scene_bounding_box()
     out = {"center": list(bb.center), "radius": bb.radius,
-           "meshes": {s.name(): list(s.all_mesh_names()) for s in ts.all_texture_sets()}}
+           "meshes": {_tsname(s): list(s.all_mesh_names()) for s in ts.all_texture_sets()}}
     # BoundingBox has dimensions, center and radius (no minimum / maximum on 12.2)
     dims = _try(lambda: list(bb.dimensions))
     if dims is not None:

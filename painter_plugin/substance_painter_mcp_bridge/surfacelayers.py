@@ -97,10 +97,12 @@ def _udim_key(key: str):
 
     import substance_painter.textureset as ts
 
+    from .ops import _tsname
+
     m = re.fullmatch(r"(.+)\.(\d{4})", key)
     if not m:
         return None
-    names = {s.name() for s in ts.all_texture_sets()}
+    names = {_tsname(s) for s in ts.all_texture_sets()}
     if key in names or m.group(1) not in names:
         return None
     n = int(m.group(2)) - 1001
@@ -113,10 +115,12 @@ def _legacy_tile_set(key: str):
 
     import substance_painter.textureset as ts
 
+    from .ops import _tsname
+
     m = re.fullmatch(r"(.+)\.(\d{4})", key)
     if not m:
         return None
-    names = {s.name() for s in ts.all_texture_sets()}
+    names = {_tsname(s) for s in ts.all_texture_sets()}
     base, udim = m.groups()
     for cand in (f"{base}_{udim}", f"{base}.{udim}", f"{base} {udim}", f"{base}{udim}"):
         if cand in names:

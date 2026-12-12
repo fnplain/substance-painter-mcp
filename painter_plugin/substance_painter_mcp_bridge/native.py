@@ -493,7 +493,9 @@ def invalidate_mesh() -> None:
 
 
 def _active_texture_set_name() -> str:
-    return textureset.get_active_stack().material().name()
+    from .ops import _tsname
+
+    return _tsname(textureset.get_active_stack().material())
 
 
 # ---------------------------------------------------------------------------

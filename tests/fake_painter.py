@@ -259,7 +259,7 @@ def build() -> dict[str, types.ModuleType]:
         @staticmethod
         def from_name(name):
             for t in STATE["sets"]:
-                if t.name() == name:
+                if t._name == name:  # Painter itself never goes through the deprecated call
                     return t
             raise ValueError(name)
 

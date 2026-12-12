@@ -67,6 +67,8 @@ def _set_params(src, params, colors=()):
 
 
 def build(params: dict[str, Any]) -> dict[str, Any]:
+    from .ops import _tsname  # ops imports the helpers: import it when called
+
     t0 = time.time()
     group_name = params.get("group", "Claude stack")
     anchors: dict[tuple, Any] = {}
@@ -75,7 +77,7 @@ def build(params: dict[str, Any]) -> dict[str, Any]:
                             params.get("scoped", True)) as one:
         for L in params["layers"]:
             made, skipped = {}, set()
-            for tsn in L.get("texture_sets") or [s.name() for s in ts.all_texture_sets()]:
+            for tsn in L.get("texture_sets") or [_tsname(s) for s in ts.all_texture_sets()]:
                 stack = ts.TextureSet.from_name(tsn).get_stack()
                 g = _group(stack, group_name)
                 for old in _children(g):
