@@ -684,7 +684,8 @@ def painter_set_layer(
         move_json / copy_json: {"above": uid} | {"below": uid} | {"inside": group uid} |
             {"top": "<texture set>"}; copy keeps the original (also to another texture
             set). Painter's API has no move: the layer is re-created there (new uid) and
-            the old one deleted; layers with paint strokes or instances are refused.
+            the old one deleted; layers with paint strokes (in the layer, a paint effect or a
+            mask painted on directly) or with instances are refused.
     """
     try:
         uids = _json_arg(uids_json, "uids_json")

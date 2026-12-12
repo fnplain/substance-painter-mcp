@@ -1694,6 +1694,32 @@ def _recipe_source(s: Any) -> Any:
     return out
 
 
+def _paint_warning(node: Any) -> str:
+    """Paint strokes are not readable through Painter's API: say whose strokes are lost."""
+    name = _try(node.get_name)
+    if isinstance(node, layerstack.LayerNode):
+        return (f"{name!r}: paint strokes cannot be read through Painter's API; "
+                "an empty paint layer is re-created")
+    owner = _try(node.get_parent)
+    owner_name = _try(owner.get_name) if owner is not None else None
+    where = "mask of" if _try(node.is_in_mask_stack) else "content of"
+    return (f"{where} {owner_name!r} has paint strokes (paint effect {name!r}) that cannot be "
+            "captured: Painter's API cannot read them; an empty paint effect is re-created")
+
+
+def _bare_mask_warning(node: Any, background: str) -> str:
+    """A mask with no effects. Strokes painted straight onto a mask (the mask selected, no paint
+    effect) are not an effect and Painter's API cannot read them, so such a mask comes back as
+    its plain background. A black one with nothing in it would hide the whole layer: it almost
+    certainly holds strokes."""
+    name = _try(node.get_name)
+    likely = ("a black mask with no effects hides the whole layer, so it almost certainly "
+              "holds" if background == "black" else "it may hold")
+    return (f"mask of {name!r} has no effects: {likely} paint strokes painted directly on the "
+            "mask, which cannot be captured (Painter's API cannot read them); it is re-created "
+            f"as a plain {background} mask")
+
+
 def capture(node: Any, warnings: list[str]) -> dict[str, Any]:
     t = _cname(_try(node.get_type))
     kind = _LAYER_KINDS.get(t) or _EFFECT_KINDS.get(t) or t
@@ -1724,23 +1750,22 @@ def capture(node: Any, warnings: list[str]) -> dict[str, Any]:
             r["parameters"].pop("id_map", None)  # the target texture set's own ID map is used
     elif kind == "paint":
         r["active_channels"] = sorted(_cname(c) for c in (_try(lambda: node.active_channels) or []))
-        warnings.append(
-            f"{_try(node.get_name)!r}: paint strokes cannot be read through Painter's API; "
-            "an empty paint layer is re-created"
-        )
+        warnings.append(_paint_warning(node))
     elif kind == "instance":
         src = _try(node.instance_source)
         r["instance_of"] = src.uid() if src is not None else None
+    kids = _children(node)
     if isinstance(node, layerstack.LayerNode):
         m = mask_out(node)
         if m:
             r["mask"] = m["background"].lower()
             if m.get("enabled") is False:
                 r["mask_enabled"] = False
+            if not any(w == "mask" for w, _c in kids):
+                warnings.append(_bare_mask_warning(node, r["mask"]))
         gm = geometry_mask_out(node)
         if gm:
             r["geometry_mask"] = gm
-    kids = _children(node)
     for where, key in (("layer", "layers"), ("content", "content"), ("mask", "mask_effects")):
         items = [capture(c, warnings) for w, c in kids if w == where]
         if items:
@@ -2132,10 +2157,11 @@ def relocate(uids: list[int], where: Any, keep: bool) -> list[dict[str, Any]]:
                 )
             warnings: list[str] = []
             recipe = capture(node, warnings)
-            if not keep and any("paint strokes" in w for w in warnings):
+            strokes = [w for w in warnings if "paint strokes" in w]
+            if not keep and strokes:
                 raise OpError(
                     f"{_try(node.get_name)!r} contains paint strokes, which Painter's API cannot "
-                    "read; moving it would lose them. Move it in the Layers panel.",
+                    f"read; moving it would lose them ({strokes[0]}). Move it in the Layers panel.",
                     kind="has_strokes",
                 )
             if not keep and _try(node.instances):

@@ -235,7 +235,8 @@ def painter_stack_recipe(action: str = "capture", uids_json: str | list[int] | N
       recipe library (~/.substance_painter_mcp/recipes, or $PAINTER_MCP_RECIPES): a look
       library that outlives projects. "list": the saved recipes. "delete": remove ``name``.
       Recipes also work across projects. Paint strokes cannot be read by Painter's API, so
-      paint layers come back empty (reported in warnings).
+      paint layers and paint effects come back empty, and a mask painted on directly comes back
+      as its plain background; each is named in warnings ("mask of 'X' has paint strokes...").
     """
     try:
         if action == "list":

@@ -256,6 +256,27 @@ def test_recipe_round_trip_is_exact(P):
     assert applied["applied"][0]["warnings"] == []
 
 
+def test_capture_warns_about_strokes_painted_on_masks(P):
+    """Strokes painted on a mask (straight on it, or in a paint effect) cannot be read: the
+    capture says so for the mask, not only for paint layers."""
+    g = P.call("layers.insert_group", name="metal (darker)")["uid"]
+    P.call("layers.edit", uid=g, mask="black")                 # painted straight on the mask
+    inner = P.call("layers.insert_fill", at="inside", uid=g, name="Base")["uid"]
+    P.call("effects.insert", uid=inner, kind="paint", name="scratches")  # a paint effect
+    white = P.call("layers.insert_fill", name="Lighter")["uid"]
+    P.call("layers.edit", uid=white, mask="white")
+    out = P.call("stack.capture", uids=[g, white])
+    assert out["recipe"][0]["mask"] == "black" and "mask_effects" not in out["recipe"][0]
+    w = out["warnings"]
+    assert any(x.startswith("mask of 'metal (darker)' has no effects") and "almost certainly" in x
+               and "paint strokes" in x for x in w)
+    assert any(x.startswith("mask of 'Base' has paint strokes (paint effect 'scratches') that "
+                            "cannot be captured") for x in w)
+    assert any(x.startswith("mask of 'Lighter' has no effects: it may hold paint strokes") for x in w)
+    with pytest.raises(P.OpError, match="paint strokes.*mask of 'metal \\(darker\\)'"):
+        P.call("layers.edit", uid=g, move={"top": "Wings"})
+
+
 def test_recipe_on_every_texture_set_with_mesh_mask_warning(P):
     g = _build_look(P)
     recipe = P.call("stack.capture", uids=[g])["recipe"]
