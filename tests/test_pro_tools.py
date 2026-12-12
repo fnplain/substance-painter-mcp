@@ -198,6 +198,24 @@ def test_move_keeps_order_and_settings_and_refuses_strokes(P):
         P.call("layers.edit", uid=p, move={"below": b})
 
 
+def test_blending_inside_a_normal_group_warns_that_it_blends_in_isolation(P):
+    g = P.call("layers.insert_group", name="metal")["uid"]
+    base = P.call("layers.insert_fill", at="inside", uid=g, name="base")["uid"]
+    out = P.call("layers.edit", uid=base, blending_mode="Multiply")["edited"][0]
+    assert len(out["warnings"]) == 1
+    w = out["warnings"][0]
+    assert "'base' blends Multiply in" in w and "inside group 'metal'" in w
+    assert "blends with nothing" in w and f"uid={g} blending_mode='PassThrough'" in w
+    top = P.call("layers.insert_fill", at="inside", uid=g, name="dark")["uid"]
+    w = P.call("layers.edit", uid=top, blending_mode={"BaseColor": "Multiply"})["edited"][0]["warnings"]
+    assert "Multiply in BaseColor inside" in w[0] and "only the 1 layer(s) below it" in w[0]
+    P.call("layers.edit", uid=g, blending_mode="PassThrough")
+    out = P.call("layers.edit", uid=base, blending_mode="Overlay")["edited"][0]
+    assert "warnings" not in out
+    root = P.call("layers.insert_fill", name="root")["uid"]
+    assert "warnings" not in P.call("layers.edit", uid=root, blending_mode="Multiply")["edited"][0]
+
+
 def test_copy_to_another_texture_set_and_select_after_scope(P):
     a = fill(P, "Paint")
     P.call("fill.set", uid=a, channels={"BaseColor": "#abcdef"})

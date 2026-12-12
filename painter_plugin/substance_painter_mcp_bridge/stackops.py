@@ -576,6 +576,13 @@ def layers_edit(params: dict[str, Any]) -> dict[str, Any]:
         )
         for item, r in zip(out, relocated, strict=False):
             item.update(r)
+    if "blending_mode" in params or params.get("move") or params.get("copy"):
+        notes = [w for i in out
+                 for w in isolation_warnings(_node(i.get("new_uid") or i["uid"]))]
+        if notes:
+            for i in out:
+                i.setdefault("warnings", [])
+            out[0]["warnings"] += notes
     if params.get("select"):
         nodes = [_node(i.get("new_uid", i["uid"])) for i in out]
         layerstack.set_selected_nodes(nodes)
@@ -587,6 +594,48 @@ def layers_edit(params: dict[str, Any]) -> dict[str, Any]:
         for i in out:
             i["changed"]["selected"] = True
     return {"edited": out}
+
+
+#: modes that blend a layer with what lies under it (Normal, Replace, Disable and
+#: PassThrough do not need anything below)
+_SELF_CONTAINED = {"normal", "replace", "disable", "passthrough"}
+
+
+def isolation_warnings(node: Any) -> list[str]:
+    """A group with Normal blending blends its layers on their own first (in isolation), then
+    lays the result over what is under the group. So a Multiply / Overlay / ... layer inside
+    it only blends with the layers below it in the same group: as the group's lowest layer it
+    multiplies against nothing. Say so, per channel, and how to fix it (PassThrough)."""
+    group = _try(node.get_parent)
+    if not isinstance(node, layerstack.LayerNode):
+        return []
+    if not isinstance(group, layerstack.GroupLayerNode):
+        return []
+    if _try(node.is_in_mask_stack):
+        return []
+    stack = node.get_stack()
+    hits: dict[str, list[str]] = {}
+    for ct in _try(stack.all_channels) or []:
+        mode = _cname(_try(lambda ct=ct: node.get_blending_mode(ct)))
+        if not mode or _norm(mode) in _SELF_CONTAINED:
+            continue
+        gmode = _cname(_try(lambda ct=ct: group.get_blending_mode(ct)))
+        if _norm(gmode or "") == "normal":
+            hits.setdefault(mode, []).append(_cname(ct))
+    if not hits:
+        return []
+    subs = list(_try(group.sub_layers) or [])
+    me = next((i for i, n in enumerate(subs) if n.uid() == node.uid()), len(subs) - 1)
+    below = len(subs) - 1 - me
+    under = "nothing" if below == 0 else f"only the {below} layer(s) below it in the group"
+    modes = "; ".join(f"{m} in {', '.join(chs)}" for m, chs in hits.items())
+    return [
+        f"{_try(node.get_name)!r} blends {modes} inside group {_try(group.get_name)!r}, whose "
+        f"blending there is Normal: a Normal group blends its layers on their own, so this "
+        f"layer blends with {under}, not with the layers under the group. Set the group to "
+        f"PassThrough (painter_set_layer uid={group.uid()} blending_mode='PassThrough') to blend "
+        "with the whole stack."
+    ]
 
 
 def _edit_mask(node: Any, action: Any) -> Any:

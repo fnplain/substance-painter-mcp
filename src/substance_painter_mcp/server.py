@@ -485,6 +485,12 @@ def painter_insert_layer(
         texture_set: for at="top", which texture set (default the first).
         fill_json: for kind="fill", set it up in the same undo step (as painter_set_fill:
             {"channels": {"BaseColor": "#8a8f94", "Roughness": 0.35, "Metallic": 1}}).
+
+    A group with Normal blending blends its layers on their own first: a Multiply / Overlay
+    layer inside it blends only with the layers below it in the group (nothing, as the lowest
+    one). For a folder whose layers should blend with the whole stack, set the group to
+    PassThrough (painter_set_layer blending_mode="PassThrough"); painter_set_layer warns when
+    a layer's blending has no effect for this reason.
     """
     if kind not in {"fill", "paint", "group", "instance"}:
         return json.dumps({"error": "kind must be one of: fill, paint, group, instance"})
