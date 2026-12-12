@@ -75,13 +75,18 @@ class Camera:
         return cls(f, r, u, np.asarray(center, np.float64), float(height_px) / float(height_world),
                    int(width_px), int(height_px), name)
 
-    # Named views. Each entry: (view direction, screen-up), in model axes
-    # F = forward (nose), U = up, L = left wing.
+    # Named views. Each entry: (view direction, screen-up). F = forward (+Z, Painter's front),
+    # U = up (+Y), X = U x F (+X, Painter's right), L = the model's left (X, or -X when parts
+    # named "... Left" sit on -X; only the three-quarter views use it).
+    # The six axis views are Painter's and painter_capture_views': "right" puts the camera on
+    # +X looking along -X (screen right = -Z), "left" on -X looking along +X (screen right =
+    # +Z), "front" on +Z (screen right = +X), "back" on -Z (screen right = -X), "top" looks
+    # down -Y (screen right = +X, front at the bottom), "bottom" looks up +Y (front at the top).
     PRESETS = {
-        "top": ("-U", "F"),
+        "top": ("-U", "-F"),
         "bottom": ("U", "F"),
-        "left": ("-L", "U"),
-        "right": ("L", "U"),
+        "left": ("X", "U"),
+        "right": ("-X", "U"),
         "front": ("-F", "U"),
         "back": ("F", "U"),
         "three_quarter_front": ("-0.75F-0.75L-0.6U", "U"),
@@ -100,8 +105,10 @@ class Camera:
         ``fit``: part name, list of part names, ``(lo, hi)`` box, or an (n, 3)
         point array. ``px`` is the longest image side; the other side follows the
         projected extent (``aspect`` = width / height forces it instead).
-        ``left``: the model's left axis; by default inferred from parts named
-        "...Left"/"...Right" (models are often mirrored), else ``up x forward``.
+        ``left``: the model's left axis, for the three-quarter views; by default inferred
+        from parts named "...Left"/"...Right" (models are often mirrored), else
+        ``up x forward``. The axis views (left, right, front, back, top, bottom) are fixed
+        to the world axes, as in Painter and painter_capture_views (see ``PRESETS``).
         The header written by :func:`annotate` always states the true world axes.
         """
         key = cls.ALIASES.get(name, name).replace("-", "_").replace(" ", "_")
@@ -109,7 +116,7 @@ class Camera:
             raise ValueError(f"unknown preset {name!r}; choose from {sorted(cls.PRESETS)}")
         U, F = _unit(up), _unit(forward)
         L = _unit(left) if left is not None else _infer_left(mesh, U, F)
-        basis = {"F": F, "U": U, "L": L}
+        basis = {"F": F, "U": U, "L": L, "X": _unit(np.cross(U, F))}
 
         def parse(expr):
             v, tok = np.zeros(3), ""

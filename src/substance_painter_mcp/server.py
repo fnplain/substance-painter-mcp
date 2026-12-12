@@ -1207,7 +1207,12 @@ def painter_capture_views(
     Args:
         views_json: list of view names or objects. Names: front, back, left,
             right, top, bottom, front_right, front_left, back_right, back_left,
-            below_front_right, below_back_left (Painter axes, Y up, front = +Z).
+            below_front_right, below_back_left. Painter axes: +Y up, +Z front, +X
+            right; a name is the side the camera is on: "right" = camera on +X looking
+            along -X (screen right = -Z, up = +Y), "left" = camera on -X (screen right
+            = +Z), "front" = camera on +Z (screen right = +X), "back" = camera on -Z
+            (screen right = -X), "top" looks down -Y (screen right = +X, front at the
+            bottom), "bottom" looks up +Y. painter_surface_view uses the same views.
             Object form: {"name": "right", "id": "nose_side", "dir": [x,y,z]
             (towards the camera), "center": [x,y,z], "world_height": 400
             (zoom: visible height in mesh units), "parts": ["Fuselage"],
@@ -1426,6 +1431,12 @@ def painter_surface_view(view: str = "top", mode: str = "parts", fit_json: str |
 
     Args:
         view: top, bottom, left, right, front, back, three_quarter_front, three_quarter_rear.
+            Painter axes (+Y up, +Z front, +X right), the same views as
+            painter_capture_views: "right" = camera on +X looking along -X (screen right =
+            -Z, up = +Y); "left" = camera on -X (screen right = +Z); "front" = camera on +Z
+            (screen right = +X); "back" = camera on -Z (screen right = -X); "top" looks down
+            -Y (screen right = +X, front at the bottom); "bottom" looks up +Y. The image
+            header states the axes of every view.
         mode: parts (colour per part), clay, painted (preview of the last
             painter_surface_paint document), painter (what Painter really shows, after
             painter_surface_readback) or difference (white where Painter's base colour

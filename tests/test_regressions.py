@@ -598,3 +598,35 @@ def test_paint_preview_shows_fill_only_where_painted(tmp_path, monkeypatch):
     x, y, _ = cam.project(np.array([-5.0, 0, 5]))
     assert image[int(y), int(x)].max() < 20
     assert 0.01 < (painted.max(1) < 20).mean() < 0.05
+
+
+# -- view names: painter_capture_views "right" looked along -X, painter_surface_view "right" +X ---
+@pytest.mark.parametrize("parts", [("A", "B"), ("Wing Left", "Wing Right"), ("Wing Right", "Wing Left")])
+def test_surface_and_capture_views_agree_for_every_shared_name(tmp_path, parts):
+    import fake_painter
+
+    from substance_painter_mcp.surface import render as R
+
+    fake_painter.install()
+    from substance_painter_mcp_bridge import views as BV
+
+    # part names that suggest a side must not turn the axis views around
+    path = tmp_path / "q.obj"
+    _quads(tmp_path)
+    obj = path.read_text().replace("g Left", f"g {parts[0]}").replace("g Right", f"g {parts[1]}")
+    path.write_text(obj)
+    mesh = load_obj(str(path))
+    shared = sorted(set(BV.NAMED) & set(R.Camera.PRESETS))
+    assert set(shared) == {"front", "back", "left", "right", "top", "bottom"}
+    for name in shared:
+        cam = R.Camera.preset(mesh, name, px=200)
+        _, _, right, up, fwd = BV.view_basis(BV.NAMED[name])
+        assert np.allclose(cam.forward, fwd, atol=1e-6), name
+        assert np.allclose(cam.right, right, atol=1e-6), name
+        assert np.allclose(cam.up, up, atol=1e-6), name
+    # Painter's convention: a right view has the camera on +X, looking along -X
+    assert np.allclose(R.Camera.preset(mesh, "right").forward, [-1, 0, 0])
+    # every named capture view is upright (the back views were upside down)
+    for name, d in BV.NAMED.items():
+        if abs(d[0]) + abs(d[2]) > 0:
+            assert BV.view_basis(d)[3][1] > 0, name

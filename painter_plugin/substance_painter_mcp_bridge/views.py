@@ -68,7 +68,10 @@ def _fix(v: dict) -> dict:
         v[k] = tuple(v[k])
     return v
 
-# direction from the object towards the camera (Painter: Y up)
+# direction from the object towards the camera. Painter axes: +Y up, +Z front, +X right
+# (Painter's own "right" in its world-space generators). "right" puts the camera on +X looking
+# along -X (screen right = -Z, up = +Y); "top" looks down -Y with screen right = +X and the
+# front (+Z) at the bottom. The surface engine's views (render.Camera.PRESETS) are the same.
 NAMED = {
     "front": (0, 0, 1), "back": (0, 0, -1),
     "right": (1, 0, 0), "left": (-1, 0, 0),
@@ -122,6 +125,20 @@ def _selected_tris(idx, parts=None, materials=None, hide=None) -> list[int]:
 # ---------------------------------------------------------------------------
 
 
+def view_basis(d):
+    """(pitch, yaw, right, up, forward) of a camera on the ``d`` side of the model (``d``
+    points from the model towards the camera), kept upright: of the two rotations that look
+    the same way, the one whose screen up does not point down (the back views were upside
+    down)."""
+    n = _norm(d)
+    pitch, yaw = mi.camera_angles_for_direction((-n[0], -n[1], -n[2]))
+    if math.cos(math.radians(pitch)) < -1e-9:
+        pitch = pitch - 180.0 if pitch > 0 else pitch + 180.0
+        yaw = 180.0 - yaw if yaw >= 0 else -180.0 - yaw
+    right, up, fwd = mi.camera_basis(pitch, yaw)
+    return pitch, yaw, right, up, fwd
+
+
 def define_view(spec: dict, idx, W: int, H: int) -> dict:
     """spec: {name | dir, center?, world_height?, parts?, materials?, hide?, margin?}"""
     name = spec.get("name") or "custom"
@@ -131,9 +148,7 @@ def define_view(spec: dict, idx, W: int, H: int) -> dict:
             raise ViewError(f"unknown view '{name}'. Named views: {', '.join(NAMED)}; or give dir [x,y,z]")
         d = NAMED[name]
     n = _norm(d)  # towards camera
-    fwd_in = (-n[0], -n[1], -n[2])
-    pitch, yaw = mi.camera_angles_for_direction(fwd_in)
-    right, up, fwd = mi.camera_basis(pitch, yaw)
+    pitch, yaw, right, up, fwd = view_basis(n)
     tris = _selected_tris(idx, spec.get("parts"), spec.get("materials"), spec.get("hide"))
     if not tris:
         raise ViewError("no triangles match parts/materials")
