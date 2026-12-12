@@ -524,3 +524,51 @@ def test_decal_that_paints_nothing_says_why(tmp_path):
     assert "paints nothing" in w["box"]
     session = types.SimpleNamespace(atlases=at)
     assert len(warnings(session, res)) == 5
+
+
+# -- island gutters: bounded continuation (slivers flew to the far corner, bary -3.99 .. 8.09) ----
+def _slivers_and_squash(tmp_path, cols=300):
+    """A 10x10 strip of 600 triangles a third of a texel wide (their far corners lie 10 units
+    apart) and a quad squashed 10:1 in UV: the triangles whose gutters went wild."""
+    V, T, F = [], [], []
+    for i in range(cols + 1):
+        V += [f"v {10.0 * i / cols} 0 0", f"v {10.0 * i / cols} 0 10"]
+        u = 0.05 + 0.4 * i / cols
+        T += [f"vt {u} 0.05", f"vt {u} 0.45"]
+    for i in range(cols):
+        a, b, c, d = 2 * i + 1, 2 * i + 3, 2 * i + 4, 2 * i + 2
+        F += [f"f {a}/{a}/1 {d}/{d}/1 {c}/{c}/1", f"f {a}/{a}/1 {c}/{c}/1 {b}/{b}/1"]
+    n = len(V)
+    V += ["v 20 0 0", "v 30 0 0", "v 30 0 10", "v 20 0 10"]
+    T += ["vt 0.6 0.6", "vt 0.9 0.6", "vt 0.9 0.63", "vt 0.6 0.63"]
+    q = [n + 1, n + 2, n + 3, n + 4]
+    F += ["g Squash", f"f {q[0]}/{q[0]}/1 {q[3]}/{q[3]}/1 {q[2]}/{q[2]}/1",
+          f"f {q[0]}/{q[0]}/1 {q[2]}/{q[2]}/1 {q[1]}/{q[1]}/1"]
+    p = tmp_path / "slivers.obj"
+    p.write_text("\n".join(V + T + ["vn 0 1 0", "g Strip", "usemtl M"] + F) + "\n")
+    m = load_obj(str(p))
+    return m, Atlas(m, "M", 256, 6)
+
+
+def test_gutter_texels_stay_next_to_their_island(tmp_path):
+    from scipy import ndimage
+
+    mesh, a = _slivers_and_squash(tmp_path)
+    b = a.bary[a.valid]
+    assert b.min() >= -1.5 - 1e-5 and b.max() <= 2.5 + 1e-5          # was -2.9 .. 3.9 here
+    d, (iy, ix) = ndimage.distance_transform_edt(~a.inside, return_indices=True)
+    ys, xs = np.nonzero(a.valid & ~a.inside)
+    gap = np.linalg.norm(a.pos[ys, xs] - a.pos[iy[ys, xs], ix[ys, xs]], axis=1)
+    # a gutter point lies within a few of its own texels per texel of UV distance from the
+    # island texel it continues (was up to 41x: the far end of a sliver, 9 units away)
+    assert (gap / (a.texel[ys, xs] * np.maximum(d[ys, xs], 1.0))).max() < 3.5
+    # beyond the 2.5-texel band the continuation holds still: no jump back onto the triangle
+    row = int(256 - 0.25 * 256)
+    x0 = int(np.ceil(0.45 * 256 - 0.5))                # first gutter column right of the strip
+    xs_out = a.pos[row, x0:x0 + 6, 0]
+    assert np.all(np.diff(xs_out) >= -1e-4) and xs_out.max() <= 10.0 + 3.0 * a.tex_med
+    # Q2 is kept (test_crisp_edge_on_uv_seam_is_continuous): along the slivers' long sides
+    # the first gutter texels above the strip continue the surface past its edge (z = 10)
+    y1 = int(np.floor((1 - 0.45) * 256 - 0.5))
+    z = a.pos[y1 - 2:y1 + 1, 60, 2]
+    assert 10.0 < z[2] < z[1] < z[0] < 10.0 + 3.0 * a.texel[y1, 60]
