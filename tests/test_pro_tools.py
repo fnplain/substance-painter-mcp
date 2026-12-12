@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import re
 import json
 from pathlib import Path
 
@@ -197,6 +198,24 @@ def test_move_keeps_order_and_settings_and_refuses_strokes(P):
         P.call("layers.edit", uid=p, move={"below": b})
 
 
+def test_blending_inside_a_normal_group_warns_that_it_blends_in_isolation(P):
+    g = P.call("layers.insert_group", name="metal")["uid"]
+    base = P.call("layers.insert_fill", at="inside", uid=g, name="base")["uid"]
+    out = P.call("layers.edit", uid=base, blending_mode="Multiply")["edited"][0]
+    assert len(out["warnings"]) == 1
+    w = out["warnings"][0]
+    assert "'base' blends Multiply in" in w and "inside group 'metal'" in w
+    assert "blends with nothing" in w and f"uid={g} blending_mode='PassThrough'" in w
+    top = P.call("layers.insert_fill", at="inside", uid=g, name="dark")["uid"]
+    w = P.call("layers.edit", uid=top, blending_mode={"BaseColor": "Multiply"})["edited"][0]["warnings"]
+    assert "Multiply in BaseColor inside" in w[0] and "only the 1 layer(s) below it" in w[0]
+    P.call("layers.edit", uid=g, blending_mode="PassThrough")
+    out = P.call("layers.edit", uid=base, blending_mode="Overlay")["edited"][0]
+    assert "warnings" not in out
+    root = P.call("layers.insert_fill", name="root")["uid"]
+    assert "warnings" not in P.call("layers.edit", uid=root, blending_mode="Multiply")["edited"][0]
+
+
 def test_copy_to_another_texture_set_and_select_after_scope(P):
     a = fill(P, "Paint")
     P.call("fill.set", uid=a, channels={"BaseColor": "#abcdef"})
@@ -253,6 +272,84 @@ def test_recipe_round_trip_is_exact(P):
     again = P.call("stack.capture", uids=created)
     assert _strip(again["recipe"]) == _strip(first["recipe"])
     assert applied["applied"][0]["warnings"] == []
+
+
+def test_capture_warns_about_strokes_painted_on_masks(P):
+    """Strokes painted on a mask (straight on it, or in a paint effect) cannot be read: the
+    capture says so for the mask, not only for paint layers."""
+    g = P.call("layers.insert_group", name="metal (darker)")["uid"]
+    P.call("layers.edit", uid=g, mask="black")                 # painted straight on the mask
+    inner = P.call("layers.insert_fill", at="inside", uid=g, name="Base")["uid"]
+    P.call("effects.insert", uid=inner, kind="paint", name="scratches")  # a paint effect
+    white = P.call("layers.insert_fill", name="Lighter")["uid"]
+    P.call("layers.edit", uid=white, mask="white")
+    out = P.call("stack.capture", uids=[g, white])
+    assert out["recipe"][0]["mask"] == "black" and "mask_effects" not in out["recipe"][0]
+    w = out["warnings"]
+    assert any(x.startswith("mask of 'metal (darker)' has no effects") and "almost certainly" in x
+               and "paint strokes" in x for x in w)
+    assert any(x.startswith("mask of 'Base' has paint strokes (paint effect 'scratches') that "
+                            "cannot be captured") for x in w)
+    assert any(x.startswith("mask of 'Lighter' has no effects: it may hold paint strokes") for x in w)
+    with pytest.raises(P.OpError, match="paint strokes.*mask of 'metal \\(darker\\)'"):
+        P.call("layers.edit", uid=g, move={"top": "Wings"})
+
+
+def _f32(v):
+    """Painter keeps substance parameters as float32: compare recipes at that precision."""
+    import struct
+
+    if isinstance(v, float):
+        return struct.unpack("<f", struct.pack("<f", v))[0]
+    if isinstance(v, list):
+        return [_f32(x) for x in v]
+    if isinstance(v, dict):
+        return {k: _f32(x) for k, x in v.items()}
+    return v
+
+
+def _big_look(P):
+    """Several layers that use the same substances with mostly the same, float32-read values."""
+    g = _build_look(P)
+    level = 0.30000001192092896  # how Painter hands back a float32 0.3
+    for i in range(6):
+        uid = P.call("layers.insert_fill", at="inside", uid=g, name=f"Grunge {i}")["uid"]
+        P.call("fill.set", uid=uid, channels={"BaseColor": "#303030", "Height": {
+            "resource": "Grunge Map 003", "parameters": {"Balance": 0.6000000238418579,
+                                                         "Contrast": 0.25 + (i == 3) * 0.5}}})
+        P.call("effects.insert", uid=uid, kind="generator", resource="Metal Edge Wear",
+               parameters={"Level": level, "Seed": 3 + (i % 2), "Mode": "Soft"})
+    return g
+
+
+def test_compact_capture_is_smaller_and_applies_the_same(P):
+    g = _big_look(P)
+    full = P.call("stack.capture", uids=[g])
+    compact = P.call("stack.capture", uids=[g], detail="compact")
+    full_text, small_text = json.dumps(full, indent=2), json.dumps(compact, separators=(",", ":"))
+    assert len(small_text) < 0.55 * len(full_text)  # a few parameters each here; real ones have dozens
+    assert "0.30000001192092896" in full_text and "0.30000001192092896" not in small_text
+    assert compact["shared"]["Metal Edge Wear"] == {"Level": 0.3, "Mode": 0, "Seed": 3}
+    assert compact["warnings"] == full["warnings"]
+    applied = P.call("stack.apply", recipe=json.loads(small_text), texture_sets=["Body"])
+    again = P.call("stack.capture", uids=applied["applied"][0]["created"])
+    assert _f32(_strip(again["recipe"])) == _f32(_strip(full["recipe"]))
+    # the sharing needs the "shared" table: a bare recipe list is refused, not half-applied
+    with pytest.raises(P.OpError, match="refers to shared parameters .* pass the whole capture"):
+        P.call("stack.apply", recipe=compact["recipe"])
+
+
+def test_summary_capture_reads_small_and_cannot_be_applied(P):
+    g = _big_look(P)
+    summary = P.call("stack.capture", uids=[g], detail="summary")
+    gen = summary["recipe"][0]["layers"][0]["mask_effects"][0]
+    assert gen["resource"] and gen["parameters"] == "omitted (3)"
+    with pytest.raises(P.OpError, match="summary capture"):
+        P.call("stack.apply", recipe=summary)
+    with pytest.raises(P.OpError, match="summary capture"):
+        P.call("stack.apply", recipe=summary["recipe"])
+    with pytest.raises(P.OpError, match="detail: full, compact or summary"):
+        P.call("stack.capture", uids=[g], detail="tiny")
 
 
 def test_recipe_on_every_texture_set_with_mesh_mask_warning(P):
@@ -426,6 +523,21 @@ def test_recipe_library_save_list_apply(tmp_path, monkeypatch):
     assert json.loads(tools_pro.painter_stack_recipe("delete", name="Gold_trim"))["deleted"]
 
 
+def test_recipe_tool_compact_capture_is_unindented(monkeypatch):
+    from substance_painter_mcp import tools_pro
+
+    calls = []
+
+    def fake_raw(op, params, timeout=None):
+        calls.append((op, params))
+        return {"recipe": [{"kind": "fill", "name": "Gold"}], "warnings": [], "detail": "compact"}, ""
+
+    monkeypatch.setattr(tools_pro, "_call_raw", fake_raw)
+    text = tools_pro.painter_stack_recipe("capture", uids_json=[5], detail="compact")
+    assert calls == [("stack.capture", {"uids": [5], "detail": "compact"})]
+    assert "\n" not in text and json.loads(text)["detail"] == "compact"
+
+
 def test_move_keeps_references_to_anchors_inside_the_moved_layer(P):
     a, b = fill(P, "Wear"), fill(P, "Dirt")
     P.call("effects.insert", uid=a, kind="anchor", name="WearMask")
@@ -486,3 +598,133 @@ def test_material_error_points_to_smart_material_and_similar_names(P):
     uid = fill(P)
     with pytest.raises(P.OpError, match="smart material: apply it with painter_insert_smart_material.*Copper Worn"):
         P.call("fill.set", uid=uid, material="Copper")
+
+
+def _tools_through_fake_painter(P, monkeypatch):
+    """Route the MCP tools' bridge calls straight into the plugin's ops on the fake Painter."""
+    from substance_painter_mcp import server
+
+    class Bridge:
+        @staticmethod
+        def call(op, params, timeout=None):
+            try:
+                return P.call(op, **params)
+            except P.OpError as exc:
+                return {"error": str(exc)}
+
+    monkeypatch.setattr(server, "_bridge", Bridge())
+    return server
+
+
+@pytest.mark.parametrize("word", ["keep", "all", " Keep ", '"keep"', '"all"', "*"])
+def test_set_fill_accepts_the_documented_active_channel_words(P, monkeypatch, word):
+    # "keep" and "all" were passed to json.loads first: "active_channels is not valid JSON".
+    _tools_through_fake_painter(P, monkeypatch)
+    from substance_painter_mcp import tools_pro
+
+    uid = fill(P)
+    P.call("fill.set", uid=uid, channels={"BaseColor": "#00ff00", "Roughness": 0.4})
+    out = json.loads(tools_pro.painter_set_fill(uid, channels_json={"Roughness": 0.7},
+                                                active_channels_json=word))
+    assert "error" not in out, out
+    assert out["channels"]["SpecularRoughness"] == {"value": 0.7}
+    # not narrowed to the given channel (the default), kept or widened as asked
+    assert {"BaseColor", "SpecularRoughness"} <= set(out["active_channels"])
+    if "keep" in word.lower():
+        assert out["active_channels"] == ["BaseColor", "SpecularRoughness"]
+    else:
+        assert len(out["active_channels"]) > 2
+
+
+def test_bare_word_json_arguments_of_other_tools(P, monkeypatch):
+    server = _tools_through_fake_painter(P, monkeypatch)
+    from substance_painter_mcp import tools_channels, tools_pro
+
+    uid = fill(P)
+    out = json.loads(tools_pro.painter_set_fill(uid, projection_json="Triplanar"))
+    assert out["projection"]["mode"] == "Triplanar", out
+    out = json.loads(server.painter_set_layer(uid, active_channels_json='"all"'))
+    assert "error" not in out and len(out.get("changed", out)) > 0, out
+    assert "not valid JSON" in tools_pro.painter_set_fill(uid, active_channels_json="[BaseColor")
+    out = json.loads(tools_pro.painter_add_effect("generator", uid=uid, stack="content",
+                                                  resource="Metal Edge Wear", active_channels_json="all"))
+    assert "error" not in out, out
+    assert tools_channels._list('"all"', "channels_json") == "all"
+    assert tools_channels._list('"Roughness"', "channels_json") == ["Roughness"]
+
+    seen = {}
+
+    class Surface:
+        def view(self, view, mode, fit, hide, **kw):
+            seen["fit"] = fit
+            return {"image": None}
+
+    monkeypatch.setattr(server, "_surface", lambda: Surface())
+    out = server.painter_surface_view(fit_json="Canopy")
+    assert "error" not in out[0] and seen["fit"] == "Canopy", out
+    server.painter_surface_view(fit_json='["Canopy", "Wing"]')
+    assert seen["fit"] == ["Canopy", "Wing"]
+
+
+def test_every_import_gets_a_fresh_name(P, tmp_path):
+    # Without a name the import kept the file's name ("m_bolt_bg"), so importing the file a
+    # second time clashed with the first and left its layers on a spinner (P10).
+    png = tmp_path / "m_bolt_bg.png"
+    png.write_bytes(b"png")
+    names = [P.call("resource.import", file_path=str(png))["name"] for _ in range(3)]
+    assert all(re.fullmatch(r"m_bolt_bg_\d{13,}", n) for n in names), names
+    assert len(set(names)) == 3
+    named = P.call("resource.import", file_path=str(png), name="m_marks_v2")["name"]
+    assert re.fullmatch(r"m_marks_v2_\d{13,}", named) and named not in names
+    assert P.call("resource.import", file_path=str(png), name="exact", keep_name=True)["name"] == "exact"
+    assert P.call("resource.import", file_path=str(png), keep_name=True)["name"] == "m_bolt_bg"
+    # a fill source given as a file path is imported the same way
+    uid = fill(P)
+    P.call("fill.set", uid=uid, channels={"BaseColor": {"file": str(png)}})
+    P.call("fill.set", uid=uid, channels={"BaseColor": {"file": str(png)}})
+    fills = [r.identifier().name for r in F.STATE["project_resources"]][-2:]
+    assert len(set(fills)) == 2 and all(n.startswith("m_bolt_bg_") for n in fills), fills
+
+
+def test_texture_set_names_are_read_as_properties_without_the_deprecated_call(P, monkeypatch):
+    # Painter 11+ made TextureSet.name a property; the string it returns can still be called
+    # for old scripts, and each call puts "This method is deprecated, use the property with
+    # the same name instead." in Painter's status bar. The bridge called it everywhere.
+    deprecated = []
+
+    class Name(str):
+        def __call__(self):
+            deprecated.append(str.__str__(self))
+            return self
+
+    cls = type(F.STATE["sets"][0])
+    monkeypatch.setattr(cls, "name", property(lambda self: Name(self._name)))
+    tile = type(F.STATE["sets"][1].tiles[0])
+    monkeypatch.setattr(tile, "name", property(lambda self: Name(f"tile{self.u}")))
+    import types
+
+    import substance_painter.project as project
+
+    box = types.SimpleNamespace(center=[0, 0, 0], radius=1.0, dimensions=[1, 1, 1])
+    monkeypatch.setattr(project, "get_scene_bounding_box", lambda: box, raising=False)
+    uid = fill(P, "Paint here")
+    P.call("selection.set", uids=[uid])
+    reads = {
+        "textureset.list": {}, "layers.tree": {}, "layers.find": {"name": "Paint"},
+        "selection.get": {}, "channels.usage": {},
+    }
+    for op, params in reads.items():
+        P.call(op, **params)
+    assert set(P.call("surface.scene")["meshes"]) == {"Body", "Wings"}
+    tiles = P.call("textureset.uv_tiles", texture_set="Wings")["uv_tiles"]
+    assert [t["name"] for t in tiles] == ["tile0", "tile1"]
+    from substance_painter_mcp_bridge import native, ops, surfacelayers
+
+    assert native._active_texture_set_name() == "Body"
+    assert surfacelayers._udim_key("Wings.1002") == ("Wings", 1, 0, 1002)
+    assert surfacelayers._legacy_tile_set("Body.1002") is None
+    assert deprecated == [], f"deprecated TextureSet.name() called for {sorted(set(deprecated))}"
+    assert type(ops._tsname(F.STATE["sets"][0])) is str
+    # older Painter: name is only a method, and it is still called
+    monkeypatch.undo()
+    assert ops._tsname(F.STATE["sets"][1]) == "Wings"

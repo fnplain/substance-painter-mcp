@@ -49,6 +49,8 @@ def dispatch(name: str, params: dict[str, Any]) -> Any:
     params = params or {}
     precheck(name, params)
     try:
+        if _WATCH is not None:
+            return _WATCH(name, params, lambda: handler(params))
         return handler(params)
     except (AttributeError, ImportError) as exc:
         missing = _missing_painter_api(exc)
@@ -87,6 +89,16 @@ _GUARD: Callable[[str, dict[str, Any]], None] | None = globals().get("_GUARD")
 def set_guard(fn: Callable[[str, dict[str, Any]], None] | None) -> None:
     global _GUARD
     _GUARD = fn
+
+
+#: watch(op, params, run) wraps every handler call: it reports layer-stack nodes an op removed
+#: without meaning to (see stackwatch.py). Kept across importlib.reload like _GUARD.
+_WATCH: Callable[[str, dict[str, Any], Callable[[], Any]], Any] | None = globals().get("_WATCH")
+
+
+def set_watch(fn: Callable[[str, dict[str, Any], Callable[[], Any]], Any] | None) -> None:
+    global _WATCH
+    _WATCH = fn
 
 
 def _painter_version() -> str:

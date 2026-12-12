@@ -7,8 +7,9 @@ atlas.P / NRM / FN  world position, smooth normal, face normal  (N, 3) float32
 atlas.PART        part id (N,) int32
 atlas.TEX         world units per texel (N,) float32
 atlas.INS         True where the texel centre is really inside a UV triangle; the
-                  ``pad`` ring around islands is filled from the nearest triangle
-                  (clamped onto it) so filtering never sees background.
+                  ``pad`` ring around islands is filled from the nearest triangle (the
+                  surface continued past the edge, at most 2.5 texels, then held) so
+                  filtering never sees background.
 
 Image-shaped views (``pos``, ``nrm``, ``fnrm``, ``part``, ``texel``, ``valid``,
 ``inside``, ``tri``, ``bary``) are still available; they are built on first use.
@@ -38,9 +39,10 @@ def udim_number(tile) -> int:
     return 1001 + int(tile[0]) + 10 * int(tile[1])
 
 
-def _raster_faces(P, faces, R, tri, bary, cover=None):
+def _raster_faces(P, faces, R, tri, bary, cover=None, accept=None):
     """Write face ids + barycentrics of every texel centre inside each UV triangle.
-    P: (F, 3, 2) pixel-space triangle corners (texel centres at integers)."""
+    P: (F, 3, 2) pixel-space triangle corners (texel centres at integers).
+    ``accept(flat, face, w)``: optional filter, True where a covered texel is written."""
     lo = np.floor(P.min(axis=1)).astype(np.int64)
     hi = np.ceil(P.max(axis=1)).astype(np.int64)
     lo = np.clip(lo, 0, R - 1)
@@ -77,6 +79,9 @@ def _raster_faces(P, faces, R, tri, bary, cover=None):
         w1 = cf[:, 3] * xl + cf[:, 4] * yl + cf[:, 5]
         w2 = 1.0 - w0 - w1
         m = (w0 >= -eps) & (w1 >= -eps) & (w2 >= -eps)
+        if accept is not None and m.any():
+            f = (lo[k[m], 1] + yl[m].astype(np.int64)) * R + lo[k[m], 0] + xl[m].astype(np.int64)
+            m[m] = accept(f, faces[k[m]], np.stack([w0[m], w1[m], w2[m]], 1))
         flat = (lo[k[m], 1] + yl[m].astype(np.int64)) * R + lo[k[m], 0] + xl[m].astype(np.int64)
         flat_tri[flat] = faces[k[m]]
         flat_bary[flat] = np.stack([w0[m], w1[m], w2[m]], 1)
@@ -105,7 +110,80 @@ def _raster_faces(P, faces, R, tri, bary, cover=None):
         emit(np.full(X.size, k), X.reshape(-1), Y.reshape(-1))
 
 
-_CACHE_VERSION = 3
+_CACHE_VERSION = 5      # 4: gutter continuation bounded; 5: hidden copies of stacked UVs
+
+# island gutters: how far the surface is continued past an island's edge (see Atlas._pad)
+_EXT_BAND = 2.5         # texels of UV distance
+_EXT_BARY = 1.5         # barycentrics stay within [-1.5, 2.5]
+_EXT_WORLD = 2.0        # world reach per texel of UV distance, in local texel sizes
+
+
+def _closest_bary(p, A, B, C, w):
+    """Barycentrics of the point of each triangle ABC nearest to p (2D, all (n, 2)); ``w`` are
+    p's own barycentrics, kept where p is inside. Clipping negative barycentrics and
+    renormalising is not the nearest point: beside a sliver it lands on the far corner, which
+    put gutter texels next to one end of a thin triangle at the other end of the model."""
+    best = np.full(len(p), np.inf)
+    out = np.clip(w, 0, None)
+    out /= np.maximum(out.sum(1, keepdims=True), 1e-12)
+    for P0, P1, i0, i1 in ((A, B, 0, 1), (B, C, 1, 2), (C, A, 2, 0)):
+        e = P1 - P0
+        t = np.clip(((p - P0) * e).sum(1) / np.maximum((e * e).sum(1), 1e-18), 0.0, 1.0)
+        q = P0 + t[:, None] * e
+        dist = ((p - q) ** 2).sum(1)
+        k = dist < best
+        best[k] = dist[k]
+        out[k] = 0.0
+        out[k, i0] = 1.0 - t[k]
+        out[k, i1] = t[k]
+    inside = (w >= 0).all(1)
+    out[inside] = w[inside]
+    return out
+
+
+def _hidden_copies(mesh, P, faces, R, tri, bary, over):
+    """Stacked UVs: for each texel that shows two different surface points (two islands, or
+    two copies of one, share it), a face of the copy that lost it (the atlas keeps one face
+    per texel) and its barycentrics: (flat index, face, bary). A face sharing a texel with its
+    neighbour in the same island shows the same point there and is not a hidden copy."""
+    empty = (np.zeros(0, np.int64), np.zeros(0, np.int32), np.zeros((0, 3), np.float32))
+    if not len(over):
+        return empty
+    stacked = np.zeros((R, R), bool)
+    stacked.reshape(-1)[over] = True
+    # faces whose UV box touches a stacked texel (summed-area table of the stacked texels)
+    S = np.zeros((R + 1, R + 1), np.int64)
+    S[1:, 1:] = stacked.cumsum(0).cumsum(1)
+    lo = np.clip(np.floor(P.min(axis=1)).astype(np.int64), 0, R - 1)
+    hi = np.clip(np.ceil(P.max(axis=1)).astype(np.int64), 0, R - 1)
+    n = S[hi[:, 1] + 1, hi[:, 0] + 1] - S[lo[:, 1], hi[:, 0] + 1] - S[hi[:, 1] + 1, lo[:, 0]] + S[lo[:, 1], lo[:, 0]]
+    k = np.nonzero(n > 0)[0]
+    if not len(k):
+        return empty
+    uv = mesh.tri_uv
+    a_uv = 0.5 * np.abs((uv[:, 1, 0] - uv[:, 0, 0]) * (uv[:, 2, 1] - uv[:, 0, 1])
+                        - (uv[:, 1, 1] - uv[:, 0, 1]) * (uv[:, 2, 0] - uv[:, 0, 0])) * R ** 2
+    ts = np.sqrt(mesh.F_area / np.maximum(a_uv, 1e-12))
+    tri_f, bary_f = tri.reshape(-1), bary.reshape(-1, 3)
+
+    def accept(flat, face, w):
+        prim = tri_f[flat]
+        ok = (prim >= 0) & (prim != face)
+        if ok.any():
+            i = np.nonzero(ok)[0]
+            p0 = np.einsum("nkc,nk->nc", mesh.V[mesh.F_v[prim[i]]], bary_f[flat[i]].astype(np.float64))
+            p1 = np.einsum("nkc,nk->nc", mesh.V[mesh.F_v[face[i]]], w[i].astype(np.float64))
+            lim = 2.0 * np.maximum(np.minimum(ts[face[i]], 1e30), np.minimum(ts[prim[i]], 1e30))
+            ok[i] = np.linalg.norm(p1 - p0, axis=1) > lim
+        return ok
+
+    tri2 = np.full((R, R), -1, np.int32)
+    bary2 = np.zeros((R, R, 3), np.float32)
+    _raster_faces(P[k], faces[k], R, tri2, bary2, accept=accept)
+    flat = np.nonzero(tri2.reshape(-1) >= 0)[0]
+    if not len(flat):
+        return empty
+    return flat, tri2.reshape(-1)[flat], bary2.reshape(-1, 3)[flat]
 
 
 class Atlas:
@@ -146,6 +224,7 @@ class Atlas:
         nover = int((cover > 1).sum())
         self.overlap_fraction = nover / max(int(self.inside_img.sum()), 1)
         self._overlap_flat = np.nonzero(cover > 1)[0] if nover else np.zeros(0, np.int64)
+        self._stack = _hidden_copies(mesh, P, faces, R, tri, bary, self._overlap_flat)
         self._pad(tri, bary, P, faces, pad)
         self.tri_img, self.bary_img = tri, bary
         if cache_path:
@@ -187,7 +266,8 @@ class Atlas:
         dil = getattr(self, "_dil", None) or (np.zeros(0, np.int64),) * 2 + (np.zeros(0, np.float32),)
         tmp = path + ".tmp.npz"
         np.savez(tmp, v=_CACHE_VERSION, tri=self.tri_img, bary=self.bary_img, inside=self.inside_img,
-                 over=self._overlap_flat, of=self.overlap_fraction, d0=dil[0], d1=dil[1], d2=dil[2])
+                 over=self._overlap_flat, of=self.overlap_fraction, d0=dil[0], d1=dil[1], d2=dil[2],
+                 s0=self._stack[0], s1=self._stack[1], s2=self._stack[2])
         os.replace(tmp, path)
 
     def _load(self, path) -> bool:
@@ -201,6 +281,7 @@ class Atlas:
                 return False
             self.tri_img, self.bary_img, self.inside_img = z["tri"], z["bary"], z["inside"]
             self._overlap_flat, self.overlap_fraction = z["over"], float(z["of"])
+            self._stack = (z["s0"], z["s1"], z["s2"])
             if len(z["d0"]):
                 self._dil = (z["d0"], z["d1"], z["d2"])
             return True
@@ -231,30 +312,49 @@ class Atlas:
         w0 = ((Bp[:, 1] - C[:, 1]) * (xs - C[:, 0]) + (C[:, 0] - Bp[:, 0]) * (ys - C[:, 1])) / den
         w1 = ((C[:, 1] - A[:, 1]) * (xs - C[:, 0]) + (A[:, 0] - C[:, 0]) * (ys - C[:, 1])) / den
         w = np.stack([w0, w1, 1 - w0 - w1], 1)
-        wc = np.clip(w, 0, None)
-        wc /= np.maximum(wc.sum(1, keepdims=True), 1e-9)
+        wc = _closest_bary(np.stack([xs, ys], 1).astype(np.float64), A, Bp, C, w)
         # The first texels outside an island are what bilinear filtering blends in at the
         # island border: they must show the surface continued past the edge (extrapolated
         # barycentrics), or a boundary lying on a UV seam reads 0.75 on one side and 0.25 on
-        # the other. Farther out, and on triangles with near-zero UV area (where extrapolation
-        # would leap across the model), the point is clamped onto the triangle instead.
+        # the other. The continuation is a step from the clamped point (on the triangle)
+        # towards the extrapolated one, shortened so that it
+        #   * never reaches past _EXT_BAND texels (farther gutter texels hold that point, so
+        #     the gutter has no jump where the band ends),
+        #   * keeps every barycentric within [-_EXT_BARY, 1 + _EXT_BARY] (a triangle smaller
+        #     than a texel extrapolated 2.5 texels gave -3.99 .. 8.09 and normals that flip),
+        #   * moves at most _EXT_WORLD texels per texel of UV distance in world units (UVs
+        #     squashed in one direction sent gutter points far off the model),
+        # and is zero on triangles with near-zero UV area (huge texels).
         mesh = self.mesh
         uv = mesh.tri_uv[src]
         a_uv = 0.5 * np.abs((uv[:, 1, 0] - uv[:, 0, 0]) * (uv[:, 2, 1] - uv[:, 0, 1])
                             - (uv[:, 1, 1] - uv[:, 0, 1]) * (uv[:, 2, 0] - uv[:, 0, 0])) * self.res ** 2
         ts = np.sqrt(mesh.F_area[src] / np.maximum(a_uv, 1e-12))
         med = float(np.median(ts)) if len(ts) else 0.0
-        ext = (d[ys, xs] <= 2.5) & (ts <= 3.0 * med) & (w.min(1) > -4.0)
-        w = np.where(ext[:, None], w, wc)
+        dd = d[ys, xs]
+        step = w - wc
+        s = np.where(ts <= 3.0 * med, np.minimum(1.0, _EXT_BAND / np.maximum(dd, 1e-9)), 0.0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            lim = np.where(step < 0, (wc + _EXT_BARY) / -step, np.where(step > 0, (1.0 + _EXT_BARY - wc) / step, np.inf))
+        s = np.minimum(s, lim.min(1))
+        dw = np.linalg.norm(np.einsum("nk,nkc->nc", step, mesh.V[mesh.F_v[src]]), axis=1)
+        reach = _EXT_WORLD * np.minimum(dd, _EXT_BAND) * np.minimum(ts, 3.0 * med)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            s = np.minimum(s, np.where(dw > reach, reach / dw, 1.0))
+        w = wc + np.clip(s, 0.0, 1.0)[:, None] * step
         tri[ys, xs] = src
         bary[ys, xs] = w
 
     def _derive(self):
-        m = self.mesh
         tri = self.tri_img.reshape(-1)
-        self.vflat = np.nonzero(tri >= 0)[0]
-        t = tri[self.vflat]
-        b = self.bary_img.reshape(-1, 3)[self.vflat].astype(np.float64)
+        vflat = np.nonzero(tri >= 0)[0]
+        self._derive_compact(vflat, tri[vflat], self.bary_img.reshape(-1, 3)[vflat],
+                             self.inside_img.reshape(-1)[vflat])
+
+    def _derive_compact(self, vflat, t, b, ins):
+        m = self.mesh
+        self.vflat = vflat
+        b = b.astype(np.float64)
         Vt = m.V[m.F_v[t]]                                  # (N,3,3)
         self.P = np.einsum("nkc,nk->nc", Vt, b).astype(np.float32)
         Nt = m.paint_normals()[t]
@@ -269,7 +369,7 @@ class Atlas:
         a_uv = 0.5 * np.abs(e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]) * self.res ** 2
         ts = np.sqrt(m.F_area / np.maximum(a_uv, 1e-12))
         self.TEX = ts[t].astype(np.float32)
-        self.INS = self.inside_img.reshape(-1)[self.vflat]
+        self.INS = ins
         self.N = len(self.vflat)
         self.ALL = np.arange(self.N, dtype=np.int64)
         tin = self.TEX[self.INS]
@@ -391,6 +491,49 @@ class Atlas:
         order = np.argsort(-parts)[:top]
         return {"overlap_fraction": round(self.overlap_fraction, 4),
                 "parts": {self.mesh.parts[i]: int(parts[i]) for i in order if parts[i]}}
+
+    @property
+    def shadow(self):
+        """The hidden copies of stacked UV islands, as an atlas of their own (None when no UV
+        islands are stacked). Its texels are the stacked texels of this atlas, each showing
+        the 3D point of a copy that lost the texel to another island; ``host`` gives each
+        one's index into this atlas' compact arrays. A texel of stacked UVs shows every copy,
+        so a mask is evaluated on both and the texel takes the larger value: a world-space
+        region on the hidden copy paints (on both copies, as Painter will) instead of nothing.
+        Only one hidden copy is kept per texel (the last of three or more stacked islands)."""
+        if "_shadow" not in self.__dict__:
+            flat, t2, b2 = getattr(self, "_stack", (np.zeros(0, np.int64),) * 3)
+            sh = None
+            if len(flat):
+                sh = Atlas.__new__(Atlas)
+                sh.mesh, sh.res, sh.pad, sh.material, sh.tile = self.mesh, self.res, 0, self.material, self.tile
+                sh.cache, sh.faces, sh.cache_path = {}, self.faces, None
+                sh._overlap_flat, sh.overlap_fraction = np.zeros(0, np.int64), 0.0
+                sh._derive_compact(flat, t2, b2, np.ones(len(flat), bool))
+                sh.tex_med = self.tex_med                       # anti-aliasing as on the visible copy
+                sh.TEXC = np.clip(sh.TEX, 0.05 * self.tex_med, 3.0 * self.tex_med)
+                sh.tex_max = max(self.tex_max, float(sh.TEXC.max()))
+                sh.host = np.searchsorted(self.vflat, flat)
+                sh.host_atlas = self
+            self.__dict__["_shadow"] = sh
+        return self.__dict__["_shadow"]
+
+    def hidden_report(self, vals_hidden, vals_visible, top: int = 3) -> dict | None:
+        """Where a mask paints the hidden copy of stacked UVs more than the visible one."""
+        sh = self.shadow
+        if sh is None:
+            return None
+        on = vals_hidden > vals_visible + 1.0 / 255
+        if not on.any():
+            return None
+        parts = np.bincount(sh.PART[on], minlength=len(self.mesh.parts))
+        order = np.argsort(-parts)[:top]
+        vis = np.bincount(self.PART[sh.host[on]], minlength=len(self.mesh.parts))
+        return {"texels": int(on.sum()),
+                "hidden_parts": {self.mesh.parts[i]: int(parts[i]) for i in order if parts[i]},
+                "visible_parts": {self.mesh.parts[i]: int(vis[i]) for i in np.argsort(-vis)[:top] if vis[i]},
+                "hidden_center": [round(float(c), 3) for c in np.median(sh.P[on], 0)],
+                "visible_center": [round(float(c), 3) for c in np.median(self.P[sh.host[on]], 0)]}
 
     def save_npz(self, path):
         np.savez_compressed(path, tri=self.tri_img, bary=self.bary_img, inside=self.inside_img)

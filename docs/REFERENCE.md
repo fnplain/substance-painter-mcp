@@ -323,7 +323,8 @@ operation was invalid", so it's the right first thing to try when something fail
 | -- | -- | -- |
 | `SP_MCP_BRIDGE_HOST` | `127.0.0.1` | Bind/connect address |
 | `SP_MCP_BRIDGE_PORT` | `60043` | Bridge port |
-| `SP_MCP_BRIDGE_TIMEOUT` | `600` | Client socket timeout, seconds |
+| `SP_MCP_BRIDGE_TIMEOUT` | `600` | Client socket timeout, seconds. A call that times out is not sent again (Painter may still be running it) |
+| `SP_MCP_STACK_WATCH` | `1` | Set in **Painter's** environment: `0` turns off the before / after check that reports layers and effects a call removed without targeting them (`unexpected_removals`) |
 | `PAINTER_MCP_PROFILE` | `full` | Tool set the model sees: `core` (29 tools), `texturing` (76) or `full` (98). Smaller sets cost less context on every request; other ops stay reachable through `painter_call` |
 | `PAINTER_MCP_EXEC` | `restricted` | What `painter_exec` (and `python.exec` through `painter_call` / `painter_batch`) may run: `restricted` (sandbox), `full` (any Python) or `off` (refused; `painter_exec` is not offered). See [Safety settings](#safety-settings) |
 | `PAINTER_MCP_READ_ROOTS` | | Folders (os.pathsep-separated) that file arguments may be read from. Unset: any folder outside the always-refused places |

@@ -34,7 +34,7 @@ import substance_painter.textureset as textureset
 
 from . import marshal, scope
 from .ops import _channel_info as channel_info
-from .ops import _enum_member, _node, _require_project, _texture_set, _try
+from .ops import _enum_member, _node, _require_project, _texture_set, _try, prop_or_method
 from .projectops import _channel_bytes
 from .registry import OpError, op, require
 from .stackops import CHANNEL_ALIASES, _cname, _norm, _walk, blending, channel_type, tsn
@@ -102,9 +102,9 @@ def _content_channels(node: Any) -> tuple[list[Any], bool]:
 
 
 def _texts(obj: Any, attr: str) -> Any:
-    """A name or description that is a method on some API versions and a property on others."""
-    v = getattr(obj, attr, None)
-    return _try(v) if callable(v) else v
+    """A name or description that is a method on some API versions and a property on others
+    (the property's string is never called: that logs a deprecation warning in Painter)."""
+    return _try(lambda: prop_or_method(obj, attr))
 
 
 def _set_text(obj: Any, attr: str, value: str) -> str:

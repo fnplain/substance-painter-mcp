@@ -146,6 +146,19 @@ def _find_mask_fill(layer):
     return None
 
 
+def _texture_set(name: str):
+    """The texture set called ``name``, or an error that names the sets the project has."""
+    try:
+        return ts.TextureSet.from_name(name)
+    except ValueError as exc:
+        from .ops import _tsname
+
+        have = sorted(_tsname(s) for s in ts.all_texture_sets())
+        raise ValueError(f"Texture Set {name!r} not found (this project has {have}). If the mesh's "
+                         "material is named differently or the set was renamed, call "
+                         "painter_surface_load(refresh=true) and paint again.") from exc
+
+
 def _install_mask(texture_set: str, png: str, name: str, layer_uid=None, fill_spec=None,
                   group=None) -> dict:
     # unique, plain resource name: re-importing under an existing name leaves
@@ -167,7 +180,7 @@ def _install_mask(texture_set: str, png: str, name: str, layer_uid=None, fill_sp
         if fill_spec:
             _apply_fill(node, fill_spec)
         return {"layer_uid": node.uid(), "mask_effect_uid": eff.uid(), "resource": str(rid.url()) if hasattr(rid, "url") else str(rid), "updated": True}
-    stack = ts.TextureSet.from_name(texture_set).get_stack()
+    stack = _texture_set(texture_set).get_stack()
     pos = ls.InsertPosition.from_textureset_stack(stack)
     if group is not None:
         g = ls.get_node_by_uid(int(group))

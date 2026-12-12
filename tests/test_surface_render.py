@@ -134,10 +134,9 @@ def test_jet_presets_speed_and_picking():
     x, y, _ = cam.project(top)
     hit = R.pick(mesh, cam, gb, x, y)
     assert hit is not None and abs(hit["pos"][0] - top[0]) < 3 and abs(hit["pos"][2] - top[2]) < 3
-    # model's left is inferred from part names: the "left" view looks at the Wings Left side
+    # the axis views are Painter's whatever the parts are called: "left" has the camera on -X
     left = R.Camera.preset(mesh, "left", px=300)
-    wl = mesh.tri_pos[mesh.F_part == mesh.part_id("Wings Left")].reshape(-1, 3).mean(0)
-    assert np.dot(wl - mesh.V.mean(0), -left.forward) > 0
+    assert np.allclose(left.forward, [1, 0, 0])
     for name in R.Camera.PRESETS:
         c = R.Camera.preset(mesh, name, px=200)
         assert max(c.width, c.height) == 200

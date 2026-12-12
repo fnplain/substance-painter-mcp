@@ -18,7 +18,7 @@ from typing import Any
 
 import substance_painter.layerstack as layerstack
 
-from . import scope
+from . import scope, stackwatch
 from .ops import _try
 from .registry import OpError, op, require
 from .stackops import (
@@ -50,6 +50,18 @@ def _soft_parts(ts: Any, wanted: list[str]) -> list[str]:
             ]
         out += [m for m in hits if m not in out]
     return out
+
+
+def _is_wear_layer(node: Any) -> bool:
+    """What wear.add builds: a fill layer whose mask holds effects. Only such a layer, in the
+    same container, is replaced by a wear of the same name; a group, a paint layer or a plain
+    fill that happens to share the name is never deleted."""
+    return (
+        isinstance(node, layerstack.FillLayerNode)
+        and not isinstance(node, layerstack.GroupLayerNode)
+        and bool(_try(node.has_mask))
+        and bool(_try(node.mask_effects))
+    )
 
 
 def _container(stack: Any, group: Any) -> tuple[Any, list[Any]]:
@@ -129,17 +141,23 @@ def build_layer(stack: Any, params: dict[str, Any], describe: bool) -> dict[str,
             gm = {"exclude_meshes": hit} if hit else None
     pos, siblings = _container(stack, params.get("group"))
     name = str(require(params, "name"))
-    replaced = 0
+    replaced: list[dict[str, Any]] = []
+    kept: list[str] = []
     if params.get("replace", True):
         for n in siblings:
-            if n.get_name() == name:
-                layerstack.delete_node(n)
-                replaced += 1
-        if siblings and replaced:
+            if _try(n.get_name) != name:
+                continue
+            if _is_wear_layer(n):
+                replaced.append(stackwatch.delete(n))
+            else:
+                t = _try(n.get_type)
+                kept.append(f"{name!r} (uid {n.uid()}, a {getattr(t, 'name', t)}) has the wear's name "
+                            "but is not a wear layer (a fill layer with a mask); it was kept")
+        if replaced:
             pos, _ = _container(stack, params.get("group"))
     layer = layerstack.insert_fill(pos)
     layer.set_name(name)
-    warnings = apply_fill(layer, params.get("fill") or {}).get("warnings") or []
+    warnings = kept + (apply_fill(layer, params.get("fill") or {}).get("warnings") or [])
     if gm:
         set_geometry_mask(layer, gm)
     if params.get("opacity") is not None:
@@ -148,7 +166,9 @@ def build_layer(stack: Any, params: dict[str, Any], describe: bool) -> dict[str,
     effects_out = []
     unresolved_all: list[str] = []
     for i, e in enumerate(params.get("mask") or []):
-        spec = {k: v for k, v in e.items() if k not in ("knobs", "blend")}
+        # placement is always this layer's mask: an "above" / "below" / "uid" in a plan entry
+        # (extra_mask is passed through as given) would put the effect next to another node
+        spec = {k: v for k, v in e.items() if k not in ("knobs", "blend", "above", "below", "uid", "stack")}
         spec.update(uid=layer.uid(), stack="mask")
         spec.setdefault("mask_background", "black")
         if "blend" in e or i:
@@ -180,7 +200,7 @@ def build_layer(stack: Any, params: dict[str, Any], describe: bool) -> dict[str,
         "mask_effects": effects_out,
     }
     if replaced:
-        out["replaced"] = replaced
+        out["replaced"] = replaced  # [{uid, name, type, nodes}] of the wear layers removed
     if warnings:
         out["warnings"] = warnings
     if unresolved_all:

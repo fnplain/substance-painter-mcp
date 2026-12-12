@@ -67,32 +67,67 @@ class Session:
         self.shared_cache: dict = {}
 
     # -- geometry ---------------------------------------------------------------
-    def load(self, obj: str, resolutions: dict[str, int] | None = None, pad: int = 6) -> dict:
+    def load(self, obj: str, resolutions: dict[str, int] | None = None, pad: int = 6,
+             material_map: dict[str, str] | None = None,
+             unmapped_materials: dict[str, str] | None = None) -> dict:
+        """Build the atlases. ``resolutions`` is keyed by Painter texture-set name;
+        ``material_map`` renames the OBJ's materials to those names first (the OBJ keeps the
+        material a mesh was imported with, e.g. "DefaultMaterial", whatever the set is called
+        now), so every later name the engine uses is one Painter knows."""
         mt = os.path.getmtime(obj)
         t = time.time()
         if self.mesh is None or obj != self.obj or mt != self.obj_mtime:
             self.mesh = load_obj(obj)
             self.obj, self.obj_mtime = obj, mt
-            self.atlases = {}
-            self.views = {}
-            self.mask_cache = {}
-            self.shared_cache = {}
-            self.painter = {}
+            self._reset_caches()
+        if self.mesh.rename_materials(material_map or {}):
+            self._reset_caches()           # atlases, views and masks carry the old names
+        known = {str(k): int(v) for k, v in (resolutions or {}).items()}
         key = f"{os.path.abspath(obj)}|{mt}|{os.path.getsize(obj)}"
-        self.atlases = build_all(self.mesh, {m: int((resolutions or {}).get(m, 2048)) for m in self.mesh.materials},
+        self.atlases = build_all(self.mesh, {m: known.get(m, 2048) for m in self.mesh.materials},
                                  pad, cache_dir=os.path.join(tempfile.gettempdir(), "substance_painter_mcp_surface",
                                                              "atlas_cache"),
                                  mesh_key=key, existing=self.atlases)
         lo, hi = self.mesh.V.min(0), self.mesh.V.max(0)
+        # texture_sets: the resolution Painter's set has; atlas_resolution only where the engine
+        # had to guess (a material no Painter texture set could be matched to)
+        sets = {k: known.get(a.material, a.res) for k, a in self.atlases.items()}
         out = {"obj": obj, "seconds": round(time.time() - t, 2), "parts": self.mesh.parts,
-               "texture_sets": {k: a.res for k, a in self.atlases.items()},
-               "bbox": [lo.round(2).tolist(), hi.round(2).tolist()]}
+               "texture_sets": sets, "bbox": [lo.round(2).tolist(), hi.round(2).tolist()]}
+        guessed = {k: a.res for k, a in self.atlases.items() if a.material not in known or sets[k] != a.res}
+        if guessed:
+            out["atlas_resolution"] = guessed
+        renamed = {m: n for m, n in (material_map or {}).items() if m != n}
+        if renamed:
+            out["material_map"] = renamed
+            out["material_map_note"] = ("the exported mesh names these materials differently from the "
+                                        "texture sets holding their meshes; the engine uses the texture-set names")
+        stray = {m: why for m, why in (unmapped_materials or {}).items() if m in self.mesh.materials}
+        if known:
+            for m in self.mesh.materials:
+                if m not in known and m not in stray:
+                    stray[m] = f"no Painter texture set is called {m!r} (texture sets: {sorted(known)})"
+        if stray:
+            out["unmatched_materials"] = stray
+            out["warning"] = ("some mesh materials match no Painter texture set: painting on them cannot be "
+                              "installed and read-back cannot load them; atlases for them assume 2048")
+        missing = sorted(set(known) - set(self.mesh.materials))
+        if missing:
+            out["texture_sets_without_mesh"] = missing
         over = {k: a.overlap_report() for k, a in self.atlases.items() if a.overlap_fraction > 0.002}
         if over:
             out["uv_overlaps"] = over
             out["uv_overlap_note"] = ("these texture sets have stacked/overlapping UV islands: paint on one copy "
                                       "appears on all of them (fine for symmetric paint, wrong for text/decals)")
         return out
+
+    def _reset_caches(self):
+        self.atlases = {}
+        self.views = {}
+        self.mask_cache = {}
+        self.shared_cache = {}
+        self.painter = {}
+        self.preview = None
 
     def need(self):
         if self.mesh is None:
@@ -132,13 +167,19 @@ class Session:
 
         self.need()
         got, baked = {}, False
+        unmatched: dict[str, str] = {}
         for e in maps:
             spec = e["map"]
             for tile, path in (e.get("files") or {}).items():
                 ts = e["texture_set"]
                 key = ts if ts in self.atlases else f"{ts}.{tile or 1001}"
                 at = self.atlases.get(key)
-                if at is None or not os.path.exists(path):
+                if at is None:
+                    unmatched[ts] = (f"the surface engine has no texture set {ts!r} (it has "
+                                     f"{sorted(self.atlases)}): call painter_surface_load(refresh=true)")
+                    continue
+                if not path or not os.path.exists(path):
+                    unmatched.setdefault(f"{ts}:{spec}", f"exported file missing: {path}")
                     continue
                 raw = np.asarray(Image.open(path))
                 img = R._to_float_tex(raw)
@@ -169,7 +210,16 @@ class Session:
                     at.cache["baked_stamp"] = _baked_digest(at)
                     baked = True
         check = got.pop("_position_check", None)
+        if not got:
+            # never report an empty read-back as a clean one
+            exported = sorted({e.get("texture_set") for e in maps if e.get("files")})
+            why = unmatched or {"export": "Painter exported no files for the requested maps"}
+            raise RuntimeError("read-back loaded no maps: " + json.dumps(
+                {"exported_texture_sets": exported, "engine_texture_sets": sorted(self.atlases),
+                 "reasons": why}))
         out = {"maps": got}
+        if unmatched:
+            out["not_loaded"] = unmatched
         if self.baked_health.get("world_space_normals"):
             out["baked_normals_vs_smooth"] = self.baked_health["world_space_normals"]
         if self.baked_health.get("ambient_occlusion"):
@@ -359,7 +409,28 @@ class Session:
             cam, gb, pts = self._ref_points(ref_id, points)
             return R.pick_many(self.mesh, cam, gb, pts, annotated=False)
         cam, gb = self.views[view_id]
-        return R.pick_many(self.mesh, cam, gb, points, annotated=True)
+        return [self._stacked_note(h) for h in R.pick_many(self.mesh, cam, gb, points, annotated=True)]
+
+    def _stacked_note(self, hit):
+        """Say when the picked point's texel is owned by another copy of stacked UVs."""
+        if not hit:
+            return hit
+        sets = [at for at in self.atlases.values() if at.material == hit["material"]]
+        tile = tuple(int(np.floor(c)) for c in hit["uv"])
+        for at in sets:
+            if at.shadow is None or (len(sets) > 1 and at.tile != tile):
+                continue
+            u, v = hit["uv"][0] % 1.0, hit["uv"][1] % 1.0
+            x, y = min(int(u * at.res), at.res - 1), min(int((1 - v) * at.res), at.res - 1)
+            owner = int(at.tri_img[y, x])
+            far = owner >= 0 and np.linalg.norm(at.pos[y, x] - np.asarray(hit["pos"])) > 3.0 * at.texel[y, x]
+            if far and np.isin(y * at.res + x, at.shadow.vflat):
+                hit["stacked_uv"] = {"texel_shows_also": self.mesh.parts[int(self.mesh.F_part[owner])],
+                                     "at": [round(float(c), 3) for c in at.pos[y, x]],
+                                     "note": "stacked UVs: this point shares its texels with another copy, "
+                                             "so paint here appears on both"}
+            break
+        return hit
 
     # -- references ---------------------------------------------------------------
     def reference(self, image, view="top", mode="similarity", fit=None, hide_parts=(), px=1100,
@@ -605,6 +676,12 @@ def warnings(session: Session, result: dict) -> list[str]:
     stacked UVs (they would show mirrored on every copy)."""
     out = []
     for L in result["layers"]:
+        out += L.get("warnings", [])          # layers that paint nothing, and why
+        for ts_name, h in (L.get("stacked_uvs") or {}).items():
+            out.append(f"'{L['name']}' ({ts_name}): {h['texels']} texels of it lie on the hidden copy of stacked UV "
+                       f"islands ({', '.join(h['hidden_parts'])} around {h['hidden_center']}); those texels also show "
+                       f"{', '.join(h['visible_parts'])} around {h['visible_center']}, so the paint appears on both "
+                       f"copies. Only a separate UV island can carry paint on one copy alone.")
         expr = L.get("_mask_expr", "all")
         for ts_name, path in (L.get("masks") or {}).items():
             at = session.atlases.get(ts_name)
@@ -717,6 +794,7 @@ def compile_native(session: Session, doc: dict, scene: dict, out_dir: str | None
             if plan.get("texture_sets"):
                 sub["texture_sets"] = plan["texture_sets"]
             r = comp.compile({"layers": [sub]}, out_dir)["layers"][0]
+            notes += [{"warning": w} for w in r.get("warnings", [])]
             for e in plan["effects"]:
                 if e["kind"] == "bitmap":
                     e["png"] = r["masks"]

@@ -24,7 +24,15 @@ import substance_painter.resource as resource
 import substance_painter.textureset as textureset
 
 from . import marshal, projectsettings, scope
-from .ops import _enum_member, _main_window, _node, _require_project, _texture_set, _try
+from .ops import (
+    _enum_member,
+    _main_window,
+    _node,
+    _require_project,
+    _texture_set,
+    _try,
+    import_name,
+)
 from .registry import OpError, op, require
 from .stackops import _norm, resource_id, tsn
 
@@ -539,8 +547,9 @@ def textureset_mesh_map(params: dict[str, Any]) -> dict[str, Any]:
         ts.set_mesh_map_resource(usage, None)
     else:
         if params.get("file_path"):
+            path = os.path.abspath(params["file_path"])
             rid = resource.import_project_resource(
-                os.path.abspath(params["file_path"]), resource.Usage.TEXTURE
+                path, resource.Usage.TEXTURE, import_name(path)
             ).identifier()
         else:
             rid = resource_id(require(params, "resource"), ("TEXTURE",))

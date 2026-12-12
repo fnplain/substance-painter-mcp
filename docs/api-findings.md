@@ -614,6 +614,9 @@ Scripts: `channels-bake/probe_channels_bake.py`, `channels-bake/live_channels_ba
   paint cannot be read.
 * `TextureSet.name` / `description` and `UVTile.name` / `description` are **properties with
   setters** on 12.2: renaming a texture set and setting its description round-trip.
+  `TextureSet.name()` is deprecated since API 0.3.4 (Painter 11.0): the property's string can
+  still be called, and each call shows "[Python] This method is deprecated, use the property
+  with the same name instead." in Painter's status bar. Read it with `ops.prop_or_method`.
   `TextureSet` has no member for its UV set; the "UV set 0..7" choosers belong to the fill
   projection (`UVSetToUVSetProjectionParams.source_uv_set`).
 * `textureset.set_resolutions(sets, Resolution)` changes several sets in one call (one history

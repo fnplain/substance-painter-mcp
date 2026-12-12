@@ -28,7 +28,7 @@ __all__ = ["start_plugin", "close_plugin", "reload_plugin"]
 #: import helpers from ops, so they come after it. tests/test_plugin_reload.py checks that
 #: every module of the package is listed once and that HELPERS respects their imports.
 FIRST = ("registry", "marshal", "framing", "policy", "sinks", "sandbox")
-HELPERS = ("paramcheck", "scope", "review", "pixels", "meshindex", "curves", "spexp",
+HELPERS = ("paramcheck", "scope", "stackwatch", "review", "pixels", "meshindex", "curves", "spexp",
            "exportcfg", "gltfpack", "projectsettings", "capture", "geometry", "visibility",
            "uvmask", "junctions", "native", "views", "panels", "nativestack", "surfacelayers")
 OP_MODULES = ("stackops", "projectops", "wearops", "storeops", "eventops", "uipanel",

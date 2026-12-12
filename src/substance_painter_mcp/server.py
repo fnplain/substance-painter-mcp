@@ -485,6 +485,12 @@ def painter_insert_layer(
         texture_set: for at="top", which texture set (default the first).
         fill_json: for kind="fill", set it up in the same undo step (as painter_set_fill:
             {"channels": {"BaseColor": "#8a8f94", "Roughness": 0.35, "Metallic": 1}}).
+
+    A group with Normal blending blends its layers on their own first: a Multiply / Overlay
+    layer inside it blends only with the layers below it in the group (nothing, as the lowest
+    one). For a folder whose layers should blend with the whole stack, set the group to
+    PassThrough (painter_set_layer blending_mode="PassThrough"); painter_set_layer warns when
+    a layer's blending has no effect for this reason.
     """
     if kind not in {"fill", "paint", "group", "instance"}:
         return json.dumps({"error": "kind must be one of: fill, paint, group, instance"})
@@ -589,20 +595,25 @@ def painter_set_fill_source(
 
 @mcp.tool()
 def painter_import_resource(
-    file_path: str, usage: str = "TEXTURE", name: str | None = None
+    file_path: str, usage: str = "TEXTURE", name: str | None = None, keep_name: bool = False
 ) -> str:
     """Import a file into the project as a resource.
 
     Args:
         file_path: File to import.
         usage: e.g. TEXTURE, ALPHA, ENVIRONMENT, SMART_MATERIAL.
-        name: Override the resource name (defaults to the file name). A millisecond suffix
-            is added, since re-importing under a name the project holds leaves layers
-            that use it on a spinner; the result carries the final name and URL.
+        name: Resource name (default: the file name without extension). Every import gets
+            a millisecond suffix ("m_bolt_bg_1797095300029"), with or without a name,
+            since re-importing under a name the project holds leaves layers that use it
+            on a spinner; the result carries the final name and URL.
+        keep_name: use the name (or Painter's name from the file) exactly, no suffix. Only
+            for a name the project does not hold yet.
     """
     params: dict[str, Any] = {"file_path": file_path, "usage": usage}
     if name:
         params["name"] = name
+    if keep_name:
+        params["keep_name"] = True
     return _call("resource.import", params, timeout=600)
 
 
@@ -679,7 +690,8 @@ def painter_set_layer(
         move_json / copy_json: {"above": uid} | {"below": uid} | {"inside": group uid} |
             {"top": "<texture set>"}; copy keeps the original (also to another texture
             set). Painter's API has no move: the layer is re-created there (new uid) and
-            the old one deleted; layers with paint strokes or instances are refused.
+            the old one deleted; layers with paint strokes (in the layer, a paint effect or a
+            mask painted on directly) or with instances are refused.
     """
     try:
         uids = _json_arg(uids_json, "uids_json")
@@ -702,8 +714,7 @@ def painter_set_layer(
             gm = _json_arg(geometry_mask_json, "geometry_mask_json")
             params["geometry_mask"] = gm
         if active_channels_json is not None:
-            ac = active_channels_json
-            params["active_channels"] = ac if ac in ("all", "*") else _json_arg(ac, "active_channels_json")
+            params["active_channels"] = _json_or_word(active_channels_json, "active_channels_json", ("all", "*"))
         if collapsed is not None:
             params["collapsed"] = collapsed
         if select:
@@ -808,6 +819,27 @@ def _json_arg(text: Any, name: str) -> Any:
         return json.loads(text)
     except json.JSONDecodeError as exc:
         raise ValueError(f"{name} is not valid JSON: {exc}") from exc
+
+
+def _json_or_word(text: Any, name: str, words: tuple[str, ...] = ()) -> Any:
+    """A *_json argument whose docs also allow a bare word: "keep", "all", "Triplanar", a
+    part name. ``words`` (lower case) are matched case-insensitively, bare or JSON-quoted,
+    and returned in that spelling. Any other text that is not JSON and does not start like
+    a JSON list, object or string is returned as the bare word; malformed JSON is an error."""
+    if not isinstance(text, str):
+        return text
+    word = text.strip()
+    if word.lower() in words:
+        return word.lower()
+    try:
+        value = _json_arg(word, name)
+    except ValueError:
+        if not word or word[0] in "[{\"":
+            raise
+        return word
+    if isinstance(value, str) and value.strip().lower() in words:
+        return value.strip().lower()
+    return value
 
 
 @mcp.tool()
@@ -1175,7 +1207,12 @@ def painter_capture_views(
     Args:
         views_json: list of view names or objects. Names: front, back, left,
             right, top, bottom, front_right, front_left, back_right, back_left,
-            below_front_right, below_back_left (Painter axes, Y up, front = +Z).
+            below_front_right, below_back_left. Painter axes: +Y up, +Z front, +X
+            right; a name is the side the camera is on: "right" = camera on +X looking
+            along -X (screen right = -Z, up = +Y), "left" = camera on -X (screen right
+            = +Z), "front" = camera on +Z (screen right = +X), "back" = camera on -Z
+            (screen right = -X), "top" looks down -Y (screen right = +X, front at the
+            bottom), "bottom" looks up +Y. painter_surface_view uses the same views.
             Object form: {"name": "right", "id": "nose_side", "dir": [x,y,z]
             (towards the camera), "center": [x,y,z], "world_height": 400
             (zoom: visible height in mesh units), "parts": ["Fuselage"],
@@ -1371,12 +1408,20 @@ def painter_surface_load(refresh: bool = False) -> str:
     the 3D position, normal and part of every texel. After this, painting is described
     in world coordinates and part names (painter_surface_paint) and is seamless across
     UV seams and texture sets at any resolution.
+
+    Texture sets are named as in Painter. The exported mesh keeps the material name it was
+    imported with (often "DefaultMaterial"), so each material is matched to the texture set
+    that holds its meshes ("material_map" lists any renames; "unmatched_materials" any it
+    could not match). "texture_sets" gives Painter's resolution per set; "atlas_resolution"
+    appears only where the engine's atlas differs from it.
     """
     info, err = _call_raw("surface.mesh", {"refresh": refresh}, timeout=300)
     if info is None:
         return err
     try:
-        return json.dumps(_surface().load(info["obj"], info.get("texture_sets")), indent=2)
+        return json.dumps(_surface().load(info["obj"], info.get("texture_sets"),
+                                          material_map=info.get("material_map"),
+                                          unmapped_materials=info.get("unmapped_materials")), indent=2)
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"error": str(exc)})
 
@@ -1394,6 +1439,12 @@ def painter_surface_view(view: str = "top", mode: str = "parts", fit_json: str |
 
     Args:
         view: top, bottom, left, right, front, back, three_quarter_front, three_quarter_rear.
+            Painter axes (+Y up, +Z front, +X right), the same views as
+            painter_capture_views: "right" = camera on +X looking along -X (screen right =
+            -Z, up = +Y); "left" = camera on -X (screen right = +Z); "front" = camera on +Z
+            (screen right = +X); "back" = camera on -Z (screen right = -X); "top" looks down
+            -Y (screen right = +X, front at the bottom); "bottom" looks up +Y. The image
+            header states the axes of every view.
         mode: parts (colour per part), clay, painted (preview of the last
             painter_surface_paint document), painter (what Painter really shows, after
             painter_surface_readback) or difference (white where Painter's base colour
@@ -1404,7 +1455,7 @@ def painter_surface_view(view: str = "top", mode: str = "parts", fit_json: str |
         hide_parts_json: part names to hide (e.g. landing gear).
     """
     try:
-        fit = _json_arg(fit_json, "fit_json")
+        fit = _json_or_word(fit_json, "fit_json")
         hide = _json_arg(hide_parts_json, "hide_parts_json") or []
         r = _surface().view(view, mode, fit, hide, px=size, labels=labels, grid=grid, channel=channel)
     except Exception as exc:  # noqa: BLE001
@@ -1470,7 +1521,9 @@ def painter_surface_readback(maps_json: str | list[Any] | None = None, size: int
             if img is not None:
                 out.append(img)
     except Exception as exc:  # noqa: BLE001
-        out.append(json.dumps({"error": str(exc)}))
+        err_out: dict[str, Any] = {"error": str(exc)}
+        err_out.update({k: got[k] for k in ("skipped", "failed", "status", "message") if got.get(k)})
+        out.append(json.dumps(err_out, default=str))
     return out
 
 
@@ -1676,7 +1729,9 @@ def painter_audit() -> str:
 def painter_surface_pick(view_id: str, points_json: str | list[Any], ref_id: str | None = None) -> str:
     """3D surface info (world position, normal, part, texture set, uv) under pixels
     [[x, y], ...] of a painter_surface_view image, or (with ref_id) under pixels of a
-    reference picture registered with painter_surface_reference."""
+    reference picture registered with painter_surface_reference. A point on stacked
+    (mirrored) UVs whose texels another copy also shows gets "stacked_uv": paint there
+    appears on both copies."""
     try:
         pts = _json_arg(points_json, "points_json")
         return json.dumps(_surface().pick(view_id, pts, ref_id=ref_id), indent=2, default=str)
@@ -1710,7 +1765,7 @@ def painter_surface_reference(image_path: str, view: str = "top", mode: str = "s
         mode: similarity (uniform scale, default) or affine (non-uniform, e.g. squashed scans).
     """
     try:
-        fit = _json_arg(fit_json, "fit_json")
+        fit = _json_or_word(fit_json, "fit_json")
         hide = _json_arg(hide_parts_json, "hide_parts_json") or []
         safety.check_local(image_path, "read")
         r = _surface().reference(image_path, view, mode, fit, hide)
@@ -1851,6 +1906,8 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
       {"disc": {"center", "radius", "normal"}}   (roundels, single rivets, bolt heads)
       {"text": {"text", "center", "right", "up", "height", "font"}}  (serials, stencils)
       {"decal": {"image": path, "center", "right", "up", "size": [w, h], "max_angle": 70}}
+          (paints the image's alpha if it has transparency, else its brightness: white paints;
+           projects along -(right x up) onto surfaces facing it)
       {"reference": {"ref_id": "r1", "mode": "color|dark_lines|luma", "color": "#rrggbb", "tol": 0.15}}
           (values taken from a reference picture registered with painter_surface_reference)
       Wear and grime (seam-free; painter_surface_build turns them into Painter's own generators):
@@ -1944,7 +2001,10 @@ def painter_surface_build(document_json: str | dict[str, Any], group: str = "Cla
             # one small read-back decides whether Painter's direction generator can be trusted
             got, _ = _call_raw("export.maps", {"maps": ["mesh:world_space_normals"], "size": 512}, timeout=120)
             if got and got.get("maps"):
-                S.readback(got["maps"])
+                try:
+                    S.readback(got["maps"])
+                except RuntimeError:   # nothing matched: the build goes on without the check
+                    pass
             S.baked_health.setdefault("world_space_normals", {})
         plan = compile_native(S, doc, scene)
     except Exception as exc:  # noqa: BLE001

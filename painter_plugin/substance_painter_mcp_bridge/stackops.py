@@ -27,7 +27,7 @@ import substance_painter.layerstack as layerstack
 import substance_painter.resource as resource
 import substance_painter.textureset as textureset
 
-from . import marshal, scope
+from . import marshal, scope, stackwatch
 from .ops import (
     _enum_member,
     _node,
@@ -36,6 +36,7 @@ from .ops import (
     _texture_set,
     _try,
     _tsname,
+    import_name,
 )
 from .registry import OpError, op, require
 
@@ -210,7 +211,7 @@ def resource_id(spec: Any, usages: tuple[str, ...]) -> Any:
 
     if os.path.isfile(spec):
         imported = resource.import_project_resource(
-            spec, _enum_member(resource.Usage, usages[0], "usage")
+            spec, _enum_member(resource.Usage, usages[0], "usage"), import_name(spec)
         )
         return imported.identifier()
     last: Exception | None = None
@@ -391,7 +392,7 @@ def _all_nodes(texture_set: Any = None) -> list[Any]:
     return [n for st in _stacks(texture_set) for n, _, _ in _walk(st)]
 
 
-tsn = _tsname  # a texture set's name: a method on Painter 12, a property on some APIs
+tsn = _tsname  # a texture set's name: a property on Painter 11+, a method before
 
 
 def _ts_name(node: Any) -> str:
@@ -575,6 +576,13 @@ def layers_edit(params: dict[str, Any]) -> dict[str, Any]:
         )
         for item, r in zip(out, relocated, strict=False):
             item.update(r)
+    if "blending_mode" in params or params.get("move") or params.get("copy"):
+        notes = [w for i in out
+                 for w in isolation_warnings(_node(i.get("new_uid") or i["uid"]))]
+        if notes:
+            for i in out:
+                i.setdefault("warnings", [])
+            out[0]["warnings"] += notes
     if params.get("select"):
         nodes = [_node(i.get("new_uid", i["uid"])) for i in out]
         layerstack.set_selected_nodes(nodes)
@@ -586,6 +594,48 @@ def layers_edit(params: dict[str, Any]) -> dict[str, Any]:
         for i in out:
             i["changed"]["selected"] = True
     return {"edited": out}
+
+
+#: modes that blend a layer with what lies under it (Normal, Replace, Disable and
+#: PassThrough do not need anything below)
+_SELF_CONTAINED = {"normal", "replace", "disable", "passthrough"}
+
+
+def isolation_warnings(node: Any) -> list[str]:
+    """A group with Normal blending blends its layers on their own first (in isolation), then
+    lays the result over what is under the group. So a Multiply / Overlay / ... layer inside
+    it only blends with the layers below it in the same group: as the group's lowest layer it
+    multiplies against nothing. Say so, per channel, and how to fix it (PassThrough)."""
+    group = _try(node.get_parent)
+    if not isinstance(node, layerstack.LayerNode):
+        return []
+    if not isinstance(group, layerstack.GroupLayerNode):
+        return []
+    if _try(node.is_in_mask_stack):
+        return []
+    stack = node.get_stack()
+    hits: dict[str, list[str]] = {}
+    for ct in _try(stack.all_channels) or []:
+        mode = _cname(_try(lambda ct=ct: node.get_blending_mode(ct)))
+        if not mode or _norm(mode) in _SELF_CONTAINED:
+            continue
+        gmode = _cname(_try(lambda ct=ct: group.get_blending_mode(ct)))
+        if _norm(gmode or "") == "normal":
+            hits.setdefault(mode, []).append(_cname(ct))
+    if not hits:
+        return []
+    subs = list(_try(group.sub_layers) or [])
+    me = next((i for i, n in enumerate(subs) if n.uid() == node.uid()), len(subs) - 1)
+    below = len(subs) - 1 - me
+    under = "nothing" if below == 0 else f"only the {below} layer(s) below it in the group"
+    modes = "; ".join(f"{m} in {', '.join(chs)}" for m, chs in hits.items())
+    return [
+        f"{_try(node.get_name)!r} blends {modes} inside group {_try(group.get_name)!r}, whose "
+        f"blending there is Normal: a Normal group blends its layers on their own, so this "
+        f"layer blends with {under}, not with the layers under the group. Set the group to "
+        f"PassThrough (painter_set_layer uid={group.uid()} blending_mode='PassThrough') to blend "
+        "with the whole stack."
+    ]
 
 
 def _edit_mask(node: Any, action: Any) -> Any:
@@ -601,6 +651,8 @@ def _edit_mask(node: Any, action: Any) -> Any:
             node.add_mask(bg)
     elif a == "remove":
         if has:
+            for eff in _try(node.mask_effects) or []:
+                stackwatch.expect(eff)  # removing a mask removes its effects: on purpose
             node.remove_mask()
     elif a in ("enable", "disable"):
         if not has:
@@ -1691,6 +1743,32 @@ def _recipe_source(s: Any) -> Any:
     return out
 
 
+def _paint_warning(node: Any) -> str:
+    """Paint strokes are not readable through Painter's API: say whose strokes are lost."""
+    name = _try(node.get_name)
+    if isinstance(node, layerstack.LayerNode):
+        return (f"{name!r}: paint strokes cannot be read through Painter's API; "
+                "an empty paint layer is re-created")
+    owner = _try(node.get_parent)
+    owner_name = _try(owner.get_name) if owner is not None else None
+    where = "mask of" if _try(node.is_in_mask_stack) else "content of"
+    return (f"{where} {owner_name!r} has paint strokes (paint effect {name!r}) that cannot be "
+            "captured: Painter's API cannot read them; an empty paint effect is re-created")
+
+
+def _bare_mask_warning(node: Any, background: str) -> str:
+    """A mask with no effects. Strokes painted straight onto a mask (the mask selected, no paint
+    effect) are not an effect and Painter's API cannot read them, so such a mask comes back as
+    its plain background. A black one with nothing in it would hide the whole layer: it almost
+    certainly holds strokes."""
+    name = _try(node.get_name)
+    likely = ("a black mask with no effects hides the whole layer, so it almost certainly "
+              "holds" if background == "black" else "it may hold")
+    return (f"mask of {name!r} has no effects: {likely} paint strokes painted directly on the "
+            "mask, which cannot be captured (Painter's API cannot read them); it is re-created "
+            f"as a plain {background} mask")
+
+
 def capture(node: Any, warnings: list[str]) -> dict[str, Any]:
     t = _cname(_try(node.get_type))
     kind = _LAYER_KINDS.get(t) or _EFFECT_KINDS.get(t) or t
@@ -1721,23 +1799,22 @@ def capture(node: Any, warnings: list[str]) -> dict[str, Any]:
             r["parameters"].pop("id_map", None)  # the target texture set's own ID map is used
     elif kind == "paint":
         r["active_channels"] = sorted(_cname(c) for c in (_try(lambda: node.active_channels) or []))
-        warnings.append(
-            f"{_try(node.get_name)!r}: paint strokes cannot be read through Painter's API; "
-            "an empty paint layer is re-created"
-        )
+        warnings.append(_paint_warning(node))
     elif kind == "instance":
         src = _try(node.instance_source)
         r["instance_of"] = src.uid() if src is not None else None
+    kids = _children(node)
     if isinstance(node, layerstack.LayerNode):
         m = mask_out(node)
         if m:
             r["mask"] = m["background"].lower()
             if m.get("enabled") is False:
                 r["mask_enabled"] = False
+            if not any(w == "mask" for w, _c in kids):
+                warnings.append(_bare_mask_warning(node, r["mask"]))
         gm = geometry_mask_out(node)
         if gm:
             r["geometry_mask"] = gm
-    kids = _children(node)
     for where, key in (("layer", "layers"), ("content", "content"), ("mask", "mask_effects")):
         items = [capture(c, warnings) for w, c in kids if w == where]
         if items:
@@ -1745,19 +1822,179 @@ def capture(node: Any, warnings: list[str]) -> dict[str, Any]:
     return r
 
 
+# ---------------------------------------------------------------------------
+# smaller recipes: "compact" (lossless) and "summary" (structure only)
+# ---------------------------------------------------------------------------
+
+def _f32(v: float) -> float:
+    """The shortest decimal that reads back as the same 32-bit float. Painter keeps substance
+    and projection parameters as float32, so 0.30000001192092896 and 0.3 are the same value
+    there; a number that is not a float32 is returned unchanged."""
+    import struct
+
+    try:
+        packed = struct.pack("<f", v)
+    except (OverflowError, struct.error):
+        return v
+    if struct.unpack("<f", packed)[0] != v:
+        return v
+    for digits in range(1, 10):
+        short = float(f"{v:.{digits}g}")
+        if struct.pack("<f", short) == packed:
+            return short
+    return v
+
+
+def _shorten(value: Any) -> Any:
+    if isinstance(value, bool) or not isinstance(value, (float, list, dict)):
+        return value
+    if isinstance(value, float):
+        return _f32(value)
+    if isinstance(value, list):
+        return [_shorten(v) for v in value]
+    return {k: _shorten(v) for k, v in value.items()}
+
+
+def _holders(node: dict[str, Any]):
+    """Every dict in a recipe node (itself, its channel sources, its value) whose "parameters"
+    belong to a named substance: (dict, resource url)."""
+    for d in [node, *(node.get("channels") or {}).values(), node.get("value")]:
+        if not isinstance(d, dict) or not isinstance(d.get("parameters"), dict):
+            continue
+        material = d.get("material") if isinstance(d.get("material"), str) else None
+        res = d.get("resource") or material
+        if isinstance(res, str) and res:
+            yield d, res
+    for key in ("layers", "content", "mask_effects"):
+        for child in node.get(key) or []:
+            yield from _holders(child)
+
+
+def compact_recipe(recipe: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Lossless and smaller: numbers at float32 precision, and the parameters that every use
+    of the same substance shares stored once under "shared" (each use keeps what differs and
+    names the shared set in "parameters_from"). stack.apply merges them back."""
+    recipe = _shorten(json_copy(recipe))
+    uses: dict[str, list[dict[str, Any]]] = {}
+    for nd in recipe:
+        for d, res in _holders(nd):
+            uses.setdefault(res, []).append(d)
+    shared: dict[str, Any] = {}
+    for res, ds in uses.items():
+        if len(ds) < 2:
+            continue
+        keys = set.intersection(*(set(d["parameters"]) for d in ds))
+        base = {}
+        for k in sorted(keys):
+            votes: dict[str, list[Any]] = {}
+            for d in ds:
+                votes.setdefault(repr(d["parameters"][k]), []).append(d["parameters"][k])
+            best = max(votes.values(), key=len)
+            if len(best) > 1:
+                base[k] = best[0]
+        if not base:
+            continue
+        name = res.rsplit("/", 1)[-1].split("?")[0] or res
+        while name in shared:
+            name += "+"
+        shared[name] = base
+        for d in ds:
+            d["parameters"] = {k: v for k, v in d["parameters"].items()
+                               if k not in base or v != base[k]}
+            d["parameters_from"] = name
+    return recipe, shared
+
+
+def expand_recipe(
+    recipe: list[dict[str, Any]], shared: dict[str, Any] | None
+) -> list[dict[str, Any]]:
+    """Undo compact_recipe's sharing: every "parameters_from" gets its shared set back."""
+    recipe = json_copy(recipe)
+
+    def walk(nd: dict[str, Any]) -> None:
+        for d in [nd, *(nd.get("channels") or {}).values(), nd.get("value")]:
+            if isinstance(d, dict) and "parameters_from" in d:
+                ref = d.pop("parameters_from")
+                if not shared or ref not in shared:
+                    raise OpError(
+                        f"The recipe refers to shared parameters {ref!r} but has no such entry "
+                        "under 'shared': pass the whole capture ({'recipe': ..., 'shared': ...}).",
+                        kind="bad_params",
+                    )
+                d["parameters"] = {**shared[ref], **(d.get("parameters") or {})}
+        for key in ("layers", "content", "mask_effects"):
+            for child in nd.get(key) or []:
+                walk(child)
+
+    for nd in recipe:
+        walk(nd)
+    return recipe
+
+
+def summary_recipe(recipe: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Structure only: kinds, names, resources, blending, masks and children. Parameters are
+    replaced by their count; stack.apply refuses it (it would lose them)."""
+    def walk(nd: Any) -> Any:
+        if isinstance(nd, dict):
+            out = {}
+            for k, v in nd.items():
+                if k == "parameters" and isinstance(v, dict):
+                    out["parameters"] = f"omitted ({len(v)})"
+                else:
+                    out[k] = walk(v)
+            return out
+        if isinstance(nd, list):
+            return [walk(v) for v in nd]
+        return nd
+
+    return walk(json_copy(recipe))
+
+
+def json_copy(v: Any) -> Any:
+    import json
+
+    return json.loads(json.dumps(v))
+
+
+def _has_omitted(nd: Any) -> bool:
+    if isinstance(nd, dict):
+        return any(
+            (k == "parameters" and isinstance(v, str)) or _has_omitted(v) for k, v in nd.items()
+        )
+    if isinstance(nd, list):
+        return any(_has_omitted(v) for v in nd)
+    return False
+
+
 @op("stack.capture")
 def stack_capture(params: dict[str, Any]) -> dict[str, Any]:
     """A layer stack (``texture_set``) or nodes (``uids``) as a JSON recipe that stack.apply
     re-creates: fills with their sources, projection and parameters, generators and filters
     with all parameters, levels, compare / colour-selection masks, anchors, masks, geometry
-    masks, groups. Readable and editable: change a colour or a parameter and apply."""
+    masks, groups. Readable and editable: change a colour or a parameter and apply.
+
+    ``detail``: "full" (default), "compact" (lossless: float32 precision, parameters shared by
+    every use of a substance stored once under "shared") or "summary" (structure only, with
+    parameter counts; not for stack.apply)."""
+    detail = str(params.get("detail") or "full").lower()
+    if detail not in ("full", "compact", "summary"):
+        raise OpError("detail: full, compact or summary.", kind="bad_params")
     warnings: list[str] = []
     if params.get("uids") or params.get("uid") is not None:
         nodes = [_node(u) for u in _uids(params)]
     else:
         st = _stacks(params.get("texture_set") or None)[0]
         nodes = layerstack.get_root_layer_nodes(st)
-    return {"recipe": [capture(n, warnings) for n in nodes], "warnings": warnings}
+    recipe = [capture(n, warnings) for n in nodes]
+    if detail == "full":
+        return {"recipe": recipe, "warnings": warnings}
+    if detail == "summary":
+        return {"recipe": summary_recipe(recipe), "warnings": warnings, "detail": "summary"}
+    small, shared = compact_recipe(recipe)
+    out: dict[str, Any] = {"recipe": small, "warnings": warnings, "detail": "compact"}
+    if shared:
+        out["shared"] = shared
+    return out
 
 
 def _create(
@@ -1981,8 +2218,15 @@ def stack_apply(params: dict[str, Any]) -> dict[str, Any]:
     ``texture_sets``: names, or "*" for every texture set (default: the first);
     ``above`` / ``below`` / ``inside``: a node uid to place it next to (one texture set)."""
     recipe = require(params, "recipe")
+    shared = None
     if isinstance(recipe, dict):
+        shared = recipe.get("shared") if "recipe" in recipe else None
+        if recipe.get("detail") == "summary":
+            raise OpError("A summary capture has no parameters to re-create: capture with "
+                          "detail 'full' or 'compact' to apply it.", kind="bad_params")
         recipe = recipe.get("recipe", [recipe])
+    if params.get("shared") is not None:
+        shared = params["shared"]
     if not isinstance(recipe, list) or not recipe:
         raise OpError("recipe: a non-empty list of layer descriptions.", kind="bad_params")
     for r in recipe:
@@ -1991,6 +2235,10 @@ def stack_apply(params: dict[str, Any]) -> dict[str, Any]:
                 "Each top-level recipe entry needs kind fill, paint, group or instance.",
                 kind="bad_params",
             )
+    if _has_omitted(recipe):
+        raise OpError("This recipe comes from a summary capture (parameters omitted): capture "
+                      "with detail 'full' or 'compact' to apply it.", kind="bad_params")
+    recipe = expand_recipe(recipe, shared)
     anchor_pos = None
     for key, value in (
         ("above", params.get("above")),
@@ -2129,10 +2377,11 @@ def relocate(uids: list[int], where: Any, keep: bool) -> list[dict[str, Any]]:
                 )
             warnings: list[str] = []
             recipe = capture(node, warnings)
-            if not keep and any("paint strokes" in w for w in warnings):
+            strokes = [w for w in warnings if "paint strokes" in w]
+            if not keep and strokes:
                 raise OpError(
                     f"{_try(node.get_name)!r} contains paint strokes, which Painter's API cannot "
-                    "read; moving it would lose them. Move it in the Layers panel.",
+                    f"read; moving it would lose them ({strokes[0]}). Move it in the Layers panel.",
                     kind="has_strokes",
                 )
             if not keep and _try(node.instances):
@@ -2156,7 +2405,7 @@ def relocate(uids: list[int], where: Any, keep: bool) -> list[dict[str, Any]]:
                         _repoint(refs, _node(res["created"][0]), warnings)
                     except ValueError as exc:
                         for made in res["created"]:
-                            layerstack.delete_node(_node(made))
+                            stackwatch.delete(_node(made))
                         raise OpError(
                             f"Not moved: layers that read anchor points inside {_try(node.get_name)!r} "
                             "would end up below it, and Painter only reads anchors from layers "
@@ -2164,7 +2413,7 @@ def relocate(uids: list[int], where: Any, keep: bool) -> list[dict[str, Any]]:
                             "instead.",
                             kind="anchor_order",
                         ) from exc
-                layerstack.delete_node(node)
+                stackwatch.delete(node)
             out.append(
                 {
                     "new_uid": res["created"][0] if res["created"] else None,

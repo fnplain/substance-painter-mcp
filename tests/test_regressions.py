@@ -444,3 +444,189 @@ def test_capture_guards_minimised_stub_and_gives_focus_back():
     assert "IsIconic" in body                  # live: a minimised window rendered a 160x28 stub
     beh = src[src.index("def behind"):]
     assert "SetForegroundWindow" in beh and "GetForegroundWindow" in beh
+
+
+# -- decals: an image without alpha painted its whole rectangle; an empty decal was silent -------
+def _decal_images(tmp_path, arr, tag):
+    """The same picture (white = paint) saved in every Pillow mode a decal may come in."""
+    from PIL import Image
+
+    white = np.full_like(arr, 255)
+    ims = {"L": Image.fromarray(arr), "LA": Image.fromarray(np.dstack([white, arr]), "LA"),
+           "RGB": Image.fromarray(np.dstack([arr] * 3)),
+           "RGBA": Image.fromarray(np.dstack([white] * 3 + [arr]), "RGBA"),
+           "P": Image.fromarray(arr).convert("P"),
+           "P+tRNS": Image.fromarray(np.dstack([white] * 3 + [arr]), "RGBA").quantize(4),
+           "I;16": Image.fromarray(arr.astype(np.uint16) * 257), "1": Image.fromarray(arr).convert("1")}
+    out = {}
+    for mode, im in ims.items():
+        p = tmp_path / f"{tag}_{mode.replace(';', '_').replace('+', '_')}.png"
+        im.save(p)
+        out[mode] = str(p)
+    return out
+
+
+def _decal(path, **kw):
+    return {"decal": {"image": path, "center": [-5, 0, 5], "right": [1, 0, 0], "up": [0, 0, -1], "size": [8, 8], **kw}}
+
+
+def test_decal_paints_its_image_in_every_pil_mode(tmp_path):
+    from PIL import Image
+
+    mesh, at = _quads(tmp_path)
+    square = np.zeros((64, 64), np.uint8)
+    square[16:48, 16:48] = 255                      # a quarter of the rectangle
+    bar = np.zeros((64, 64), np.uint8)
+    bar[:, :20] = 255                               # 20/64 of it
+    full = tmp_path / "full.png"
+    Image.fromarray(np.full((64, 64), 255, np.uint8)).save(full)
+
+    def cov(path, name):
+        return _compile(mesh, at, _decal(path), tmp_path, name)["layers"][0]["coverage"].get("M", 0.0)
+
+    rect = cov(str(full), "full")
+    assert rect > 0.2
+    sq, br = _decal_images(tmp_path, square, "sq"), _decal_images(tmp_path, bar, "bar")
+    for mode in sq:
+        assert Image.open(sq[mode]).mode in (mode.split("+")[0], "PA"), mode
+        assert abs(cov(sq[mode], "s" + mode) / rect - 0.25) < 0.03, mode
+        assert abs(cov(br[mode], "b" + mode) / rect - 20 / 64) < 0.03, mode
+    # an RGBA image whose alpha is opaque everywhere carries no shape there: its brightness paints
+    rgb_only = tmp_path / "opaque.png"
+    Image.fromarray(np.dstack([square] * 3 + [np.full_like(square, 255)]), "RGBA").save(rgb_only)
+    assert abs(cov(str(rgb_only), "opaque") / rect - 0.25) < 0.03
+
+
+def test_decal_that_paints_nothing_says_why(tmp_path):
+    from PIL import Image
+
+    from substance_painter_mcp.surface.service import warnings
+
+    mesh, at = _quads(tmp_path)
+    clear = tmp_path / "clear.png"
+    Image.fromarray(np.zeros((32, 32, 4), np.uint8), "RGBA").save(clear)
+    black = tmp_path / "black.png"
+    Image.fromarray(np.zeros((32, 32), np.uint8)).save(black)
+    white = tmp_path / "white.png"
+    Image.fromarray(np.full((32, 32), 255, np.uint8)).save(white)
+    doc = {"layers": [{"name": "clear", "mask": _decal(str(clear))},
+                      {"name": "black", "mask": _decal(str(black))},
+                      {"name": "away", "mask": _decal(str(white), center=[-5, 50, 5])},
+                      {"name": "cut", "mask": {"mul": [_decal(str(white)), {"parts": ["Right"]}]}},
+                      {"name": "box", "mask": {"box": {"lo": [50, 50, 50], "hi": [60, 60, 60]}}}]}
+    res = C.Compiler(mesh, at).compile(doc, str(tmp_path / "o"))
+    w = {L["name"]: " ".join(L.get("warnings", [])) for L in res["layers"]}
+    assert all(not L["coverage"] for L in res["layers"])
+    assert "alpha is 0 everywhere" in w["clear"]
+    assert "black everywhere" in w["black"]
+    assert "lands on no surface" in w["away"]
+    assert "rest of the mask removes it" in w["cut"]
+    assert "paints nothing" in w["box"]
+    session = types.SimpleNamespace(atlases=at)
+    assert len(warnings(session, res)) == 5
+
+
+# -- island gutters: bounded continuation (slivers flew to the far corner, bary -3.99 .. 8.09) ----
+def _slivers_and_squash(tmp_path, cols=300):
+    """A 10x10 strip of 600 triangles a third of a texel wide (their far corners lie 10 units
+    apart) and a quad squashed 10:1 in UV: the triangles whose gutters went wild."""
+    V, T, F = [], [], []
+    for i in range(cols + 1):
+        V += [f"v {10.0 * i / cols} 0 0", f"v {10.0 * i / cols} 0 10"]
+        u = 0.05 + 0.4 * i / cols
+        T += [f"vt {u} 0.05", f"vt {u} 0.45"]
+    for i in range(cols):
+        a, b, c, d = 2 * i + 1, 2 * i + 3, 2 * i + 4, 2 * i + 2
+        F += [f"f {a}/{a}/1 {d}/{d}/1 {c}/{c}/1", f"f {a}/{a}/1 {c}/{c}/1 {b}/{b}/1"]
+    n = len(V)
+    V += ["v 20 0 0", "v 30 0 0", "v 30 0 10", "v 20 0 10"]
+    T += ["vt 0.6 0.6", "vt 0.9 0.6", "vt 0.9 0.63", "vt 0.6 0.63"]
+    q = [n + 1, n + 2, n + 3, n + 4]
+    F += ["g Squash", f"f {q[0]}/{q[0]}/1 {q[3]}/{q[3]}/1 {q[2]}/{q[2]}/1",
+          f"f {q[0]}/{q[0]}/1 {q[2]}/{q[2]}/1 {q[1]}/{q[1]}/1"]
+    p = tmp_path / "slivers.obj"
+    p.write_text("\n".join(V + T + ["vn 0 1 0", "g Strip", "usemtl M"] + F) + "\n")
+    m = load_obj(str(p))
+    return m, Atlas(m, "M", 256, 6)
+
+
+def test_gutter_texels_stay_next_to_their_island(tmp_path):
+    from scipy import ndimage
+
+    mesh, a = _slivers_and_squash(tmp_path)
+    b = a.bary[a.valid]
+    assert b.min() >= -1.5 - 1e-5 and b.max() <= 2.5 + 1e-5          # was -2.9 .. 3.9 here
+    d, (iy, ix) = ndimage.distance_transform_edt(~a.inside, return_indices=True)
+    ys, xs = np.nonzero(a.valid & ~a.inside)
+    gap = np.linalg.norm(a.pos[ys, xs] - a.pos[iy[ys, xs], ix[ys, xs]], axis=1)
+    # a gutter point lies within a few of its own texels per texel of UV distance from the
+    # island texel it continues (was up to 41x: the far end of a sliver, 9 units away)
+    assert (gap / (a.texel[ys, xs] * np.maximum(d[ys, xs], 1.0))).max() < 3.5
+    # beyond the 2.5-texel band the continuation holds still: no jump back onto the triangle
+    row = int(256 - 0.25 * 256)
+    x0 = int(np.ceil(0.45 * 256 - 0.5))                # first gutter column right of the strip
+    xs_out = a.pos[row, x0:x0 + 6, 0]
+    assert np.all(np.diff(xs_out) >= -1e-4) and xs_out.max() <= 10.0 + 3.0 * a.tex_med
+    # Q2 is kept (test_crisp_edge_on_uv_seam_is_continuous): along the slivers' long sides
+    # the first gutter texels above the strip continue the surface past its edge (z = 10)
+    y1 = int(np.floor((1 - 0.45) * 256 - 0.5))
+    z = a.pos[y1 - 2:y1 + 1, 60, 2]
+    assert 10.0 < z[2] < z[1] < z[0] < 10.0 + 3.0 * a.texel[y1, 60]
+
+
+# -- paint preview: a layer covering 2 % drew the whole model in the fill's black ----------------
+def test_paint_preview_shows_fill_only_where_painted(tmp_path, monkeypatch):
+    import tempfile
+
+    from substance_painter_mcp.surface import render as R
+    from substance_painter_mcp.surface.service import Session
+
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    mesh, _ = _quads(tmp_path)
+    s = Session()
+    s.load(str(tmp_path / "q.obj"), {"M": 256})
+    res = s.compile({"layers": [{"name": "spot", "fill": {"basecolor": "#000000"},
+                                 "mask": {"box": {"lo": [-6, -1, 4], "hi": [-4, 1, 6]}}}]}, str(tmp_path / "o"))
+    assert 0.0 < res["layers"][0]["coverage"]["M"] < 0.05
+    s.view("top", "painted", labels=False, grid=False, px=300)
+    cam, gb = s.views["s1"]
+    image = R.shade(s.mesh, gb, s.preview, mode="texture", outlines=False)
+    painted = image[gb.mask].astype(int)
+    clay = R.shade(s.mesh, gb, None, mode="clay", outlines=False)[gb.mask].astype(int)
+    assert (np.abs(painted - clay).max(1) <= 2).mean() > 0.9     # was 0: all drawn in the fill colour
+    # the painted square itself shows the fill (black), over about its share of the model
+    x, y, _ = cam.project(np.array([-5.0, 0, 5]))
+    assert image[int(y), int(x)].max() < 20
+    assert 0.01 < (painted.max(1) < 20).mean() < 0.05
+
+
+# -- view names: painter_capture_views "right" looked along -X, painter_surface_view "right" +X ---
+@pytest.mark.parametrize("parts", [("A", "B"), ("Wing Left", "Wing Right"), ("Wing Right", "Wing Left")])
+def test_surface_and_capture_views_agree_for_every_shared_name(tmp_path, parts):
+    import fake_painter
+
+    from substance_painter_mcp.surface import render as R
+
+    fake_painter.install()
+    from substance_painter_mcp_bridge import views as BV
+
+    # part names that suggest a side must not turn the axis views around
+    path = tmp_path / "q.obj"
+    _quads(tmp_path)
+    obj = path.read_text().replace("g Left", f"g {parts[0]}").replace("g Right", f"g {parts[1]}")
+    path.write_text(obj)
+    mesh = load_obj(str(path))
+    shared = sorted(set(BV.NAMED) & set(R.Camera.PRESETS))
+    assert set(shared) == {"front", "back", "left", "right", "top", "bottom"}
+    for name in shared:
+        cam = R.Camera.preset(mesh, name, px=200)
+        _, _, right, up, fwd = BV.view_basis(BV.NAMED[name])
+        assert np.allclose(cam.forward, fwd, atol=1e-6), name
+        assert np.allclose(cam.right, right, atol=1e-6), name
+        assert np.allclose(cam.up, up, atol=1e-6), name
+    # Painter's convention: a right view has the camera on +X, looking along -X
+    assert np.allclose(R.Camera.preset(mesh, "right").forward, [-1, 0, 0])
+    # every named capture view is upright (the back views were upside down)
+    for name, d in BV.NAMED.items():
+        if abs(d[0]) + abs(d[2]) > 0:
+            assert BV.view_basis(d)[3][1] > 0, name

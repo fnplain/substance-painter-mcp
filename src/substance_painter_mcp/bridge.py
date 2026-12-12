@@ -181,6 +181,17 @@ class PainterBridge:
         with self._lock:
             try:
                 return self._call_locked(op, params or {}, timeout)
+            except TimeoutError as exc:
+                # Painter has the request and may still be running it: sending it again would
+                # run it twice (two layers, a wear replacing the first copy, ...). Drop the
+                # connection, so its late answer is never read as the answer to a later call.
+                self._disconnect()
+                raise BridgeError(
+                    f"{op} did not answer within {timeout or self.timeout:g} s. It was not sent "
+                    "again: Painter may still be running it. Check painter_history or "
+                    "painter_layer_tree before repeating it.",
+                    kind="timeout",
+                ) from exc
             except (OSError, json.JSONDecodeError, EOFError):
                 # A stale socket survives a Painter plugin reload; retry once on
                 # a fresh connection before surfacing the failure.
@@ -213,6 +224,13 @@ class PainterBridge:
             raise EOFError("Bridge closed the connection")
 
         response = json.loads(line.decode("utf-8"))
+        if response.get("id") not in (None, request_id):
+            # an answer to an earlier request: the connection is out of step. Not re-sent (Painter
+            # has this request too); the connection is dropped so the next call starts clean.
+            self._disconnect()
+            raise BridgeError(f"The bridge answered request {response.get('id')} while {op} "
+                              f"(request {request_id}) was waiting; {op} may still run. Check "
+                              "painter_history before repeating it.", kind="out_of_step")
 
         if timeout is not None:
             self._sock.settimeout(self.timeout)

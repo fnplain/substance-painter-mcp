@@ -81,7 +81,11 @@ class MeshIndex:
         #: per-triangle material (= Painter texture set) name; UVs only mean
         #: something within one texture set, so UV lookups filter on it.
         self.materials = materials or [""] * len(tris)
+        #: the material names exactly as the OBJ wrote them (``usemtl``); ``materials`` may be
+        #: renamed to Painter's texture-set names by apply_material_map
+        self.obj_materials = list(self.materials)
         self.material_names = sorted(set(self.materials))
+        self.material_map: dict[str, str] = {}
         #: per-triangle OBJ group/object name (``g``/``o`` lines), "" if none
         self.groups = groups or [""] * len(tris)
         self.group_names = sorted(set(self.groups))
@@ -271,6 +275,20 @@ class MeshIndex:
     def _clamp_to_bbox(self, p: Vec3) -> Vec3:
         return tuple(min(max(p[k], self.bbox_min[k]), self.bbox_max[k]) for k in range(3))
 
+    def groups_by_material(self) -> dict[str, set[str]]:
+        """OBJ material -> the OBJ groups (mesh names) that have faces in it."""
+        out: dict[str, set[str]] = defaultdict(set)
+        for m, g in zip(self.obj_materials, self.groups):
+            out[m].add(g)
+        return dict(out)
+
+    def apply_material_map(self, mapping: dict[str, str]) -> None:
+        """Rename per-triangle materials from the OBJ's names to Painter's texture-set names
+        (see material_map). Always starts from the OBJ names, so a new map replaces the old."""
+        self.material_map = dict(mapping)
+        self.materials = [mapping.get(m, m) for m in self.obj_materials]
+        self.material_names = sorted(set(self.materials))
+
     def summary(self) -> dict:
         return {
             "triangles": len(self.tris),
@@ -280,6 +298,56 @@ class MeshIndex:
             "bbox_min": list(self.bbox_min),
             "bbox_max": list(self.bbox_max),
         }
+
+
+def _norm_name(name: str) -> str:
+    """Mesh names as exporters mangle them: case, spaces, dots and dashes become one form."""
+    return "".join(ch if ch.isalnum() else "_" for ch in str(name).strip().lower()).strip("_")
+
+
+def material_map(groups_by_material: dict[str, set[str]] | dict[str, list[str]],
+                 texture_sets: dict[str, list[str]]) -> tuple[dict[str, str], dict[str, str]]:
+    """Which Painter texture set each OBJ material is.
+
+    Painter's mesh export writes ``usemtl <material>`` with the material name the mesh was
+    imported with (often "DefaultMaterial"), not the texture set's current name: a set renamed
+    after import keeps the old material in the OBJ. So materials are matched by what they hold:
+    the texture set whose meshes (``TextureSet.all_mesh_names``) the material's OBJ groups are.
+
+    Order of evidence: most shared meshes (exact names, then names compared case- and
+    punctuation-blind); the same name; and when exactly one material and one texture set are
+    left over, those two. Returns ({obj material: texture set}, {obj material: why unmapped}).
+    """
+    sets = {str(k): list(v or ()) for k, v in texture_sets.items()}
+    mats = {str(k): set(v or ()) for k, v in groups_by_material.items()}
+    out: dict[str, str] = {}
+    for m, groups in mats.items():
+        best, tie = None, False
+        for key in (lambda n: n, _norm_name):
+            mine = {key(g) for g in groups if g}
+            scores = {t: len(mine & {key(n) for n in names}) for t, names in sets.items()}
+            top = max(scores.values(), default=0)
+            if top:
+                winners = [t for t, n in scores.items() if n == top]
+                best, tie = (winners[0], False) if len(winners) == 1 else (None, True)
+                break
+        if best is None and m in sets:
+            best = m
+        if best is not None:
+            out[m] = best
+        elif tie:
+            out[m] = None  # type: ignore[assignment]  # resolved below if possible
+    unmapped = {m: "" for m in mats if out.get(m) is None}
+    for m in unmapped:
+        out.pop(m, None)
+    left_sets = [t for t in sets if t not in out.values()]
+    if len(unmapped) == 1 and len(left_sets) == 1:
+        out[next(iter(unmapped))] = left_sets[0]
+        unmapped = {}
+    for m in unmapped:
+        unmapped[m] = (f"no texture set holds the meshes of OBJ material {m!r} and none is named "
+                       f"so (texture sets: {sorted(sets)})")
+    return out, unmapped
 
 
 def _obj_index(tok: str, count: int) -> int:

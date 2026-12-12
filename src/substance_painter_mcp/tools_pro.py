@@ -9,7 +9,7 @@ import time
 from typing import Any
 
 from .bridge import BridgeError
-from .server import _bridge, _call, _call_raw, _json_arg, _surface, mcp
+from .server import _bridge, _call, _call_raw, _json_arg, _json_or_word, _surface, mcp
 
 
 def _err(exc: Exception) -> str:
@@ -82,11 +82,14 @@ def painter_set_fill(uid: int, channels_json: str | dict[str, Any] | None = None
         _put(params, "parameters", parameters_json, True)
         if value_json is not None:
             params["value"] = value_json if isinstance(value_json, (int, float, dict)) else _json_arg(value_json, "value")
-        _put(params, "projection", projection_json, True)
+        if projection_json is not None:
+            params["projection"] = _json_or_word(projection_json, "projection")
         if symmetry_json is not None:
             params["symmetry"] = symmetry_json if isinstance(symmetry_json, (bool, dict)) else \
                 _json_arg(symmetry_json, "symmetry")
-        _put(params, "active_channels", active_channels_json, True)
+        if active_channels_json is not None:
+            params["active_channels"] = _json_or_word(active_channels_json, "active_channels",
+                                                      ("keep", "all", "*"))
         _put(params, "inputs", inputs_json, True)
         _put(params, "preset", preset)
     except ValueError as exc:
@@ -154,7 +157,8 @@ def painter_add_effect(kind: str, uid: int | None = None, stack: str = "mask",
         _put(params, "channel", channel)
         _put(params, "fill", fill_json, True)
         _put(params, "inputs", inputs_json, True)
-        _put(params, "active_channels", active_channels_json, True)
+        if active_channels_json is not None:
+            params["active_channels"] = _json_or_word(active_channels_json, "active_channels", ("all", "*"))
     except ValueError as exc:
         return _err(exc)
     return _call("effects.insert", params)
@@ -217,13 +221,18 @@ def painter_stack_recipe(action: str = "capture", uids_json: str | list[int] | N
                          texture_set: str | None = None, recipe_json: str | list[Any] | dict | None = None,
                          texture_sets_json: str | list[str] | None = None, above: int | None = None,
                          below: int | None = None, inside: int | None = None,
-                         name: str | None = None) -> str:
+                         name: str | None = None, detail: str = "full") -> str:
     """A layer stack as an editable JSON RECIPE, and back.
 
     action "capture": layers (uids_json) or a whole texture set's stack as JSON: fills with
       colours / resources / parameters / projection, generators and filters with every
       parameter, levels, compare and colour-selection masks, anchors, masks, geometry
       masks, groups. Read it to understand a look; edit values; apply it elsewhere.
+      detail: "full" (default); "compact" (same content, much smaller: numbers at Painter's
+      float32 precision, parameters every use of a substance shares stored once under
+      "shared", no indentation; apply the whole result, "shared" included); "summary"
+      (structure, resources and parameter counts only, to read a big smart material; cannot
+      be applied).
     action "apply": re-create recipe_json (one undo step) on texture_sets_json (names or
       "*" = every texture set: the same look everywhere), or above / below / inside a node.
       recipe_json may also be the name of a saved recipe.
@@ -231,7 +240,8 @@ def painter_stack_recipe(action: str = "capture", uids_json: str | list[int] | N
       recipe library (~/.substance_painter_mcp/recipes, or $PAINTER_MCP_RECIPES): a look
       library that outlives projects. "list": the saved recipes. "delete": remove ``name``.
       Recipes also work across projects. Paint strokes cannot be read by Painter's API, so
-      paint layers come back empty (reported in warnings).
+      paint layers and paint effects come back empty, and a mask painted on directly comes back
+      as its plain background; each is named in warnings ("mask of 'X' has paint strokes...").
     """
     try:
         if action == "list":
@@ -266,6 +276,12 @@ def painter_stack_recipe(action: str = "capture", uids_json: str | list[int] | N
                 params["uids"] = uids if isinstance(uids, list) else [uids]
             elif texture_set:
                 params["texture_set"] = texture_set
+            if detail and detail != "full":
+                params["detail"] = detail
+                got, err = _call_raw("stack.capture", params, timeout=120)
+                if got is None:
+                    return err
+                return json.dumps(got, separators=(",", ":"), default=str)
             return _call("stack.capture", params, timeout=120)
         if action == "apply":
             if isinstance(recipe_json, str) and not recipe_json.lstrip().startswith(("[", "{")):
@@ -656,7 +672,9 @@ def painter_add_wear(kind: str, parts: str | list[str] | None = None,
                      opacity: float | None = None, name: str | None = None, group: str | None = "Wear",
                      smart_mask: str | None = None, options_json: str | dict[str, Any] | None = None) -> str:
     """ADD WEAR as an editable layer (one per texture set, one undo step) whose mask is
-    Painter's own generators, so every control stays a slider. Re-sending a name replaces it.
+    Painter's own generators, so every control stays a slider. Re-sending a name replaces the
+    wear layer of that name in the same group (only a fill layer with a mask; a group or other
+    layer sharing the name is kept and reported); "replaced" lists what was removed.
 
     kind: edge_wear (chipped paint, bare metal), edge_scuff (edges polished, roughness only),
       edge_primer (chipped to primer), dirt (crevices), grime (dark cavities), dust (up-facing),

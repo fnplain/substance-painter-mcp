@@ -7,6 +7,7 @@ holding a Python object.
 
 from __future__ import annotations
 
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -24,7 +25,7 @@ import substance_painter.textureset as textureset
 import substance_painter.ui as spui
 
 from . import marshal
-from . import exportcfg, projectsettings, review, scope
+from . import exportcfg, projectsettings, review, scope, stackwatch  # noqa: F401  (stackwatch: installs the watch)
 from .registry import OpError, dispatch, op, op_names, require
 
 # ---------------------------------------------------------------------------
@@ -870,7 +871,7 @@ def layers_delete(params: dict[str, Any]) -> dict[str, Any]:
     for uid in uids:
         node = _node(uid)
         name = str(_try(node.get_name))
-        layerstack.delete_node(node)
+        stackwatch.delete(node)
         deleted.append({"uid": int(uid), "name": name})
     return {"deleted": deleted}
 
@@ -963,14 +964,28 @@ def _tunable_source(node: Any) -> Any:
     return source
 
 
+_last_import_ms = 0
+
+
+def import_name(file_path: str, name: str | None = None, keep_name: bool = False) -> str | None:
+    """Resource name for an import. Re-importing under a name the project already holds
+    leaves layers that use it on a spinner (P10), so every import gets a fresh name: the
+    given name, else the file's name without extension (what Painter would pick), plus a
+    millisecond suffix, never the same twice. The suffix is always added: Painter offers no
+    dependable way to ask whether a project already embeds a resource of that name.
+    ``keep_name``: the given name as is (no name: Painter derives one from the file)."""
+    global _last_import_ms
+    if keep_name:
+        return name or None
+    base = name or re.split(r"[\\/]", str(file_path))[-1].rsplit(".", 1)[0] or "resource"
+    _last_import_ms = max(int(time.time() * 1000), _last_import_ms + 1)
+    return f"{base}_{_last_import_ms}"
+
+
 def _fresh_name(params: dict[str, Any]) -> str | None:
-    """Resource name for an import. Re-importing under a name the project already holds left
-    the new layer on a spinner (P10), so a given name gets a millisecond suffix unless
-    ``keep_name`` is true. No name: Painter derives one from the file."""
-    name = params.get("name")
-    if not name or params.get("keep_name"):
-        return name
-    return f"{name}_{int(time.time() * 1000)}"
+    return import_name(
+        params.get("file_path") or "", params.get("name"), bool(params.get("keep_name"))
+    )
 
 
 @op("resource.import")
@@ -1194,7 +1209,7 @@ def _texture_set_info(names: list[str] | None = None) -> dict[str, dict[str, Any
     because one unresolvable map fails the whole export."""
     out: dict[str, dict[str, Any]] = {}
     for ts in textureset.all_texture_sets():
-        name = str(_try(ts.name) or ts)
+        name = str(_try(lambda ts=ts: _tsname(ts)) or ts)
         if names and name not in names:
             continue
         channels: list[str] = []
@@ -1306,7 +1321,7 @@ def _all_trees() -> dict[str, list[dict[str, Any]]]:
     """Deep layer trees of every stack, keyed "texture set" (or "texture set/stack")."""
     out: dict[str, list[dict[str, Any]]] = {}
     for ts in textureset.all_texture_sets():
-        name = str(_try(ts.name) or ts)
+        name = str(_try(lambda ts=ts: _tsname(ts)) or ts)
         stacks = _try(ts.all_stacks) or []
         for st in stacks:
             key = name if len(stacks) == 1 else f"{name}/{_try(st.name) or len(out)}"
@@ -1314,13 +1329,22 @@ def _all_trees() -> dict[str, list[dict[str, Any]]]:
     return out
 
 
-def _undo_to(index: int) -> bool:
-    """Undo until Painter's history cursor is back at ``index``. False if history is unreachable."""
-    stack = _undo_stack()
+def _undo_to(index: int, stack: Any = None, own: Any = None) -> bool:
+    """Undo until Painter's history cursor is back at ``index``. False if history is unreachable.
+
+    ``stack``: the QUndoStack ``index`` was read from (looking it up again could find another
+    view's stack). ``own``: names of the history entries the caller made; an entry whose text
+    is none of them is never undone (it is someone else's edit: undoing it, then making any
+    new edit, would silently drop it from the history), and False is returned."""
+    stack = stack if stack is not None else _undo_stack()
     if stack is None or index is None:
         return False
     guard = 0
     while stack.index() > index and stack.canUndo() and guard < 200:
+        if own is not None:
+            text = str(stack.undoText() or "")
+            if not any(name and name in text for name in own):
+                return False
         stack.undo()
         guard += 1
     return stack.index() <= index
@@ -1377,11 +1401,20 @@ def bridge_batch(params: dict[str, Any]) -> dict[str, Any]:
     if failure:
         out.update(failure)
     if dry or (failure and rollback and results):
-        undone = _undo_to(start)
+        # only this batch's own entry is undone: when it ran as one step, an entry with any
+        # other name is someone else's edit, never undone here
+        own = {str(params.get("name", "Claude: batch"))} if one else None
+        undone = _undo_to(start, hist, own)
         out["dry_run" if dry else "rolled_back"] = undone
         if not undone:
-            out["hint"] = ("could not undo automatically (history not reachable): the calls that ran are "
-                           "still applied; undo in Painter")
+            newest = str(_try(hist.undoText) or "") if hist is not None else ""
+            if hist is not None and own is not None and newest and not any(n in newest for n in own):
+                out["hint"] = (f"not undone: the newest history entry {newest!r} is not this batch's, so "
+                               "undoing would have reverted another edit; the calls that ran are still "
+                               "applied. Check painter_history and undo by hand")
+            else:
+                out["hint"] = ("could not undo automatically (history not reachable): the calls that ran are "
+                               "still applied; undo in Painter")
         elif dry:
             out["hint"] = "nothing was kept: uids of nodes created in a dry run are no longer valid"
     elif failure and results:
@@ -1414,7 +1447,7 @@ def baking_preflight(params: dict[str, Any]) -> dict[str, Any]:
     info = _texture_set_info([params["texture_set"]] if params.get("texture_set") else None)
     reports = []
     for ts in textureset.all_texture_sets():
-        name = str(_try(ts.name) or ts)
+        name = str(_try(lambda ts=ts: _tsname(ts)) or ts)
         if name not in info:
             continue
         bake_params = baking.BakingParameters.from_texture_set(ts)
@@ -1441,7 +1474,7 @@ def textureset_list(params: dict[str, Any]) -> dict[str, Any]:
     info = _texture_set_info()
     out = []
     for ts in textureset.all_texture_sets():
-        name = str(_try(ts.name) or ts)
+        name = str(_try(lambda ts=ts: _tsname(ts)) or ts)
         res = _try(ts.get_resolution)
         stacks = _try(ts.all_stacks) or []
         out.append({"name": name,
@@ -1804,11 +1837,25 @@ def _python_exec_restricted(code: str, timeout: Any) -> dict[str, Any]:
             "mode": "restricted"}
 
 
+def prop_or_method(obj: Any, attr: str, default: Any = None) -> Any:
+    """Read a member that is a property on this Painter and a method on older ones.
+
+    Painter 11.0 (Python API 0.3.4) made ``TextureSet.name`` / ``description`` (and
+    ``UVTile``'s) properties and deprecated the methods. For old scripts the string the
+    property returns can also be called, and each call writes "[Python] This method is
+    deprecated, use the property with the same name instead." to Painter's log and status
+    bar. So a string is used as is, never called; only anything else that is callable (the
+    method of an older Painter) is called. Never ``str()`` a bound method: that gave
+    "<bound method ...>" (P3)."""
+    v = getattr(obj, attr, default)
+    if isinstance(v, str):
+        return str.__str__(v)  # a plain str, even from a callable str subclass
+    return v() if callable(v) else v
+
+
 def _tsname(ts) -> str:
-    """A texture set's name. TextureSet.name is a method in Painter 12 (str() of it gave
-    "<bound method ...>", which then failed when passed back as a texture set)."""
-    n = getattr(ts, "name", "")
-    return str(n() if callable(n) else n)
+    """A texture set's name (property on Painter 11+, method before): see prop_or_method."""
+    return str(prop_or_method(ts, "name", ""))
 
 
 def _try(getter: Any) -> Any:
@@ -2023,7 +2070,7 @@ def surface_scene(params: dict[str, Any]) -> dict[str, Any]:
 
     bb = project.get_scene_bounding_box()
     out = {"center": list(bb.center), "radius": bb.radius,
-           "meshes": {s.name(): list(s.all_mesh_names()) for s in ts.all_texture_sets()}}
+           "meshes": {_tsname(s): list(s.all_mesh_names()) for s in ts.all_texture_sets()}}
     # BoundingBox has dimensions, center and radius (no minimum / maximum on 12.2)
     dims = _try(lambda: list(bb.dimensions))
     if dims is not None:
