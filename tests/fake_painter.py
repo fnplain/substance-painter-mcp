@@ -695,7 +695,9 @@ def build() -> dict[str, types.ModuleType]:
                 raise ValueError("mask exists")
             self.mask, self.mask_bg = [], bg
 
-        def remove_mask(self):
+        def remove_mask(self):  # live: "Remove this node mask, including all its effects"
+            for e in self.mask or []:
+                STATE["nodes"].pop(e._uid, None)
             self.mask = None
 
         def get_mask_background(self):

@@ -159,7 +159,8 @@ def test_edge_wear_on_one_part_sets_real_sliders(P):
 def test_resend_replaces_instead_of_stacking(P):
     run(P, "dirt", amount=0.4)
     out = run(P, "dirt", amount=0.8)
-    assert out["layers"][0]["replaced"] == 1
+    first = out["layers"][0]["replaced"]
+    assert [(r["name"], r["type"]) for r in first] == [("Dirt", "FillLayer")] and first[0]["nodes"] > 1
     group = P.node(out["layers"][0]["uid"]).get_parent()
     assert [n.get_name() for n in group.sub_layers()] == ["Dirt"]
     assert params_of(P, out["layers"][0]["mask_effects"][0]["uid"])["dirt_level"] == 0.8

@@ -660,7 +660,9 @@ def painter_add_wear(kind: str, parts: str | list[str] | None = None,
                      opacity: float | None = None, name: str | None = None, group: str | None = "Wear",
                      smart_mask: str | None = None, options_json: str | dict[str, Any] | None = None) -> str:
     """ADD WEAR as an editable layer (one per texture set, one undo step) whose mask is
-    Painter's own generators, so every control stays a slider. Re-sending a name replaces it.
+    Painter's own generators, so every control stays a slider. Re-sending a name replaces the
+    wear layer of that name in the same group (only a fill layer with a mask; a group or other
+    layer sharing the name is kept and reported); "replaced" lists what was removed.
 
     kind: edge_wear (chipped paint, bare metal), edge_scuff (edges polished, roughness only),
       edge_primer (chipped to primer), dirt (crevices), grime (dark cavities), dust (up-facing),

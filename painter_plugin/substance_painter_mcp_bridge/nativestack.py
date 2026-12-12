@@ -17,7 +17,7 @@ import substance_painter.layerstack as ls
 import substance_painter.resource as rs
 import substance_painter.textureset as ts
 
-from . import panels, scope
+from . import panels, scope, stackwatch
 
 
 def _res(kind: str, name: str):
@@ -82,7 +82,7 @@ def build(params: dict[str, Any]) -> dict[str, Any]:
                 g = _group(stack, group_name)
                 for old in _children(g):
                     if old.get_name() == L["name"]:
-                        ls.delete_node(old)
+                        stackwatch.delete(old)
                 pos = ls.InsertPosition.inside_node(g, ls.NodeStack.Substack)
                 if L.get("material"):
                     node = ls.insert_smart_material(pos, _res("smartmaterial", L["material"]))

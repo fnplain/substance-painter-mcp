@@ -25,7 +25,7 @@ import substance_painter.textureset as textureset
 import substance_painter.ui as spui
 
 from . import marshal
-from . import exportcfg, projectsettings, review, scope
+from . import exportcfg, projectsettings, review, scope, stackwatch  # noqa: F401  (stackwatch: installs the watch)
 from .registry import OpError, dispatch, op, op_names, require
 
 # ---------------------------------------------------------------------------
@@ -871,7 +871,7 @@ def layers_delete(params: dict[str, Any]) -> dict[str, Any]:
     for uid in uids:
         node = _node(uid)
         name = str(_try(node.get_name))
-        layerstack.delete_node(node)
+        stackwatch.delete(node)
         deleted.append({"uid": int(uid), "name": name})
     return {"deleted": deleted}
 
@@ -1329,13 +1329,22 @@ def _all_trees() -> dict[str, list[dict[str, Any]]]:
     return out
 
 
-def _undo_to(index: int) -> bool:
-    """Undo until Painter's history cursor is back at ``index``. False if history is unreachable."""
-    stack = _undo_stack()
+def _undo_to(index: int, stack: Any = None, own: Any = None) -> bool:
+    """Undo until Painter's history cursor is back at ``index``. False if history is unreachable.
+
+    ``stack``: the QUndoStack ``index`` was read from (looking it up again could find another
+    view's stack). ``own``: names of the history entries the caller made; an entry whose text
+    is none of them is never undone (it is someone else's edit: undoing it, then making any
+    new edit, would silently drop it from the history), and False is returned."""
+    stack = stack if stack is not None else _undo_stack()
     if stack is None or index is None:
         return False
     guard = 0
     while stack.index() > index and stack.canUndo() and guard < 200:
+        if own is not None:
+            text = str(stack.undoText() or "")
+            if not any(name and name in text for name in own):
+                return False
         stack.undo()
         guard += 1
     return stack.index() <= index
@@ -1392,11 +1401,20 @@ def bridge_batch(params: dict[str, Any]) -> dict[str, Any]:
     if failure:
         out.update(failure)
     if dry or (failure and rollback and results):
-        undone = _undo_to(start)
+        # only this batch's own entry is undone: when it ran as one step, an entry with any
+        # other name is someone else's edit, never undone here
+        own = {str(params.get("name", "Claude: batch"))} if one else None
+        undone = _undo_to(start, hist, own)
         out["dry_run" if dry else "rolled_back"] = undone
         if not undone:
-            out["hint"] = ("could not undo automatically (history not reachable): the calls that ran are "
-                           "still applied; undo in Painter")
+            newest = str(_try(hist.undoText) or "") if hist is not None else ""
+            if hist is not None and own is not None and newest and not any(n in newest for n in own):
+                out["hint"] = (f"not undone: the newest history entry {newest!r} is not this batch's, so "
+                               "undoing would have reverted another edit; the calls that ran are still "
+                               "applied. Check painter_history and undo by hand")
+            else:
+                out["hint"] = ("could not undo automatically (history not reachable): the calls that ran are "
+                               "still applied; undo in Painter")
         elif dry:
             out["hint"] = "nothing was kept: uids of nodes created in a dry run are no longer valid"
     elif failure and results:

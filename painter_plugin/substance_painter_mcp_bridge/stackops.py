@@ -27,7 +27,7 @@ import substance_painter.layerstack as layerstack
 import substance_painter.resource as resource
 import substance_painter.textureset as textureset
 
-from . import marshal, scope
+from . import marshal, scope, stackwatch
 from .ops import (
     _enum_member,
     _node,
@@ -602,6 +602,8 @@ def _edit_mask(node: Any, action: Any) -> Any:
             node.add_mask(bg)
     elif a == "remove":
         if has:
+            for eff in _try(node.mask_effects) or []:
+                stackwatch.expect(eff)  # removing a mask removes its effects: on purpose
             node.remove_mask()
     elif a in ("enable", "disable"):
         if not has:
@@ -2157,7 +2159,7 @@ def relocate(uids: list[int], where: Any, keep: bool) -> list[dict[str, Any]]:
                         _repoint(refs, _node(res["created"][0]), warnings)
                     except ValueError as exc:
                         for made in res["created"]:
-                            layerstack.delete_node(_node(made))
+                            stackwatch.delete(_node(made))
                         raise OpError(
                             f"Not moved: layers that read anchor points inside {_try(node.get_name)!r} "
                             "would end up below it, and Painter only reads anchors from layers "
@@ -2165,7 +2167,7 @@ def relocate(uids: list[int], where: Any, keep: bool) -> list[dict[str, Any]]:
                             "instead.",
                             kind="anchor_order",
                         ) from exc
-                layerstack.delete_node(node)
+                stackwatch.delete(node)
             out.append(
                 {
                     "new_uid": res["created"][0] if res["created"] else None,
