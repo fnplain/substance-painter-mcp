@@ -1883,6 +1883,8 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
       {"disc": {"center", "radius", "normal"}}   (roundels, single rivets, bolt heads)
       {"text": {"text", "center", "right", "up", "height", "font"}}  (serials, stencils)
       {"decal": {"image": path, "center", "right", "up", "size": [w, h], "max_angle": 70}}
+          (paints the image's alpha if it has transparency, else its brightness: white paints;
+           projects along -(right x up) onto surfaces facing it)
       {"reference": {"ref_id": "r1", "mode": "color|dark_lines|luma", "color": "#rrggbb", "tol": 0.15}}
           (values taken from a reference picture registered with painter_surface_reference)
       Wear and grime (seam-free; painter_surface_build turns them into Painter's own generators):

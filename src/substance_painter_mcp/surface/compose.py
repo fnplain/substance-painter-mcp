@@ -30,6 +30,8 @@ Mask operators (each value is the argument):
   {"band": {"chains": ..., "radius": 4, "power": 1}}      soft falloff around curves
   {"edges": {"kind": "convex|concave|any", "min_angle": 40, "radius": 2, "power": 1.5, "parts": [..]}}
   {"decal": {"image": path, "center": [..], "right": [..], "up": [..], "size": [w,h], "max_angle": 70}}
+                                   paints the image's alpha if it has transparency, else its
+                                   brightness (white paints); see fields.decal_coverage
   {"disc": {"center": [..], "radius": r, "normal": [..] optional, "max_angle": 60}}  (roundels, rivets)
   {"text": {"text": "XZ123", "center":.., "right":.., "up":.., "height": 20, "font": null}}
   {"rivets": {"chains": .., "pitch": 4, "offset": 1.2, "radius": 0.25, "sides": "both"}}  rows beside seams
@@ -562,9 +564,14 @@ class Compiler:
         for k in ("chains", "image"):
             p = a.get(k) if isinstance(a, dict) else None
             if isinstance(p, str):
-                p = p if os.path.isabs(p) else os.path.join(self.base_dir, p)
-                out.append(os.path.getmtime(p) if os.path.exists(p) else 0)
+                p = self._path(p)
+                # size as well as time: a re-save inside the file system's time resolution
+                # (or a copy that keeps the old time) must not serve the previous mask
+                out.append((os.path.getmtime(p), os.path.getsize(p)) if os.path.exists(p) else 0)
         return tuple(out)
+
+    def _path(self, p: str) -> str:
+        return p if os.path.isabs(p) else os.path.join(self.base_dir, p)
 
     def _tree_stamp(self, expr):
         """File stamps of every term in a mask expression (chains files, decal images, refs)."""
@@ -648,8 +655,8 @@ class Compiler:
         if op == "decal":
             from PIL import Image
 
-            p = a["image"] if os.path.isabs(a["image"]) else os.path.join(self.base_dir, a["image"])
-            img = np.asarray(Image.open(p).convert("LA"), np.float32) / 255.0
+            with Image.open(self._path(a["image"])) as im:
+                img, _rule = F.decal_coverage(im)
             cov, _ = F.decal_v(at, dom, img, a["center"], a["right"], a["up"], a["size"],
                                float(a.get("max_angle", 70)))
             return cov
@@ -662,6 +669,45 @@ class Compiler:
         if op == "project":
             return self._project(a, at, dom)
         raise DocError(f"unknown mask operator '{op}'")
+
+    def _why_empty(self, name, expr, atlases) -> list[str]:
+        """Plain-words reasons a layer painted nothing, so an empty layer is never silent."""
+        from PIL import Image
+
+        out = []
+        for a in _terms(expr, "decal"):
+            what = f"'{name}': decal {os.path.basename(str(a.get('image')))}"
+            try:
+                with Image.open(self._path(a["image"])) as im:
+                    img, rule = F.decal_coverage(im)
+            except Exception as exc:  # noqa: BLE001 - reported, the layer is empty anyway
+                out.append(f"{what} could not be read: {exc}")
+                continue
+            if img.max(initial=0) <= 0:
+                out.append(f"{what} has nothing to paint: " + (
+                    "its alpha is 0 everywhere" if rule == "alpha" else
+                    "it is black everywhere (images without transparency paint their brightness: white paints, "
+                    "black does not)"))
+                continue
+            args = (a["center"], a["right"], a["up"], a["size"], float(a.get("max_angle", 70)))
+            reach = sum(float(F.decal_v(at, at.ALL, np.ones((2, 2), np.float32), *args)[0].sum()) for at in atlases)
+            if reach <= 0:
+                r, u = np.asarray(a["right"], float), np.asarray(a["up"], float)
+                f = np.cross(r, u)
+                f /= max(np.linalg.norm(f), 1e-12)
+                out.append(f"{what} lands on no surface: nothing inside its {a['size']} rectangle at {a['center']} "
+                           f"faces the projector (it looks along {np.round(-f, 3).tolist()}, -(right x up), and "
+                           f"takes surfaces within {args[-1]:g} degrees of facing it). Check center, right, up and "
+                           f"size against painter_surface_pick.")
+            elif sum(float(F.decal_v(at, at.ALL, img, *args)[0].sum()) for at in atlases) <= 0:
+                out.append(f"{what} reaches the surface, but the part of the image that paints ({rule}) "
+                           f"falls outside it: move or resize the decal")
+            else:
+                out.append(f"{what} paints on its own ({rule} of the image); the rest of the mask removes it")
+        if not out:
+            out.append(f"'{name}' paints nothing on any texture set (coverage 0): check the mask's coordinates "
+                       f"and part names")
+        return out
 
     def _project(self, a, at, dom):
         """A registered reference image, seen through its view, on the texels that view sees.
@@ -791,12 +837,28 @@ class Compiler:
                     continue
                 entry["masks"][ts_name] = path
                 entry["coverage"][ts_name] = round(cov, 5)
+            if not entry["masks"] and jobs and not layer.get("keep_empty"):
+                entry["warnings"] = self._why_empty(entry["name"], layer.get("mask", "all"),
+                                                    [at for _, at in jobs])
         out = {"layers": res}
         if self.linework:
             out["linework"] = self.linework
         if self.adjusted:
             out["adjusted"] = self.adjusted
         return out
+
+
+def _terms(expr, op):
+    """Arguments of every ``op`` term in a mask expression."""
+    if isinstance(expr, dict):
+        for k, v in expr.items():
+            if k == op and isinstance(v, dict):
+                yield v
+            else:
+                yield from _terms(v, op)
+    elif isinstance(expr, list):
+        for v in expr:
+            yield from _terms(v, op)
 
 
 def _jsonable(o):

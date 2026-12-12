@@ -444,3 +444,83 @@ def test_capture_guards_minimised_stub_and_gives_focus_back():
     assert "IsIconic" in body                  # live: a minimised window rendered a 160x28 stub
     beh = src[src.index("def behind"):]
     assert "SetForegroundWindow" in beh and "GetForegroundWindow" in beh
+
+
+# -- decals: an image without alpha painted its whole rectangle; an empty decal was silent -------
+def _decal_images(tmp_path, arr, tag):
+    """The same picture (white = paint) saved in every Pillow mode a decal may come in."""
+    from PIL import Image
+
+    white = np.full_like(arr, 255)
+    ims = {"L": Image.fromarray(arr), "LA": Image.fromarray(np.dstack([white, arr]), "LA"),
+           "RGB": Image.fromarray(np.dstack([arr] * 3)),
+           "RGBA": Image.fromarray(np.dstack([white] * 3 + [arr]), "RGBA"),
+           "P": Image.fromarray(arr).convert("P"),
+           "P+tRNS": Image.fromarray(np.dstack([white] * 3 + [arr]), "RGBA").quantize(4),
+           "I;16": Image.fromarray(arr.astype(np.uint16) * 257), "1": Image.fromarray(arr).convert("1")}
+    out = {}
+    for mode, im in ims.items():
+        p = tmp_path / f"{tag}_{mode.replace(';', '_').replace('+', '_')}.png"
+        im.save(p)
+        out[mode] = str(p)
+    return out
+
+
+def _decal(path, **kw):
+    return {"decal": {"image": path, "center": [-5, 0, 5], "right": [1, 0, 0], "up": [0, 0, -1], "size": [8, 8], **kw}}
+
+
+def test_decal_paints_its_image_in_every_pil_mode(tmp_path):
+    from PIL import Image
+
+    mesh, at = _quads(tmp_path)
+    square = np.zeros((64, 64), np.uint8)
+    square[16:48, 16:48] = 255                      # a quarter of the rectangle
+    bar = np.zeros((64, 64), np.uint8)
+    bar[:, :20] = 255                               # 20/64 of it
+    full = tmp_path / "full.png"
+    Image.fromarray(np.full((64, 64), 255, np.uint8)).save(full)
+
+    def cov(path, name):
+        return _compile(mesh, at, _decal(path), tmp_path, name)["layers"][0]["coverage"].get("M", 0.0)
+
+    rect = cov(str(full), "full")
+    assert rect > 0.2
+    sq, br = _decal_images(tmp_path, square, "sq"), _decal_images(tmp_path, bar, "bar")
+    for mode in sq:
+        assert Image.open(sq[mode]).mode in (mode.split("+")[0], "PA"), mode
+        assert abs(cov(sq[mode], "s" + mode) / rect - 0.25) < 0.03, mode
+        assert abs(cov(br[mode], "b" + mode) / rect - 20 / 64) < 0.03, mode
+    # an RGBA image whose alpha is opaque everywhere carries no shape there: its brightness paints
+    rgb_only = tmp_path / "opaque.png"
+    Image.fromarray(np.dstack([square] * 3 + [np.full_like(square, 255)]), "RGBA").save(rgb_only)
+    assert abs(cov(str(rgb_only), "opaque") / rect - 0.25) < 0.03
+
+
+def test_decal_that_paints_nothing_says_why(tmp_path):
+    from PIL import Image
+
+    from substance_painter_mcp.surface.service import warnings
+
+    mesh, at = _quads(tmp_path)
+    clear = tmp_path / "clear.png"
+    Image.fromarray(np.zeros((32, 32, 4), np.uint8), "RGBA").save(clear)
+    black = tmp_path / "black.png"
+    Image.fromarray(np.zeros((32, 32), np.uint8)).save(black)
+    white = tmp_path / "white.png"
+    Image.fromarray(np.full((32, 32), 255, np.uint8)).save(white)
+    doc = {"layers": [{"name": "clear", "mask": _decal(str(clear))},
+                      {"name": "black", "mask": _decal(str(black))},
+                      {"name": "away", "mask": _decal(str(white), center=[-5, 50, 5])},
+                      {"name": "cut", "mask": {"mul": [_decal(str(white)), {"parts": ["Right"]}]}},
+                      {"name": "box", "mask": {"box": {"lo": [50, 50, 50], "hi": [60, 60, 60]}}}]}
+    res = C.Compiler(mesh, at).compile(doc, str(tmp_path / "o"))
+    w = {L["name"]: " ".join(L.get("warnings", [])) for L in res["layers"]}
+    assert all(not L["coverage"] for L in res["layers"])
+    assert "alpha is 0 everywhere" in w["clear"]
+    assert "black everywhere" in w["black"]
+    assert "lands on no surface" in w["away"]
+    assert "rest of the mask removes it" in w["cut"]
+    assert "paints nothing" in w["box"]
+    session = types.SimpleNamespace(atlases=at)
+    assert len(warnings(session, res)) == 5

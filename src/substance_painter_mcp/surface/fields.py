@@ -426,6 +426,43 @@ def noise_v(at: Atlas, dom, scale: float = 20.0, octaves: int = 4, seed: int = 0
     return _chunked(lambda q: _noise_block(q, float(scale), int(octaves), int(seed)), len(p), p)
 
 
+_ALPHA_MODES = {"LA", "La", "RGBA", "RGBa", "PA"}
+
+
+def decal_coverage(im) -> tuple[np.ndarray, str]:
+    """How much a decal image paints at each pixel, 0..1, and the rule used ("alpha" or
+    "luminance"), for any Pillow mode:
+
+    * an image with transparency (LA, RGBA, PA, or a palette / grey / RGB image with a
+      transparent colour) paints its alpha, unless the alpha is opaque everywhere;
+    * every other image (L, RGB, P, 1, I;16, I, F, or one whose alpha is all opaque) paints
+      its luminance: white paints fully, black not at all. 16-bit images keep their range.
+
+    Converting everything to "LA" (the old rule) gave images without alpha an opaque alpha,
+    so a greyscale decal painted its whole rectangle whatever it showed."""
+    mode = im.mode
+    if mode in _ALPHA_MODES or "transparency" in im.info:
+        rgba = im if mode in ("LA", "RGBA") else im.convert("RGBA")
+        a = np.asarray(rgba.getchannel("A"), np.float32) / 255.0
+        if a.min(initial=1.0) < 1.0:
+            return a, "alpha"
+        im = rgba.convert("RGB") if mode != "LA" else im.convert("L")
+        mode = im.mode
+    if mode.startswith("I;16"):
+        return np.asarray(im, np.uint16).astype(np.float32) / 65535.0, "luminance"
+    if mode == "I":
+        a = np.asarray(im, np.float64)
+        return np.clip(a / (65535.0 if a.max(initial=0) > 255 else 255.0), 0, 1).astype(np.float32), "luminance"
+    if mode == "F":
+        a = np.asarray(im, np.float32)
+        return np.clip(a / 255.0 if a.max(initial=0) > 1.0 else a, 0, 1).astype(np.float32), "luminance"
+    try:
+        g = im.convert("L")
+    except ValueError:
+        g = im.convert("RGB").convert("L")
+    return np.asarray(g, np.float32) / 255.0, "luminance"
+
+
 def decal_v(at: Atlas, dom, image, center, right, up, size, max_angle: float = 70.0, two_sided: bool = False):
     """Planar box projector over dom. Returns (coverage, rgb or None) for dom."""
     dom = _dom(at, dom)
@@ -475,6 +512,7 @@ def decal_v(at: Atlas, dom, image, center, right, up, size, max_angle: float = 7
     smp = (img[y0, x0] * (1 - fx) * (1 - fy) + img[y0, x1] * fx * (1 - fy) +
            img[y1, x0] * (1 - fx) * fy + img[y1, x1] * fx * fy)
     pos = np.searchsorted(dom, sub) if dom is not at.ALL else sub
+    smp = np.clip(smp, 0.0, 1.0)            # the Lanczos prefilter rings below 0 and above 1
     if C in (2, 4):
         cov[pos] = smp[:, -1] * g
         if rgb_out is not None:

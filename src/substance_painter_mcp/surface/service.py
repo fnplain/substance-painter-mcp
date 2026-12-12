@@ -605,6 +605,7 @@ def warnings(session: Session, result: dict) -> list[str]:
     stacked UVs (they would show mirrored on every copy)."""
     out = []
     for L in result["layers"]:
+        out += L.get("warnings", [])          # layers that paint nothing, and why
         expr = L.get("_mask_expr", "all")
         for ts_name, path in (L.get("masks") or {}).items():
             at = session.atlases.get(ts_name)
@@ -717,6 +718,7 @@ def compile_native(session: Session, doc: dict, scene: dict, out_dir: str | None
             if plan.get("texture_sets"):
                 sub["texture_sets"] = plan["texture_sets"]
             r = comp.compile({"layers": [sub]}, out_dir)["layers"][0]
+            notes += [{"warning": w} for w in r.get("warnings", [])]
             for e in plan["effects"]:
                 if e["kind"] == "bitmap":
                     e["png"] = r["masks"]
