@@ -572,3 +572,29 @@ def test_gutter_texels_stay_next_to_their_island(tmp_path):
     y1 = int(np.floor((1 - 0.45) * 256 - 0.5))
     z = a.pos[y1 - 2:y1 + 1, 60, 2]
     assert 10.0 < z[2] < z[1] < z[0] < 10.0 + 3.0 * a.texel[y1, 60]
+
+
+# -- paint preview: a layer covering 2 % drew the whole model in the fill's black ----------------
+def test_paint_preview_shows_fill_only_where_painted(tmp_path, monkeypatch):
+    import tempfile
+
+    from substance_painter_mcp.surface import render as R
+    from substance_painter_mcp.surface.service import Session
+
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    mesh, _ = _quads(tmp_path)
+    s = Session()
+    s.load(str(tmp_path / "q.obj"), {"M": 256})
+    res = s.compile({"layers": [{"name": "spot", "fill": {"basecolor": "#000000"},
+                                 "mask": {"box": {"lo": [-6, -1, 4], "hi": [-4, 1, 6]}}}]}, str(tmp_path / "o"))
+    assert 0.0 < res["layers"][0]["coverage"]["M"] < 0.05
+    s.view("top", "painted", labels=False, grid=False, px=300)
+    cam, gb = s.views["s1"]
+    image = R.shade(s.mesh, gb, s.preview, mode="texture", outlines=False)
+    painted = image[gb.mask].astype(int)
+    clay = R.shade(s.mesh, gb, None, mode="clay", outlines=False)[gb.mask].astype(int)
+    assert (np.abs(painted - clay).max(1) <= 2).mean() > 0.9     # was 0: all drawn in the fill colour
+    # the painted square itself shows the fill (black), over about its share of the model
+    x, y, _ = cam.project(np.array([-5.0, 0, 5]))
+    assert image[int(y), int(x)].max() < 20
+    assert 0.01 < (painted.max(1) < 20).mean() < 0.05

@@ -410,7 +410,7 @@ def _outline(gb: GBuffer, crease_deg: float = 45.0):
     return f
 
 
-def _to_float_tex(t):
+def _to_float_tex(t, keep_alpha: bool = False):
     if isinstance(t, (str, os.PathLike)):
         t = np.asarray(Image.open(t))
     t = np.asarray(t)
@@ -419,7 +419,7 @@ def _to_float_tex(t):
     elif t.dtype == np.uint16:
         t = t.astype(np.float32) / 65535.0
     t = t.astype(np.float32)
-    if t.ndim == 3 and t.shape[2] == 4:
+    if t.ndim == 3 and t.shape[2] == 4 and not keep_alpha:
         t = t[..., :3]
     if t.ndim == 3 and t.shape[2] == 1:
         t = t[..., 0]
@@ -479,9 +479,12 @@ def shade(mesh: Mesh, gb: GBuffer, textures=None, mode: str = "clay", *,
     mode="clay"    lambert + rim on a uniform clay colour.
     mode="parts"   flat colour per part (``part_colors``) with the same lighting.
     mode="texture" ``textures`` = {material name: texture}; texture is an (h, w)
-                   mask, (h, w, 3) colour image, or a PNG path. Masks are drawn in
-                   ``mask_color`` (or {material: colour}) over clay; colour images
-                   replace the clay albedo. Sampling is trilinear-mipmapped;
+                   mask, (h, w, 3) colour image, (h, w, 4) array or a PNG path. Masks are
+                   drawn in ``mask_color`` (or {material: colour}) over clay; colour images
+                   replace the clay albedo. A 4-channel array is a layer preview
+                   (``compose.flatten(alpha=True)``: sRGB of the layers composited over
+                   black, plus coverage) and is drawn over clay by its coverage, so texels
+                   no layer covers stay clay. Sampling is trilinear-mipmapped;
                    ``crisp=True`` sharpens magnified masks to a 1-px edge.
     """
     H, W = gb.tri.shape
@@ -511,6 +514,15 @@ def shade(mesh: Mesh, gb: GBuffer, textures=None, mode: str = "clay", *,
 _MIP_CACHE: dict = {}
 
 
+def _srgb_to_linear(x):
+    return np.where(x <= 0.04045, x / 12.92, ((np.clip(x, 0, None) + 0.055) / 1.055) ** 2.4).astype(np.float32)
+
+
+def _linear_to_srgb(x):
+    x = np.clip(x, 0, 1)
+    return np.where(x <= 0.0031308, x * 12.92, 1.055 * x ** (1 / 2.4) - 0.055).astype(np.float32)
+
+
 def _apply_textures(mesh, gb, albedo, textures, mask_color, crisp, mip):
     ys, xs, rho = _uv_footprint(mesh, gb)
     mats = gb.mat[ys, xs]
@@ -529,11 +541,16 @@ def _apply_textures(mesh, gb, albedo, textures, mask_color, crisp, mip):
             sel &= (np.floor(gb.uv[ys, xs, 0]) == tile[0]) & (np.floor(gb.uv[ys, xs, 1]) == tile[1])
         if not sel.any():
             continue
-        key = (id(tex), mip)
+        # a 4-channel array is a preview with coverage (a PNG's alpha is not: it is dropped)
+        cover = isinstance(tex, np.ndarray) and tex.ndim == 3 and tex.shape[2] == 4
+        key = (id(tex), mip, cover)
         if key not in _MIP_CACHE:
             if len(_MIP_CACHE) > 8:
                 _MIP_CACHE.clear()
-            _MIP_CACHE[key] = (tex, _mip_chain(_to_float_tex(tex), mip))
+            t = _to_float_tex(tex, keep_alpha=cover)
+            if cover:                       # premultiplied in linear light: filters without fringes
+                t = np.concatenate([_srgb_to_linear(t[..., :3]), t[..., 3:]], -1)
+            _MIP_CACHE[key] = (tex, _mip_chain(t, mip))
         levels = _MIP_CACHE[key][1]
         y, x = ys[sel], xs[sel]
         u, v = gb.uv[y, x, 0], gb.uv[y, x, 1]
@@ -563,6 +580,10 @@ def _apply_textures(mesh, gb, albedo, textures, mask_color, crisp, mip):
             colr = mask_color.get(name, (0.22, 0.22, 0.24)) if isinstance(mask_color, dict) else mask_color
             a = val[:, None]
             albedo[y, x] = albedo[y, x] * (1 - a) + np.asarray(colr, np.float32) * a
+        elif cover:
+            a = np.clip(val[:, 3:4], 0, 1)
+            col = _linear_to_srgb(val[:, :3] / np.maximum(a, 1e-6))
+            albedo[y, x] = albedo[y, x] * (1 - a) + col * a
         else:
             albedo[y, x] = val[:, :3]
 
