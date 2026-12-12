@@ -1773,19 +1773,179 @@ def capture(node: Any, warnings: list[str]) -> dict[str, Any]:
     return r
 
 
+# ---------------------------------------------------------------------------
+# smaller recipes: "compact" (lossless) and "summary" (structure only)
+# ---------------------------------------------------------------------------
+
+def _f32(v: float) -> float:
+    """The shortest decimal that reads back as the same 32-bit float. Painter keeps substance
+    and projection parameters as float32, so 0.30000001192092896 and 0.3 are the same value
+    there; a number that is not a float32 is returned unchanged."""
+    import struct
+
+    try:
+        packed = struct.pack("<f", v)
+    except (OverflowError, struct.error):
+        return v
+    if struct.unpack("<f", packed)[0] != v:
+        return v
+    for digits in range(1, 10):
+        short = float(f"{v:.{digits}g}")
+        if struct.pack("<f", short) == packed:
+            return short
+    return v
+
+
+def _shorten(value: Any) -> Any:
+    if isinstance(value, bool) or not isinstance(value, (float, list, dict)):
+        return value
+    if isinstance(value, float):
+        return _f32(value)
+    if isinstance(value, list):
+        return [_shorten(v) for v in value]
+    return {k: _shorten(v) for k, v in value.items()}
+
+
+def _holders(node: dict[str, Any]):
+    """Every dict in a recipe node (itself, its channel sources, its value) whose "parameters"
+    belong to a named substance: (dict, resource url)."""
+    for d in [node, *(node.get("channels") or {}).values(), node.get("value")]:
+        if not isinstance(d, dict) or not isinstance(d.get("parameters"), dict):
+            continue
+        material = d.get("material") if isinstance(d.get("material"), str) else None
+        res = d.get("resource") or material
+        if isinstance(res, str) and res:
+            yield d, res
+    for key in ("layers", "content", "mask_effects"):
+        for child in node.get(key) or []:
+            yield from _holders(child)
+
+
+def compact_recipe(recipe: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Lossless and smaller: numbers at float32 precision, and the parameters that every use
+    of the same substance shares stored once under "shared" (each use keeps what differs and
+    names the shared set in "parameters_from"). stack.apply merges them back."""
+    recipe = _shorten(json_copy(recipe))
+    uses: dict[str, list[dict[str, Any]]] = {}
+    for nd in recipe:
+        for d, res in _holders(nd):
+            uses.setdefault(res, []).append(d)
+    shared: dict[str, Any] = {}
+    for res, ds in uses.items():
+        if len(ds) < 2:
+            continue
+        keys = set.intersection(*(set(d["parameters"]) for d in ds))
+        base = {}
+        for k in sorted(keys):
+            votes: dict[str, list[Any]] = {}
+            for d in ds:
+                votes.setdefault(repr(d["parameters"][k]), []).append(d["parameters"][k])
+            best = max(votes.values(), key=len)
+            if len(best) > 1:
+                base[k] = best[0]
+        if not base:
+            continue
+        name = res.rsplit("/", 1)[-1].split("?")[0] or res
+        while name in shared:
+            name += "+"
+        shared[name] = base
+        for d in ds:
+            d["parameters"] = {k: v for k, v in d["parameters"].items()
+                               if k not in base or v != base[k]}
+            d["parameters_from"] = name
+    return recipe, shared
+
+
+def expand_recipe(
+    recipe: list[dict[str, Any]], shared: dict[str, Any] | None
+) -> list[dict[str, Any]]:
+    """Undo compact_recipe's sharing: every "parameters_from" gets its shared set back."""
+    recipe = json_copy(recipe)
+
+    def walk(nd: dict[str, Any]) -> None:
+        for d in [nd, *(nd.get("channels") or {}).values(), nd.get("value")]:
+            if isinstance(d, dict) and "parameters_from" in d:
+                ref = d.pop("parameters_from")
+                if not shared or ref not in shared:
+                    raise OpError(
+                        f"The recipe refers to shared parameters {ref!r} but has no such entry "
+                        "under 'shared': pass the whole capture ({'recipe': ..., 'shared': ...}).",
+                        kind="bad_params",
+                    )
+                d["parameters"] = {**shared[ref], **(d.get("parameters") or {})}
+        for key in ("layers", "content", "mask_effects"):
+            for child in nd.get(key) or []:
+                walk(child)
+
+    for nd in recipe:
+        walk(nd)
+    return recipe
+
+
+def summary_recipe(recipe: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Structure only: kinds, names, resources, blending, masks and children. Parameters are
+    replaced by their count; stack.apply refuses it (it would lose them)."""
+    def walk(nd: Any) -> Any:
+        if isinstance(nd, dict):
+            out = {}
+            for k, v in nd.items():
+                if k == "parameters" and isinstance(v, dict):
+                    out["parameters"] = f"omitted ({len(v)})"
+                else:
+                    out[k] = walk(v)
+            return out
+        if isinstance(nd, list):
+            return [walk(v) for v in nd]
+        return nd
+
+    return walk(json_copy(recipe))
+
+
+def json_copy(v: Any) -> Any:
+    import json
+
+    return json.loads(json.dumps(v))
+
+
+def _has_omitted(nd: Any) -> bool:
+    if isinstance(nd, dict):
+        return any(
+            (k == "parameters" and isinstance(v, str)) or _has_omitted(v) for k, v in nd.items()
+        )
+    if isinstance(nd, list):
+        return any(_has_omitted(v) for v in nd)
+    return False
+
+
 @op("stack.capture")
 def stack_capture(params: dict[str, Any]) -> dict[str, Any]:
     """A layer stack (``texture_set``) or nodes (``uids``) as a JSON recipe that stack.apply
     re-creates: fills with their sources, projection and parameters, generators and filters
     with all parameters, levels, compare / colour-selection masks, anchors, masks, geometry
-    masks, groups. Readable and editable: change a colour or a parameter and apply."""
+    masks, groups. Readable and editable: change a colour or a parameter and apply.
+
+    ``detail``: "full" (default), "compact" (lossless: float32 precision, parameters shared by
+    every use of a substance stored once under "shared") or "summary" (structure only, with
+    parameter counts; not for stack.apply)."""
+    detail = str(params.get("detail") or "full").lower()
+    if detail not in ("full", "compact", "summary"):
+        raise OpError("detail: full, compact or summary.", kind="bad_params")
     warnings: list[str] = []
     if params.get("uids") or params.get("uid") is not None:
         nodes = [_node(u) for u in _uids(params)]
     else:
         st = _stacks(params.get("texture_set") or None)[0]
         nodes = layerstack.get_root_layer_nodes(st)
-    return {"recipe": [capture(n, warnings) for n in nodes], "warnings": warnings}
+    recipe = [capture(n, warnings) for n in nodes]
+    if detail == "full":
+        return {"recipe": recipe, "warnings": warnings}
+    if detail == "summary":
+        return {"recipe": summary_recipe(recipe), "warnings": warnings, "detail": "summary"}
+    small, shared = compact_recipe(recipe)
+    out: dict[str, Any] = {"recipe": small, "warnings": warnings, "detail": "compact"}
+    if shared:
+        out["shared"] = shared
+    return out
 
 
 def _create(
@@ -2009,8 +2169,15 @@ def stack_apply(params: dict[str, Any]) -> dict[str, Any]:
     ``texture_sets``: names, or "*" for every texture set (default: the first);
     ``above`` / ``below`` / ``inside``: a node uid to place it next to (one texture set)."""
     recipe = require(params, "recipe")
+    shared = None
     if isinstance(recipe, dict):
+        shared = recipe.get("shared") if "recipe" in recipe else None
+        if recipe.get("detail") == "summary":
+            raise OpError("A summary capture has no parameters to re-create: capture with "
+                          "detail 'full' or 'compact' to apply it.", kind="bad_params")
         recipe = recipe.get("recipe", [recipe])
+    if params.get("shared") is not None:
+        shared = params["shared"]
     if not isinstance(recipe, list) or not recipe:
         raise OpError("recipe: a non-empty list of layer descriptions.", kind="bad_params")
     for r in recipe:
@@ -2019,6 +2186,10 @@ def stack_apply(params: dict[str, Any]) -> dict[str, Any]:
                 "Each top-level recipe entry needs kind fill, paint, group or instance.",
                 kind="bad_params",
             )
+    if _has_omitted(recipe):
+        raise OpError("This recipe comes from a summary capture (parameters omitted): capture "
+                      "with detail 'full' or 'compact' to apply it.", kind="bad_params")
+    recipe = expand_recipe(recipe, shared)
     anchor_pos = None
     for key, value in (
         ("above", params.get("above")),

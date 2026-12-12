@@ -221,13 +221,18 @@ def painter_stack_recipe(action: str = "capture", uids_json: str | list[int] | N
                          texture_set: str | None = None, recipe_json: str | list[Any] | dict | None = None,
                          texture_sets_json: str | list[str] | None = None, above: int | None = None,
                          below: int | None = None, inside: int | None = None,
-                         name: str | None = None) -> str:
+                         name: str | None = None, detail: str = "full") -> str:
     """A layer stack as an editable JSON RECIPE, and back.
 
     action "capture": layers (uids_json) or a whole texture set's stack as JSON: fills with
       colours / resources / parameters / projection, generators and filters with every
       parameter, levels, compare and colour-selection masks, anchors, masks, geometry
       masks, groups. Read it to understand a look; edit values; apply it elsewhere.
+      detail: "full" (default); "compact" (same content, much smaller: numbers at Painter's
+      float32 precision, parameters every use of a substance shares stored once under
+      "shared", no indentation; apply the whole result, "shared" included); "summary"
+      (structure, resources and parameter counts only, to read a big smart material; cannot
+      be applied).
     action "apply": re-create recipe_json (one undo step) on texture_sets_json (names or
       "*" = every texture set: the same look everywhere), or above / below / inside a node.
       recipe_json may also be the name of a saved recipe.
@@ -271,6 +276,12 @@ def painter_stack_recipe(action: str = "capture", uids_json: str | list[int] | N
                 params["uids"] = uids if isinstance(uids, list) else [uids]
             elif texture_set:
                 params["texture_set"] = texture_set
+            if detail and detail != "full":
+                params["detail"] = detail
+                got, err = _call_raw("stack.capture", params, timeout=120)
+                if got is None:
+                    return err
+                return json.dumps(got, separators=(",", ":"), default=str)
             return _call("stack.capture", params, timeout=120)
         if action == "apply":
             if isinstance(recipe_json, str) and not recipe_json.lstrip().startswith(("[", "{")):

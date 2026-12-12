@@ -277,6 +277,63 @@ def test_capture_warns_about_strokes_painted_on_masks(P):
         P.call("layers.edit", uid=g, move={"top": "Wings"})
 
 
+def _f32(v):
+    """Painter keeps substance parameters as float32: compare recipes at that precision."""
+    import struct
+
+    if isinstance(v, float):
+        return struct.unpack("<f", struct.pack("<f", v))[0]
+    if isinstance(v, list):
+        return [_f32(x) for x in v]
+    if isinstance(v, dict):
+        return {k: _f32(x) for k, x in v.items()}
+    return v
+
+
+def _big_look(P):
+    """Several layers that use the same substances with mostly the same, float32-read values."""
+    g = _build_look(P)
+    level = 0.30000001192092896  # how Painter hands back a float32 0.3
+    for i in range(6):
+        uid = P.call("layers.insert_fill", at="inside", uid=g, name=f"Grunge {i}")["uid"]
+        P.call("fill.set", uid=uid, channels={"BaseColor": "#303030", "Height": {
+            "resource": "Grunge Map 003", "parameters": {"Balance": 0.6000000238418579,
+                                                         "Contrast": 0.25 + (i == 3) * 0.5}}})
+        P.call("effects.insert", uid=uid, kind="generator", resource="Metal Edge Wear",
+               parameters={"Level": level, "Seed": 3 + (i % 2), "Mode": "Soft"})
+    return g
+
+
+def test_compact_capture_is_smaller_and_applies_the_same(P):
+    g = _big_look(P)
+    full = P.call("stack.capture", uids=[g])
+    compact = P.call("stack.capture", uids=[g], detail="compact")
+    full_text, small_text = json.dumps(full, indent=2), json.dumps(compact, separators=(",", ":"))
+    assert len(small_text) < 0.55 * len(full_text)  # a few parameters each here; real ones have dozens
+    assert "0.30000001192092896" in full_text and "0.30000001192092896" not in small_text
+    assert compact["shared"]["Metal Edge Wear"] == {"Level": 0.3, "Mode": 0, "Seed": 3}
+    assert compact["warnings"] == full["warnings"]
+    applied = P.call("stack.apply", recipe=json.loads(small_text), texture_sets=["Body"])
+    again = P.call("stack.capture", uids=applied["applied"][0]["created"])
+    assert _f32(_strip(again["recipe"])) == _f32(_strip(full["recipe"]))
+    # the sharing needs the "shared" table: a bare recipe list is refused, not half-applied
+    with pytest.raises(P.OpError, match="refers to shared parameters .* pass the whole capture"):
+        P.call("stack.apply", recipe=compact["recipe"])
+
+
+def test_summary_capture_reads_small_and_cannot_be_applied(P):
+    g = _big_look(P)
+    summary = P.call("stack.capture", uids=[g], detail="summary")
+    gen = summary["recipe"][0]["layers"][0]["mask_effects"][0]
+    assert gen["resource"] and gen["parameters"] == "omitted (3)"
+    with pytest.raises(P.OpError, match="summary capture"):
+        P.call("stack.apply", recipe=summary)
+    with pytest.raises(P.OpError, match="summary capture"):
+        P.call("stack.apply", recipe=summary["recipe"])
+    with pytest.raises(P.OpError, match="detail: full, compact or summary"):
+        P.call("stack.capture", uids=[g], detail="tiny")
+
+
 def test_recipe_on_every_texture_set_with_mesh_mask_warning(P):
     g = _build_look(P)
     recipe = P.call("stack.capture", uids=[g])["recipe"]
@@ -446,6 +503,21 @@ def test_recipe_library_save_list_apply(tmp_path, monkeypatch):
     assert applied["op"] == "stack.apply" and applied["recipe"]["recipe"][0]["name"] == "Gold"
     assert "no saved recipe" in tools_pro.painter_stack_recipe("apply", recipe_json="nope")
     assert json.loads(tools_pro.painter_stack_recipe("delete", name="Gold_trim"))["deleted"]
+
+
+def test_recipe_tool_compact_capture_is_unindented(monkeypatch):
+    from substance_painter_mcp import tools_pro
+
+    calls = []
+
+    def fake_raw(op, params, timeout=None):
+        calls.append((op, params))
+        return {"recipe": [{"kind": "fill", "name": "Gold"}], "warnings": [], "detail": "compact"}, ""
+
+    monkeypatch.setattr(tools_pro, "_call_raw", fake_raw)
+    text = tools_pro.painter_stack_recipe("capture", uids_json=[5], detail="compact")
+    assert calls == [("stack.capture", {"uids": [5], "detail": "compact"})]
+    assert "\n" not in text and json.loads(text)["detail"] == "compact"
 
 
 def test_move_keeps_references_to_anchors_inside_the_moved_layer(P):
