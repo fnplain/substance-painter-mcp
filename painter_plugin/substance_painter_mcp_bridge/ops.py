@@ -7,6 +7,7 @@ holding a Python object.
 
 from __future__ import annotations
 
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -963,14 +964,28 @@ def _tunable_source(node: Any) -> Any:
     return source
 
 
+_last_import_ms = 0
+
+
+def import_name(file_path: str, name: str | None = None, keep_name: bool = False) -> str | None:
+    """Resource name for an import. Re-importing under a name the project already holds
+    leaves layers that use it on a spinner (P10), so every import gets a fresh name: the
+    given name, else the file's name without extension (what Painter would pick), plus a
+    millisecond suffix, never the same twice. The suffix is always added: Painter offers no
+    dependable way to ask whether a project already embeds a resource of that name.
+    ``keep_name``: the given name as is (no name: Painter derives one from the file)."""
+    global _last_import_ms
+    if keep_name:
+        return name or None
+    base = name or re.split(r"[\\/]", str(file_path))[-1].rsplit(".", 1)[0] or "resource"
+    _last_import_ms = max(int(time.time() * 1000), _last_import_ms + 1)
+    return f"{base}_{_last_import_ms}"
+
+
 def _fresh_name(params: dict[str, Any]) -> str | None:
-    """Resource name for an import. Re-importing under a name the project already holds left
-    the new layer on a spinner (P10), so a given name gets a millisecond suffix unless
-    ``keep_name`` is true. No name: Painter derives one from the file."""
-    name = params.get("name")
-    if not name or params.get("keep_name"):
-        return name
-    return f"{name}_{int(time.time() * 1000)}"
+    return import_name(
+        params.get("file_path") or "", params.get("name"), bool(params.get("keep_name"))
+    )
 
 
 @op("resource.import")

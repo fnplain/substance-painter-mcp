@@ -589,20 +589,25 @@ def painter_set_fill_source(
 
 @mcp.tool()
 def painter_import_resource(
-    file_path: str, usage: str = "TEXTURE", name: str | None = None
+    file_path: str, usage: str = "TEXTURE", name: str | None = None, keep_name: bool = False
 ) -> str:
     """Import a file into the project as a resource.
 
     Args:
         file_path: File to import.
         usage: e.g. TEXTURE, ALPHA, ENVIRONMENT, SMART_MATERIAL.
-        name: Override the resource name (defaults to the file name). A millisecond suffix
-            is added, since re-importing under a name the project holds leaves layers
-            that use it on a spinner; the result carries the final name and URL.
+        name: Resource name (default: the file name without extension). Every import gets
+            a millisecond suffix ("m_bolt_bg_1797095300029"), with or without a name,
+            since re-importing under a name the project holds leaves layers that use it
+            on a spinner; the result carries the final name and URL.
+        keep_name: use the name (or Painter's name from the file) exactly, no suffix. Only
+            for a name the project does not hold yet.
     """
     params: dict[str, Any] = {"file_path": file_path, "usage": usage}
     if name:
         params["name"] = name
+    if keep_name:
+        params["keep_name"] = True
     return _call("resource.import", params, timeout=600)
 
 

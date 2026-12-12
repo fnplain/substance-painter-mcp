@@ -36,6 +36,7 @@ from .ops import (
     _texture_set,
     _try,
     _tsname,
+    import_name,
 )
 from .registry import OpError, op, require
 
@@ -210,7 +211,7 @@ def resource_id(spec: Any, usages: tuple[str, ...]) -> Any:
 
     if os.path.isfile(spec):
         imported = resource.import_project_resource(
-            spec, _enum_member(resource.Usage, usages[0], "usage")
+            spec, _enum_member(resource.Usage, usages[0], "usage"), import_name(spec)
         )
         return imported.identifier()
     last: Exception | None = None

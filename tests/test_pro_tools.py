@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import re
 import json
 from pathlib import Path
 
@@ -552,3 +553,23 @@ def test_bare_word_json_arguments_of_other_tools(P, monkeypatch):
     assert "error" not in out[0] and seen["fit"] == "Canopy", out
     server.painter_surface_view(fit_json='["Canopy", "Wing"]')
     assert seen["fit"] == ["Canopy", "Wing"]
+
+
+def test_every_import_gets_a_fresh_name(P, tmp_path):
+    # Without a name the import kept the file's name ("m_bolt_bg"), so importing the file a
+    # second time clashed with the first and left its layers on a spinner (P10).
+    png = tmp_path / "m_bolt_bg.png"
+    png.write_bytes(b"png")
+    names = [P.call("resource.import", file_path=str(png))["name"] for _ in range(3)]
+    assert all(re.fullmatch(r"m_bolt_bg_\d{13,}", n) for n in names), names
+    assert len(set(names)) == 3
+    named = P.call("resource.import", file_path=str(png), name="m_marks_v2")["name"]
+    assert re.fullmatch(r"m_marks_v2_\d{13,}", named) and named not in names
+    assert P.call("resource.import", file_path=str(png), name="exact", keep_name=True)["name"] == "exact"
+    assert P.call("resource.import", file_path=str(png), keep_name=True)["name"] == "m_bolt_bg"
+    # a fill source given as a file path is imported the same way
+    uid = fill(P)
+    P.call("fill.set", uid=uid, channels={"BaseColor": {"file": str(png)}})
+    P.call("fill.set", uid=uid, channels={"BaseColor": {"file": str(png)}})
+    fills = [r.identifier().name for r in F.STATE["project_resources"]][-2:]
+    assert len(set(fills)) == 2 and all(n.startswith("m_bolt_bg_") for n in fills), fills
