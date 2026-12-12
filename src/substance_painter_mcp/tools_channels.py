@@ -21,6 +21,8 @@ def _list(value: Any, name: str) -> Any:
     text = str(value).strip()
     if text.startswith(("[", "{")):
         return _json_arg(text, name)
+    if text.startswith('"'):
+        return _list(_json_arg(text, name), name)
     return (
         text if text.lower() in ("all", "*") else [t.strip() for t in text.split(",") if t.strip()]
     )

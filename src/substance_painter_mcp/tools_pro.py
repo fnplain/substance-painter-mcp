@@ -9,7 +9,7 @@ import time
 from typing import Any
 
 from .bridge import BridgeError
-from .server import _bridge, _call, _call_raw, _json_arg, _surface, mcp
+from .server import _bridge, _call, _call_raw, _json_arg, _json_or_word, _surface, mcp
 
 
 def _err(exc: Exception) -> str:
@@ -82,11 +82,14 @@ def painter_set_fill(uid: int, channels_json: str | dict[str, Any] | None = None
         _put(params, "parameters", parameters_json, True)
         if value_json is not None:
             params["value"] = value_json if isinstance(value_json, (int, float, dict)) else _json_arg(value_json, "value")
-        _put(params, "projection", projection_json, True)
+        if projection_json is not None:
+            params["projection"] = _json_or_word(projection_json, "projection")
         if symmetry_json is not None:
             params["symmetry"] = symmetry_json if isinstance(symmetry_json, (bool, dict)) else \
                 _json_arg(symmetry_json, "symmetry")
-        _put(params, "active_channels", active_channels_json, True)
+        if active_channels_json is not None:
+            params["active_channels"] = _json_or_word(active_channels_json, "active_channels",
+                                                      ("keep", "all", "*"))
         _put(params, "inputs", inputs_json, True)
         _put(params, "preset", preset)
     except ValueError as exc:
@@ -154,7 +157,8 @@ def painter_add_effect(kind: str, uid: int | None = None, stack: str = "mask",
         _put(params, "channel", channel)
         _put(params, "fill", fill_json, True)
         _put(params, "inputs", inputs_json, True)
-        _put(params, "active_channels", active_channels_json, True)
+        if active_channels_json is not None:
+            params["active_channels"] = _json_or_word(active_channels_json, "active_channels", ("all", "*"))
     except ValueError as exc:
         return _err(exc)
     return _call("effects.insert", params)

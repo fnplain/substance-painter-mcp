@@ -702,8 +702,7 @@ def painter_set_layer(
             gm = _json_arg(geometry_mask_json, "geometry_mask_json")
             params["geometry_mask"] = gm
         if active_channels_json is not None:
-            ac = active_channels_json
-            params["active_channels"] = ac if ac in ("all", "*") else _json_arg(ac, "active_channels_json")
+            params["active_channels"] = _json_or_word(active_channels_json, "active_channels_json", ("all", "*"))
         if collapsed is not None:
             params["collapsed"] = collapsed
         if select:
@@ -808,6 +807,27 @@ def _json_arg(text: Any, name: str) -> Any:
         return json.loads(text)
     except json.JSONDecodeError as exc:
         raise ValueError(f"{name} is not valid JSON: {exc}") from exc
+
+
+def _json_or_word(text: Any, name: str, words: tuple[str, ...] = ()) -> Any:
+    """A *_json argument whose docs also allow a bare word: "keep", "all", "Triplanar", a
+    part name. ``words`` (lower case) are matched case-insensitively, bare or JSON-quoted,
+    and returned in that spelling. Any other text that is not JSON and does not start like
+    a JSON list, object or string is returned as the bare word; malformed JSON is an error."""
+    if not isinstance(text, str):
+        return text
+    word = text.strip()
+    if word.lower() in words:
+        return word.lower()
+    try:
+        value = _json_arg(word, name)
+    except ValueError:
+        if not word or word[0] in "[{\"":
+            raise
+        return word
+    if isinstance(value, str) and value.strip().lower() in words:
+        return value.strip().lower()
+    return value
 
 
 @mcp.tool()
@@ -1404,7 +1424,7 @@ def painter_surface_view(view: str = "top", mode: str = "parts", fit_json: str |
         hide_parts_json: part names to hide (e.g. landing gear).
     """
     try:
-        fit = _json_arg(fit_json, "fit_json")
+        fit = _json_or_word(fit_json, "fit_json")
         hide = _json_arg(hide_parts_json, "hide_parts_json") or []
         r = _surface().view(view, mode, fit, hide, px=size, labels=labels, grid=grid, channel=channel)
     except Exception as exc:  # noqa: BLE001
@@ -1710,7 +1730,7 @@ def painter_surface_reference(image_path: str, view: str = "top", mode: str = "s
         mode: similarity (uniform scale, default) or affine (non-uniform, e.g. squashed scans).
     """
     try:
-        fit = _json_arg(fit_json, "fit_json")
+        fit = _json_or_word(fit_json, "fit_json")
         hide = _json_arg(hide_parts_json, "hide_parts_json") or []
         safety.check_local(image_path, "read")
         r = _surface().reference(image_path, view, mode, fit, hide)

@@ -486,3 +486,69 @@ def test_material_error_points_to_smart_material_and_similar_names(P):
     uid = fill(P)
     with pytest.raises(P.OpError, match="smart material: apply it with painter_insert_smart_material.*Copper Worn"):
         P.call("fill.set", uid=uid, material="Copper")
+
+
+def _tools_through_fake_painter(P, monkeypatch):
+    """Route the MCP tools' bridge calls straight into the plugin's ops on the fake Painter."""
+    from substance_painter_mcp import server
+
+    class Bridge:
+        @staticmethod
+        def call(op, params, timeout=None):
+            try:
+                return P.call(op, **params)
+            except P.OpError as exc:
+                return {"error": str(exc)}
+
+    monkeypatch.setattr(server, "_bridge", Bridge())
+    return server
+
+
+@pytest.mark.parametrize("word", ["keep", "all", " Keep ", '"keep"', '"all"', "*"])
+def test_set_fill_accepts_the_documented_active_channel_words(P, monkeypatch, word):
+    # "keep" and "all" were passed to json.loads first: "active_channels is not valid JSON".
+    _tools_through_fake_painter(P, monkeypatch)
+    from substance_painter_mcp import tools_pro
+
+    uid = fill(P)
+    P.call("fill.set", uid=uid, channels={"BaseColor": "#00ff00", "Roughness": 0.4})
+    out = json.loads(tools_pro.painter_set_fill(uid, channels_json={"Roughness": 0.7},
+                                                active_channels_json=word))
+    assert "error" not in out, out
+    assert out["channels"]["SpecularRoughness"] == {"value": 0.7}
+    # not narrowed to the given channel (the default), kept or widened as asked
+    assert {"BaseColor", "SpecularRoughness"} <= set(out["active_channels"])
+    if "keep" in word.lower():
+        assert out["active_channels"] == ["BaseColor", "SpecularRoughness"]
+    else:
+        assert len(out["active_channels"]) > 2
+
+
+def test_bare_word_json_arguments_of_other_tools(P, monkeypatch):
+    server = _tools_through_fake_painter(P, monkeypatch)
+    from substance_painter_mcp import tools_channels, tools_pro
+
+    uid = fill(P)
+    out = json.loads(tools_pro.painter_set_fill(uid, projection_json="Triplanar"))
+    assert out["projection"]["mode"] == "Triplanar", out
+    out = json.loads(server.painter_set_layer(uid, active_channels_json='"all"'))
+    assert "error" not in out and len(out.get("changed", out)) > 0, out
+    assert "not valid JSON" in tools_pro.painter_set_fill(uid, active_channels_json="[BaseColor")
+    out = json.loads(tools_pro.painter_add_effect("generator", uid=uid, stack="content",
+                                                  resource="Metal Edge Wear", active_channels_json="all"))
+    assert "error" not in out, out
+    assert tools_channels._list('"all"', "channels_json") == "all"
+    assert tools_channels._list('"Roughness"', "channels_json") == ["Roughness"]
+
+    seen = {}
+
+    class Surface:
+        def view(self, view, mode, fit, hide, **kw):
+            seen["fit"] = fit
+            return {"image": None}
+
+    monkeypatch.setattr(server, "_surface", lambda: Surface())
+    out = server.painter_surface_view(fit_json="Canopy")
+    assert "error" not in out[0] and seen["fit"] == "Canopy", out
+    server.painter_surface_view(fit_json='["Canopy", "Wing"]')
+    assert seen["fit"] == ["Canopy", "Wing"]

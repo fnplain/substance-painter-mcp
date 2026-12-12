@@ -69,6 +69,7 @@ Painter's real textures. `scripts/anomaly_bench.py` runs a standard document on 
 | P19 | Side lines ~5 px off; perspective references | low-res, perspective drawing; affine registration only | | | open (needs pose solve) |
 | P20 | Every surface tool failed after following the README install | README installed without the `[surface]` extra (numpy, scipy, Pillow) | README installs `.[surface]`; the error names the extra | usefulness review | fixed |
 | P21 | Installing downgraded mcp 2.x to 1.x | `mcp<2` pin; mcp 2 renamed FastMCP to MCPServer | import falls back to `mcp.server.mcpserver.MCPServer`; pin `mcp<3` (70 tools list and call on mcp 2.3.0) | usefulness review | fixed (image results on mcp 2 not yet exercised) |
+| P22 | `painter_set_fill(active_channels_json="keep")` refused: "active_channels is not valid JSON" (also "all", `projection_json="Triplanar"`, `painter_surface_view(fit_json="<part>")`, `painter_add_effect` "all") | the documented bare words went to `json.loads` before any word was checked | `server._json_or_word`: listed words first (any case, bare or JSON-quoted), other non-JSON text kept as a name, malformed JSON still an error; `tools_channels._list` decodes JSON-quoted names | `test_pro_tools::test_set_fill_accepts_the_documented_active_channel_words`, `::test_bare_word_json_arguments_of_other_tools` | fixed |
 
 ## Dev harness (not shipped)
 
