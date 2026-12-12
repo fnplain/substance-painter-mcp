@@ -83,7 +83,8 @@ def snapshot() -> dict[int, dict[str, Any]] | None:
             return None
         out: dict[int, dict[str, Any]] = {}
         for ts in textureset.all_texture_sets():
-            name = _try(lambda ts=ts: ts.name() if callable(ts.name) else ts.name)
+            # a string property on Painter 11+ (calling it logs a deprecation), a method before
+            name = _try(lambda ts=ts: ts.name if isinstance(ts.name, str) else ts.name())
             todo: list[tuple[Any, list[str], str]] = []
             for st in ts.all_stacks():
                 todo += [(r, [], "layer") for r in reversed(list(ls.get_root_layer_nodes(st)))]
