@@ -1708,7 +1708,9 @@ def painter_audit() -> str:
 def painter_surface_pick(view_id: str, points_json: str | list[Any], ref_id: str | None = None) -> str:
     """3D surface info (world position, normal, part, texture set, uv) under pixels
     [[x, y], ...] of a painter_surface_view image, or (with ref_id) under pixels of a
-    reference picture registered with painter_surface_reference."""
+    reference picture registered with painter_surface_reference. A point on stacked
+    (mirrored) UVs whose texels another copy also shows gets "stacked_uv": paint there
+    appears on both copies."""
     try:
         pts = _json_arg(points_json, "points_json")
         return json.dumps(_surface().pick(view_id, pts, ref_id=ref_id), indent=2, default=str)

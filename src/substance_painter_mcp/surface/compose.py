@@ -93,6 +93,8 @@ class _LRU:
 # changes cheap terms or levels re-uses the curve distances and noise of the last build
 _MEMO = _LRU(int(os.environ.get("SPMCP_MEMO_MB", "768")) << 20)
 _MEMO_OPS = {"curves", "band", "edges", "noise", "decal", "text", "project", "rivets"}
+# terms evaluated on the hidden copy of stacked UVs (Atlas.shadow) from the texel they share
+_HOST_OPS = {"baked", "anchor", "ao", "cavity", "dirt", "curvature"}
 # compiled masks as compact uint8 per valid texel, keyed by PNG path (for previews)
 MASKS = _LRU(int(os.environ.get("SPMCP_MASKS_MB", "512")) << 20)
 
@@ -197,7 +199,7 @@ def _layer_disk(at, key: str):
     return os.path.join(os.path.dirname(cp), "layers", h)
 
 
-def _save_layer(disk: str, png: str, compact, cov: float) -> None:
+def _save_layer(disk: str, png: str, compact, cov: float, hidden=None) -> None:
     import shutil
 
     try:
@@ -206,7 +208,7 @@ def _save_layer(disk: str, png: str, compact, cov: float) -> None:
         os.replace(disk + ".png.tmp", disk + ".png")
         np.save(disk + ".tmp.npy", compact)
         os.replace(disk + ".tmp.npy", disk + ".npy")
-        _write_json(disk + ".json", {"coverage": cov})
+        _write_json(disk + ".json", {"coverage": cov, "hidden": hidden})
     except OSError:
         pass
 
@@ -490,6 +492,11 @@ class Compiler:
         (op, a), = expr.items()
         if n == 0:
             return np.zeros(0, np.float32)
+        host = getattr(at, "host_atlas", None)
+        if host is not None and op in _HOST_OPS:
+            # hidden copy of stacked UVs: values stored per texel (bakes, earlier layers) and
+            # occlusion are the texel's own, so they come from the visible copy's texel
+            return self.ev(expr, host, at.host[dom])
         if op in _MEMO_OPS:
             mk = (id(at), at.N, at.material, json.dumps(expr, sort_keys=True, default=_jsonable), self.base_dir,
                   self._stamp(a), _dom_key(at, dom))
@@ -783,7 +790,7 @@ class Compiler:
                 live = bool(layer.get("anchor")) or '"anchor"' in key or '"ref"' in key or '"baked"' in key
                 hit = None if live else self.mask_cache.get(key)
                 if hit and os.path.exists(hit[0]):
-                    return hit[0], hit[1], True
+                    return hit[0], hit[1], True, (hit[2] if len(hit) > 2 else None)
                 disk = None if live else _layer_disk(at, key)
                 if disk is not None and os.path.exists(disk + ".json"):
                     meta = _read_json(disk + ".json")
@@ -795,9 +802,17 @@ class Compiler:
                         shutil.copyfile(disk + ".png", path)
                         if os.path.exists(disk + ".npy"):
                             MASKS.put(path, np.load(disk + ".npy"))
-                        self.mask_cache[key] = (path, meta["coverage"])
-                        return path, meta["coverage"], True
+                        self.mask_cache[key] = (path, meta["coverage"], meta.get("hidden"))
+                        return path, meta["coverage"], True, meta.get("hidden")
                 v = self.ev(layer.get("mask", "all"), at, at.ALL)
+                hidden = None
+                sh = at.shadow
+                if sh is not None:
+                    # stacked UVs: a texel shows every copy; it takes the larger of their values
+                    vs = self.ev(layer.get("mask", "all"), sh, sh.ALL)
+                    vh = v[sh.host]
+                    hidden = at.hidden_report(vs, vh)
+                    v[sh.host] = np.maximum(vh, vs)
                 if layer.get("anchor"):
                     self.anchors[(layer["anchor"], ts_name)] = v.copy()
                 v = v * float(layer.get("opacity", 1.0))
@@ -810,9 +825,9 @@ class Compiler:
                     compact = np.clip(v * 255 + 0.5, 0, 255).astype(np.uint8)
                     MASKS.put(path, compact)
                     if disk is not None:
-                        _save_layer(disk, path, compact, cov)
-                self.mask_cache[key] = (path, cov)
-                return path, cov, False
+                        _save_layer(disk, path, compact, cov, hidden)
+                self.mask_cache[key] = (path, cov, hidden)
+                return path, cov, False, hidden
 
             def timed(job, run=run):
                 t0 = time.time()
@@ -829,12 +844,14 @@ class Compiler:
                 pending.append((entry, layer, jobs, [_LAYER_POOL.submit(timed, j) for j in jobs]))
         for entry, layer, jobs, outs in pending:
             outs = [o.result() if hasattr(o, "result") else o for o in outs]
-            for (ts_name, _), (path, cov, cached, sec) in zip(jobs, outs):
+            for (ts_name, _), (path, cov, cached, hidden, sec) in zip(jobs, outs):
                 if cached:
                     entry["cached"] = True
                 entry["seconds"] = round(entry.get("seconds", 0.0) + sec, 2)
                 if cov <= 0 and not layer.get("keep_empty"):
                     continue
+                if hidden:
+                    entry.setdefault("stacked_uvs", {})[ts_name] = hidden
                 entry["masks"][ts_name] = path
                 entry["coverage"][ts_name] = round(cov, 5)
             if not entry["masks"] and jobs and not layer.get("keep_empty"):

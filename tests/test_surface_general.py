@@ -208,4 +208,48 @@ def test_paint_warnings_for_thin_lines_small_text_and_stacked_uvs(tmp_path, monk
     assert any("'thin'" in x and "texels" in x for x in w)
     assert any("'label'" in x and "hard to read" in x for x in w)
     assert any("'label'" in x and "stacked UVs" in x for x in w)
-    assert not any("'thin'" in x and "stacked" in x for x in w)       # symmetric paint is fine there
+    assert not any("'thin'" in x and "also appear" in x for x in w)   # symmetric paint is fine there
+
+
+def test_world_region_on_hidden_copy_of_stacked_uvs_paints_and_says_so(tmp_path, monkeypatch):
+    """Stacked UVs: the atlas keeps one face per texel (here the Right quad's), so a box on the
+    Left copy found no texel and painted nothing. Every copy now counts; the paint shows on
+    both copies (as in Painter) and the self-check says which copy was hidden."""
+    import tempfile
+
+    from substance_painter_mcp.surface import render as R
+    from substance_painter_mcp.surface.service import Session, check
+
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    (tmp_path / "m.obj").write_text(quads_obj(stacked=True))
+    s = Session()
+    s.load(str(tmp_path / "m.obj"), {"M": 128})
+    at = s.atlases["M"]
+    assert at.shadow is not None and set(np.unique(at.shadow.PART)) == {s.mesh.parts.index("Left")}
+    box_l = {"box": {"lo": [-8, -1, 2], "hi": [-4, 1, 6]}}
+    box_r = {"box": {"lo": [4, -1, 2], "hi": [8, 1, 6]}}
+    doc = {"layers": [
+        {"name": "left", "fill": {"basecolor": "#ff0000"}, "anchor": "l",
+         "mask": {"mul": [{"parts": ["Left"]}, box_l]}},
+        {"name": "right", "fill": {"basecolor": "#ff0000"}, "mask": box_r},
+        {"name": "from anchor", "fill": {"basecolor": "#00ff00"}, "mask": {"mul": [{"anchor": "l"}, box_l]}},
+        {"name": "both halves", "fill": {"basecolor": "#0000ff"},
+         "mask": {"union": [{"box": {"lo": [-8, -1, 2], "hi": [-6, 1, 6]}}, {"box": {"lo": [6, -1, 2], "hi": [8, 1, 6]}}]}}]}
+    res = s.compile(doc, str(tmp_path / "o"))
+    cov = {L["name"]: L["coverage"].get("M", 0.0) for L in res["layers"]}
+    assert cov["left"] > 0.1 and abs(cov["left"] - cov["right"]) < 0.01
+    assert abs(cov["from anchor"] - cov["left"]) < 0.01           # earlier layers seen from the hidden copy
+    assert abs(cov["both halves"] - cov["right"]) < 0.01           # the two halves land on the same texels
+    w = check(s, res, symmetric=False)["warnings"]
+    assert any("'left'" in x and "hidden copy" in x and "Left" in x for x in w)
+    assert not any("'right'" in x and "hidden copy" in x for x in w)
+    # picking the hidden copy says its texels show the other copy too
+    r = s.view("top", px=300)
+    cam, _ = s.views[r["view_id"]]
+    pts = []
+    for p in ([-5, 0, 5], [5, 0, 5]):
+        x, y, _ = cam.project(np.array(p, float))
+        pts.append([float(x) + R.ANN_LEFT, float(y) + R.ANN_TOP])
+    hl, hr = s.pick(r["view_id"], pts)
+    assert hl["part"] == "Left" and hl["stacked_uv"]["texel_shows_also"] == "Right"
+    assert hr["part"] == "Right" and "stacked_uv" not in hr

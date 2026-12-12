@@ -359,7 +359,28 @@ class Session:
             cam, gb, pts = self._ref_points(ref_id, points)
             return R.pick_many(self.mesh, cam, gb, pts, annotated=False)
         cam, gb = self.views[view_id]
-        return R.pick_many(self.mesh, cam, gb, points, annotated=True)
+        return [self._stacked_note(h) for h in R.pick_many(self.mesh, cam, gb, points, annotated=True)]
+
+    def _stacked_note(self, hit):
+        """Say when the picked point's texel is owned by another copy of stacked UVs."""
+        if not hit:
+            return hit
+        sets = [at for at in self.atlases.values() if at.material == hit["material"]]
+        tile = tuple(int(np.floor(c)) for c in hit["uv"])
+        for at in sets:
+            if at.shadow is None or (len(sets) > 1 and at.tile != tile):
+                continue
+            u, v = hit["uv"][0] % 1.0, hit["uv"][1] % 1.0
+            x, y = min(int(u * at.res), at.res - 1), min(int((1 - v) * at.res), at.res - 1)
+            owner = int(at.tri_img[y, x])
+            far = owner >= 0 and np.linalg.norm(at.pos[y, x] - np.asarray(hit["pos"])) > 3.0 * at.texel[y, x]
+            if far and np.isin(y * at.res + x, at.shadow.vflat):
+                hit["stacked_uv"] = {"texel_shows_also": self.mesh.parts[int(self.mesh.F_part[owner])],
+                                     "at": [round(float(c), 3) for c in at.pos[y, x]],
+                                     "note": "stacked UVs: this point shares its texels with another copy, "
+                                             "so paint here appears on both"}
+            break
+        return hit
 
     # -- references ---------------------------------------------------------------
     def reference(self, image, view="top", mode="similarity", fit=None, hide_parts=(), px=1100,
@@ -606,6 +627,11 @@ def warnings(session: Session, result: dict) -> list[str]:
     out = []
     for L in result["layers"]:
         out += L.get("warnings", [])          # layers that paint nothing, and why
+        for ts_name, h in (L.get("stacked_uvs") or {}).items():
+            out.append(f"'{L['name']}' ({ts_name}): {h['texels']} texels of it lie on the hidden copy of stacked UV "
+                       f"islands ({', '.join(h['hidden_parts'])} around {h['hidden_center']}); those texels also show "
+                       f"{', '.join(h['visible_parts'])} around {h['visible_center']}, so the paint appears on both "
+                       f"copies. Only a separate UV island can carry paint on one copy alone.")
         expr = L.get("_mask_expr", "all")
         for ts_name, path in (L.get("masks") or {}).items():
             at = session.atlases.get(ts_name)

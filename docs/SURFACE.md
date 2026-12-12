@@ -119,7 +119,14 @@ Checked live: Painter keeps the 16-bit precision and reads both depths the same 
 * UDIM: a material whose UVs span several tiles gives one atlas per tile, keyed
   `"Material.1002"`; a material on a single off-origin tile wraps into 0..1.
 * Stacked / overlapping UV islands are detected at load (`uv_overlaps`): paint on one copy
-  shows on all, fine for symmetric paint, wrong for text and decals.
+  shows on all, fine for symmetric paint, wrong for text and decals. The atlas keeps, for
+  each stacked texel, the point of the hidden copy too (`Atlas.shadow`): masks are evaluated
+  on every copy and a shared texel takes the larger value, so a world-space region on the
+  hidden side (a box on -X of a mirrored part) paints, on both copies as Painter shows it,
+  and the self-check names the hidden parts and where. `painter_surface_pick` marks points
+  whose texels another copy shares (`stacked_uv`). Bakes, earlier layers (anchors) and
+  occlusion are per texel and read from the shared texel. Cost: up to twice the texels to
+  evaluate on fully mirrored texture sets.
 * Decal images paint their alpha when they have transparency (RGBA, LA, a palette with a
   transparent colour) and their brightness otherwise (L, RGB, 16-bit grey, 1-bit, or an
   alpha that is opaque everywhere): white paints, black does not. A layer that paints
