@@ -1408,12 +1408,20 @@ def painter_surface_load(refresh: bool = False) -> str:
     the 3D position, normal and part of every texel. After this, painting is described
     in world coordinates and part names (painter_surface_paint) and is seamless across
     UV seams and texture sets at any resolution.
+
+    Texture sets are named as in Painter. The exported mesh keeps the material name it was
+    imported with (often "DefaultMaterial"), so each material is matched to the texture set
+    that holds its meshes ("material_map" lists any renames; "unmatched_materials" any it
+    could not match). "texture_sets" gives Painter's resolution per set; "atlas_resolution"
+    appears only where the engine's atlas differs from it.
     """
     info, err = _call_raw("surface.mesh", {"refresh": refresh}, timeout=300)
     if info is None:
         return err
     try:
-        return json.dumps(_surface().load(info["obj"], info.get("texture_sets")), indent=2)
+        return json.dumps(_surface().load(info["obj"], info.get("texture_sets"),
+                                          material_map=info.get("material_map"),
+                                          unmapped_materials=info.get("unmapped_materials")), indent=2)
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"error": str(exc)})
 
@@ -1513,7 +1521,9 @@ def painter_surface_readback(maps_json: str | list[Any] | None = None, size: int
             if img is not None:
                 out.append(img)
     except Exception as exc:  # noqa: BLE001
-        out.append(json.dumps({"error": str(exc)}))
+        err_out: dict[str, Any] = {"error": str(exc)}
+        err_out.update({k: got[k] for k in ("skipped", "failed", "status", "message") if got.get(k)})
+        out.append(json.dumps(err_out, default=str))
     return out
 
 
@@ -1991,7 +2001,10 @@ def painter_surface_build(document_json: str | dict[str, Any], group: str = "Cla
             # one small read-back decides whether Painter's direction generator can be trusted
             got, _ = _call_raw("export.maps", {"maps": ["mesh:world_space_normals"], "size": 512}, timeout=120)
             if got and got.get("maps"):
-                S.readback(got["maps"])
+                try:
+                    S.readback(got["maps"])
+                except RuntimeError:   # nothing matched: the build goes on without the check
+                    pass
             S.baked_health.setdefault("world_space_normals", {})
         plan = compile_native(S, doc, scene)
     except Exception as exc:  # noqa: BLE001

@@ -172,18 +172,24 @@ def _install_tile(tile, png: str, name: str, layer_uid=None, fill=None) -> dict:
 
 
 def mesh_info(params: dict[str, Any]) -> dict[str, Any]:
-    """Export the current mesh (cached) and report texture-set resolutions."""
+    """Export the current mesh (cached) and report, per texture set, its resolution, and which
+    texture set each OBJ material is (the OBJ keeps the material name the mesh was imported
+    with, so a renamed texture set does not match it by name)."""
     import os
     import tempfile
 
     import substance_painter.textureset as ts
 
     from . import native
+    from .ops import _tsname
 
-    native.mesh_index(bool(params.get("refresh")))
+    idx = native.mesh_index(bool(params.get("refresh")))
     path = os.path.join(tempfile.gettempdir(), "substance_painter_mcp_mesh.obj")
     res = {}
     for s in ts.all_texture_sets():
-        r = s.get_resolution()
-        res[s.name()] = r.width
-    return {"obj": path, "texture_sets": res}
+        res[_tsname(s)] = s.get_resolution().width
+    out = {"obj": path, "texture_sets": res, "material_map": dict(getattr(idx, "material_map", {}) or {})}
+    unmapped = getattr(idx, "unmapped_materials", None)
+    if unmapped:
+        out["unmapped_materials"] = dict(unmapped)
+    return out

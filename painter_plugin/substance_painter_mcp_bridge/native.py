@@ -484,7 +484,33 @@ def mesh_index(refresh: bool = False) -> mi.MeshIndex:
             raise NativeError(f"Mesh export failed: {result.message}")
         _MESH["index"] = mi.MeshIndex.from_obj(path)
         _MESH["key"] = key
-    return _MESH["index"]
+    idx = _MESH["index"]
+    # the OBJ names materials as imported; texture sets can be renamed at any time since,
+    # so the names are matched again on every call (a few API reads, no export)
+    sets = texture_set_meshes()
+    if sets is not None:
+        mapping, unmapped = mi.material_map(idx.groups_by_material(), sets)
+        if mapping != idx.material_map:
+            idx.apply_material_map(mapping)
+        idx.unmapped_materials = unmapped
+    return idx
+
+
+def texture_set_meshes() -> dict[str, list[str]] | None:
+    """{texture set name: its mesh names}; None if the API cannot list them."""
+    from .ops import _tsname
+
+    try:
+        return {_tsname(s): [str(n) for n in (_try_meshes(s) or ())] for s in textureset.all_texture_sets()}
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _try_meshes(s):
+    try:
+        return list(s.all_mesh_names())
+    except Exception:  # noqa: BLE001 - older API: no mesh names, the name match still works
+        return []
 
 
 def invalidate_mesh() -> None:

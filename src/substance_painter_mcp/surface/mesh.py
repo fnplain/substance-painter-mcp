@@ -15,6 +15,24 @@ class Mesh:
         self.F_area = 0.5 * np.linalg.norm(fn, axis=1)
         self.F_normal = fn / np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-12)
 
+    def rename_materials(self, mapping: dict[str, str]) -> bool:
+        """Rename materials (OBJ names -> Painter texture-set names). Materials that end up with
+        the same name are merged. Always applied to the names the OBJ had, so a later map
+        replaces an earlier one. Returns True if the names changed."""
+        if not hasattr(self, "obj_materials"):
+            self.obj_materials, self.obj_F_mat = list(self.materials), self.F_mat.copy()
+        names: list[str] = []
+        remap = np.zeros(max(len(self.obj_materials), 1), np.int32)
+        for i, m in enumerate(self.obj_materials):
+            new = str((mapping or {}).get(m, m))
+            if new not in names:
+                names.append(new)
+            remap[i] = names.index(new)
+        changed = names != self.materials or not np.array_equal(remap[self.obj_F_mat], self.F_mat)
+        self.materials, self.F_mat = names, remap[self.obj_F_mat].astype(np.int32)
+        self.material_map = {m: n for m, n in (mapping or {}).items() if m in self.obj_materials}
+        return bool(changed)
+
     @property
     def diag(self) -> float:
         """Bounding-box diagonal: the mesh's own length scale (models range from 7 cm toy cars
