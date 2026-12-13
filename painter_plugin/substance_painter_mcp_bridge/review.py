@@ -114,21 +114,50 @@ _DEFAULT_NAME = re.compile(r"^(fill layer|layer|paint layer|folder|group|fill|pa
                            r"(\s+\d+)?$", re.I)
 
 
+def _layer_rows(trees: dict[str, list[dict]]) -> list[dict[str, Any]]:
+    """Every layer (root or in a group; not effects) with its texture set, names from the
+    root down, parent uid (None at the root) and node dict."""
+    rows: list[dict[str, Any]] = []
+
+    def walk(n, ts, names, parent):
+        me = [*names, str(n.get("name"))]
+        rows.append({"uid": n["uid"], "ts": ts, "names": me, "parent": parent, "node": n})
+        for c in n.get("sub_layers") or []:
+            walk(c, ts, me, n["uid"])
+
+    for ts, roots in trees.items():
+        for n in roots:
+            walk(n, ts, [], None)
+    return rows
+
+
+#: how layer paths read in reports, as in layers.find / layers.inspect ("Group > Layer");
+#: a name may itself hold "/" or ">", so each entry also carries its uid
+PATH_SEP = " > "
+
+
+def _where(row: dict[str, Any]) -> dict[str, Any]:
+    return {"uid": row["uid"], "texture_set": row["ts"], "path": PATH_SEP.join(row["names"])}
+
+
 def audit(trees: dict[str, list[dict]], project_resources: list[str], used_resources: list[str],
           own_prefix: str = "claude_") -> dict[str, Any]:
-    """Things worth tidying before hand-off. Returns counts and the first few examples."""
-    flat = flatten(trees)
-    layers = {u: n for u, n in flat.items() if n["slot"] in ("root", "sub_layers")}
-    default_named = [n["path"] for n in layers.values() if _DEFAULT_NAME.match(str(n.get("name") or ""))]
-    hidden = [n["path"] for n in layers.values() if n.get("visible") is False]
-    zero = [n["path"] for n in layers.values() if n.get("opacity") == 0]
-    parents = {n["path"].rsplit("/", 1)[0] for n in layers.values()}
-    empty_groups = [n["path"] for n in layers.values()
-                    if str(n.get("type", "")).lower().startswith("group") and n["path"] not in parents]
-    names: dict[str, int] = {}
-    for n in layers.values():
-        names[n["path"]] = names.get(n["path"], 0) + 1
-    dup = sorted(p for p, c in names.items() if c > 1)
+    """Things worth tidying before hand-off. Returns counts and the first few examples, each
+    {"uid", "texture_set", "path": "Group > Layer"} (names may hold "/": the structure, not
+    the path text, decides parents, empty groups and duplicates)."""
+    rows = _layer_rows(trees)
+    default_named = [_where(r) for r in rows if _DEFAULT_NAME.match(str(r["node"].get("name") or ""))]
+    hidden = [_where(r) for r in rows if r["node"].get("visible") is False]
+    zero = [_where(r) for r in rows if r["node"].get("opacity") == 0]
+    empty_groups = [_where(r) for r in rows
+                    if str(r["node"].get("type", "")).lower().startswith("group")
+                    and not r["node"].get("sub_layers")]
+    siblings: dict[tuple, list[dict[str, Any]]] = {}
+    for r in rows:
+        siblings.setdefault((r["ts"], r["parent"], r["names"][-1]), []).append(r)
+    dup = [{"texture_set": same[0]["ts"], "group": PATH_SEP.join(same[0]["names"][:-1]) or None,
+            "name": same[0]["names"][-1], "uids": [r["uid"] for r in same]}
+           for same in siblings.values() if len(same) > 1]
     used = set(used_resources)
     unused = [r for r in project_resources if r not in used]
     own_unused = [r for r in unused if r.rsplit("/", 1)[-1].startswith(own_prefix)]
@@ -136,7 +165,7 @@ def audit(trees: dict[str, list[dict]], project_resources: list[str], used_resou
     def few(xs):
         return {"count": len(xs), "examples": xs[:8]} if xs else {"count": 0}
 
-    out = {"layers": len(layers), "default_named_layers": few(default_named), "hidden_layers": few(hidden),
+    out = {"layers": len(rows), "default_named_layers": few(default_named), "hidden_layers": few(hidden),
            "zero_opacity_layers": few(zero), "empty_groups": few(empty_groups),
            "duplicate_names_in_same_group": few(dup),
            "unused_project_resources": few(unused), "unused_mask_images_from_this_tool": len(own_unused)}
