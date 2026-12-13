@@ -511,7 +511,7 @@ def test_decal_that_paints_nothing_says_why(tmp_path):
     Image.fromarray(np.full((32, 32), 255, np.uint8)).save(white)
     doc = {"layers": [{"name": "clear", "mask": _decal(str(clear))},
                       {"name": "black", "mask": _decal(str(black))},
-                      {"name": "away", "mask": _decal(str(white), center=[-5, 50, 5])},
+                      {"name": "away", "mask": _decal(str(white), center=[-50, 0, 5])},
                       {"name": "cut", "mask": {"mul": [_decal(str(white)), {"parts": ["Right"]}]}},
                       {"name": "box", "mask": {"box": {"lo": [50, 50, 50], "hi": [60, 60, 60]}}}]}
     res = C.Compiler(mesh, at).compile(doc, str(tmp_path / "o"))
@@ -630,3 +630,86 @@ def test_surface_and_capture_views_agree_for_every_shared_name(tmp_path, parts):
     for name, d in BV.NAMED.items():
         if abs(d[0]) + abs(d[2]) > 0:
             assert BV.view_basis(d)[3][1] > 0, name
+
+
+# -- text/decal projector: it reached only surfaces within half the rectangle's longer side of
+# `center` itself, so text 2.8 units off the surface painted at h >= 1 and vanished at h = 0.8,
+# and a term dropped inside a union was silent (only a whole empty layer was flagged) ---------
+def _plates(tmp_path, gap=3.0):
+    """Two 20x10 plates facing +y, one above the other (y = 0 and y = -gap), each its own UV
+    island: the lower one stands for the far wall of a hollow part, or a second object."""
+    L = []
+    for y in (0.0, -gap):
+        L += [f"v -10 {y} 0", f"v 10 {y} 0", f"v 10 {y} 10", f"v -10 {y} 10"]
+    vt = [(0.05, 0.05), (0.45, 0.05), (0.45, 0.45), (0.05, 0.45), (0.55, 0.55), (0.95, 0.55), (0.95, 0.95), (0.55, 0.95)]
+    L += [f"vt {u} {v}" for u, v in vt] + ["vn 0 1 0", "usemtl M", "g Top", "f 1/1/1 3/3/1 2/2/1",
+                                           "f 1/1/1 4/4/1 3/3/1", "g Bottom", "f 5/5/1 7/7/1 6/6/1",
+                                           "f 5/5/1 8/8/1 7/7/1"]
+    p = tmp_path / "plates.obj"
+    p.write_text("\n".join(L) + "\n")
+    m = load_obj(str(p))
+    return m, {"M": Atlas(m, "M", 256, pad=4)}
+
+
+def _text(word, y, h, **kw):
+    return {"text": {"text": word, "center": [0, y, 5], "right": [1, 0, 0], "up": [0, 0, -1], "height": h, **kw}}
+
+
+def _per_part(mesh, at, res):
+    v = F.read_mask(res["layers"][0]["masks"]["M"]).reshape(-1)[at["M"].vflat] if res["layers"][0]["masks"] else None
+    if v is None:
+        return {"Top": 0.0, "Bottom": 0.0}
+    a = at["M"]
+    return {n: float(v[a.INS & (a.PART == mesh.parts.index(n))].sum()) for n in ("Top", "Bottom")}
+
+
+@pytest.mark.parametrize("y", [2.8, 1.4, 0.0, -1.0, 40.0])
+@pytest.mark.parametrize("h", [0.8, 1.0, 2.0])
+def test_text_snaps_to_the_surface_whatever_its_height_and_offset(tmp_path, y, h):
+    mesh, at = _plates(tmp_path)
+    ref = _per_part(mesh, at, _compile(mesh, at, _text("SAFE", 0.0, h), tmp_path, "ref"))
+    got = _per_part(mesh, at, _compile(mesh, at, _text("SAFE", y, h), tmp_path, f"t{y}_{h}"))
+    assert ref["Top"] > 0 and ref["Bottom"] == 0
+    # the same paint wherever center sits along the axis (in front, on, or behind the surface)
+    assert got["Bottom"] == 0 and abs(got["Top"] - ref["Top"]) <= 0.02 * ref["Top"], (got, ref)
+
+
+def test_projector_paints_only_the_first_surface_it_meets(tmp_path):
+    mesh, at = _plates(tmp_path)
+    # a depth that reaches the lower plate: it is hidden behind the upper one, so stays clean
+    got = _per_part(mesh, at, _compile(mesh, at, _text("SAFE", 1.0, 1.0, depth=10.0), tmp_path, "deep"))
+    assert got["Top"] > 0 and got["Bottom"] == 0
+    # nearest surface to center along the axis: just above the lower plate it is the lower one
+    low = _per_part(mesh, at, _compile(mesh, at, _text("SAFE", -2.5, 1.0), tmp_path, "low"))
+    assert low["Bottom"] > 0 and low["Top"] == 0
+    pj = F.projector(mesh, [0, -2.5, 5], [1, 0, 0], [0, 0, -1], (3, 1))
+    assert abs(pj.d0 - (-0.5)) < 1e-9 and pj.snapped == "center"
+
+
+def test_every_empty_term_of_a_mask_is_named(tmp_path):
+    from substance_painter_mcp.surface.service import warnings
+
+    mesh, at = _plates(tmp_path)
+    off = {"text": {"text": "SEMI", "center": [60, 0, 5], "right": [1, 0, 0], "up": [0, 0, -1], "height": 0.8}}
+    doc = {"layers": [
+        {"name": "Markings", "mask": {"union": [_text("AUTO", 2.8, 1.0), off,
+                                                {"box": {"lo": [50, 50, 50], "hi": [60, 60, 60]}},
+                                                {"mul": [{"parts": ["Bottom"]}, _text("SAFE", 0.0, 1.0)]},
+                                                {"parts": ["Barrel"]}]}},
+        {"name": "Clean", "mask": {"union": [_text("AUTO", 2.8, 1.0), {"parts": ["Top"]}]}}]}
+    comp = C.Compiler(mesh, at)
+    for rnd in range(2):                     # the second compile serves the masks from the cache
+        res = comp.compile(doc, str(tmp_path / f"o{rnd}"))
+        mark, clean = res["layers"]
+        assert rnd == 0 or mark.get("cached")
+        assert mark["coverage"]["M"] > 0 and "warnings" not in clean
+        w = mark["warnings"]
+        assert len(w) == 4, w
+        assert any("text 'SEMI'" in x and "union item 2" in x and "lands on no surface" in x for x in w)
+        assert any("box" in x and "union item 3" in x and "paints nothing" in x for x in w)
+        # the factor that empties a product is named, not the product as well
+        assert any("text 'SAFE'" in x and "union item 4 > mul item 2" in x and "rest of the mask" in x for x in w)
+        assert not any(x.split("covers nothing")[0].endswith("(mul of parts [Bottom], text 'SAFE') ") for x in w)
+        assert any("parts [Barrel]" in x and "no part is named ['Barrel']" in x for x in w)
+        assert not any("AUTO" in x for x in w)
+    assert sum("'Markings'" in x for x in warnings(types.SimpleNamespace(atlases=at), res)) == 4

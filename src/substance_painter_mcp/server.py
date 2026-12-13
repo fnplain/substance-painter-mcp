@@ -1076,16 +1076,45 @@ def painter_get_brush() -> str:
     return _call("paint.get_brush")
 
 
+def _check_lookup_points(points: Any, space: str) -> None:
+    """Refuse lookup points of the wrong shape before asking Painter (the plugin checks too):
+    a 4th number used to pass silently as stroke pressure."""
+    sp = str(space).lower()
+    if sp not in ("uv", "world"):
+        raise ValueError(f"space must be 'uv' or 'world', got {space!r}")
+    dims, key = (2, "uv") if sp == "uv" else (3, "position")
+    shape = "[u, v]" if dims == 2 else "[x, y, z]"
+
+    def num(c: Any) -> bool:
+        return isinstance(c, (int, float)) and not isinstance(c, bool)
+
+    if not isinstance(points, list) or not points:
+        raise ValueError(f"points_json must be a non-empty list of {sp} points, each {shape}")
+    if all(num(c) for c in points):
+        raise ValueError(f"points_json is a list of points: wrap a single point as [{shape}]")
+    for i, raw in enumerate(points):
+        coords = raw.get(key) if isinstance(raw, dict) else raw
+        if not isinstance(coords, list) or len(coords) != dims or not all(num(c) for c in coords):
+            got = f"{len(coords)} values" if isinstance(coords, list) else repr(raw)[:60]
+            raise ValueError(f"point {i}: a {sp} point is exactly {dims} numbers {shape} "
+                             f"(or {{\"{key}\": {shape}}}); got {got}")
+
+
 @mcp.tool()
 def painter_surface_lookup(points_json: str | list[Any], space: str = "uv", refresh_mesh: bool = False) -> str:
     """Map UV or world points to surface positions and normals (no painting).
 
-    Useful to check that UV coordinates land on an island before painting, or to
-    get world positions for painter_set_camera. refresh_mesh re-reads the mesh
-    after it was reloaded.
+    points_json: a list of points. space="uv": [u, v] each (0..1, active texture set);
+    space="world": [x, y, z] each, in scene units (cm for FBX), e.g. [[1.5, 20, -3]].
+    Exactly 2 or 3 numbers per point ({"uv": [..]} / {"position": [..]} also work); anything
+    else is refused. World points return the nearest surface point and its "distance";
+    a "warning" lists points that lie off the mesh. A UV point off every island gives null.
+    Useful to check that UV coordinates land on an island before painting, or to get world
+    positions for painter_set_camera. refresh_mesh re-reads the mesh after it was reloaded.
     """
     try:
         points = _json_arg(points_json, "points_json")
+        _check_lookup_points(points, space)
     except ValueError as exc:
         return json.dumps({"error": str(exc)})
     return _call(
@@ -1484,7 +1513,8 @@ def painter_surface_load(refresh: bool = False) -> str:
     try:
         return json.dumps(_surface().load(info["obj"], info.get("texture_sets"),
                                           material_map=info.get("material_map"),
-                                          unmapped_materials=info.get("unmapped_materials")), indent=2)
+                                          unmapped_materials=info.get("unmapped_materials"),
+                                          baked_mesh_maps=info.get("baked_mesh_maps")), indent=2)
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"error": str(exc)})
 
@@ -1511,7 +1541,10 @@ def painter_surface_view(view: str = "top", mode: str = "parts", fit_json: str |
         mode: parts (colour per part), clay, painted (preview of the last
             painter_surface_paint document), painter (what Painter really shows, after
             painter_surface_readback) or difference (white where Painter's base colour
-            differs from the preview).
+            differs from the preview). parts and clay show only the low-poly mesh: pockets,
+            holes and parting lines that exist only in the baked normal map are invisible.
+            Before placing text or decals, read back "mesh:curvature" and look with
+            mode="painter", channel="mesh:curvature" (the result's "baked_detail" says so).
         channel: for mode painter: any map that was read back ("basecolor", "roughness",
             "mesh:curvature", ...). Maps other than basecolor are shown unlit.
         fit_json: zoom: a part name, list of part names, or [[x,y,z lo], [x,y,z hi]] box.
@@ -1950,11 +1983,13 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
     document: {"layers": [{"name", "fill": {"basecolor": "#rrggbb", "roughness": 0.5,
     "metallic": 0, "height": ..}, "opacity": 1, "texture_sets": [optional filter],
     "mask": <expression>}, ...]}, bottom layer first. Re-sending a layer with the
-    same name updates it in place; the document is kept in the project (painter_surface_document
-    reads it back after a restart). Optional document keys: "mask_bits": 8|16|"auto"
+    same name updates it in place (each result layer says whether its "mask" was compiled or
+    reused, and what changed in "painter"); the document is kept in the project
+    (painter_surface_document reads it back after a restart). Optional document keys: "mask_bits": 8|16|"auto"
     (soft masks are 16-bit by default), "expect_symmetry": true.
 
-    Every call also self-checks each layer: parts it lands on (catch overspill), anomalies
+    Every call also self-checks each layer: every term that covers nothing (named, with
+    the likely cause), parts it lands on (catch overspill), anomalies
     the result would show (breaks across UV seams, lines too thin for the texel grid,
     beading, pinholes, stray specks, sub-texel dots, island-gutter faults, posterised
     gradients), and (with "expect_symmetry": true in the document) left/right symmetry.
@@ -1978,8 +2013,12 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
       {"disc": {"center", "radius", "normal"}}   (roundels, single rivets, bolt heads)
       {"text": {"text", "center", "right", "up", "height", "font"}}  (serials, stencils)
       {"decal": {"image": path, "center", "right", "up", "size": [w, h], "max_angle": 70}}
-          (paints the image's alpha if it has transparency, else its brightness: white paints;
-           projects along -(right x up) onto surfaces facing it)
+          (paints the image's alpha if it has transparency, else its brightness: white paints)
+          text and decal project along -(right x up) onto the surface nearest to center along
+          that axis (center may sit off the surface, in front or behind), painting only the
+          first surface each ray meets within "depth" of it (default: half the rectangle's
+          diagonal) and facing within max_angle. Place them on baked-detail views (see
+          painter_surface_view) so they miss pockets and holes the low-poly does not show.
       {"reference": {"ref_id": "r1", "mode": "color|dark_lines|luma", "color": "#rrggbb", "tol": 0.15}}
           (values taken from a reference picture registered with painter_surface_reference)
       Wear and grime (seam-free; painter_surface_build turns them into Painter's own generators):
@@ -2005,9 +2044,10 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
         checks = check(S, res, symmetric=bool(doc.get("expect_symmetry", False)))
     except Exception as exc:  # noqa: BLE001
         return [json.dumps({"error": str(exc)})]
+    from .surface.service import layer_report
+
     summary: dict[str, Any] = {"compile_seconds": res["seconds"],
-                               "layers": [{"name": L["name"], "coverage": L["coverage"],
-                                           "cached": L.get("cached", False)} for L in res["layers"]],
+                               "layers": [layer_report(L, False) for L in res["layers"]],
                                "self_check": checks}
     if res.get("adjusted"):
         summary["adjusted"] = res["adjusted"]
@@ -2017,6 +2057,7 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
         if applied is None:
             summary["apply_error"] = json.loads(err)
         else:
+            summary["layers"] = [layer_report(L, True) for L in res["layers"]]
             S.remember(applied, res)
             summary["painter"] = applied
             summary["kept_in_project"] = _save_surface_document(

@@ -301,3 +301,64 @@ def test_resend_skips_unchanged_masks(tmp_path):
     a, b = res["layers"]
     assert "unchanged" not in a
     assert b["unchanged"] == ["M"] and b["fill_changed"] is True
+
+
+def test_fill_only_resend_says_the_fill_was_updated(tmp_path):
+    """A re-send that changed only the fill reported "cached": true (and the plugin "kept"),
+    which read as "nothing changed" although Painter's fill was updated."""
+    from substance_painter_mcp.surface.service import layer_report
+
+    s = _session(tmp_path)
+    doc = {"layers": [{"name": "a", "fill": {"basecolor": "#808080"}, "mask": {"parts": ["Left"]}},
+                      {"name": "b", "fill": {"basecolor": "#ff0000"}, "mask": {"parts": ["Right"]}},
+                      {"name": "c", "fill": {"basecolor": "#0000ff"}, "mask": {"parts": ["Left"]}}]}
+    res = s.plan_apply(s.compile(doc, str(tmp_path / "o1")))
+    assert [layer_report(L, True)["painter"] for L in res["layers"]] == ["installed"] * 3
+    assert {layer_report(L, True)["mask"] for L in res["layers"]} == {"compiled"}
+    s.remember({"layers": [{"name": L["name"], "texture_sets": {"M": 10 + i}}
+                           for i, L in enumerate(res["layers"])]}, res)
+    doc["layers"][1]["fill"]["basecolor"] = "#00ff00"                   # b: colour only
+    doc["layers"][2]["mask"] = {"not_parts": ["Left"]}                 # c: mask only
+    res = s.plan_apply(s.compile(doc, str(tmp_path / "o2")))
+    a, b, c = (layer_report(L, True) for L in res["layers"])
+    assert a["mask"].startswith("reused") and a["painter"].startswith("unchanged")
+    assert b["mask"].startswith("reused") and b["painter"] == "fill updated, mask image unchanged (not re-imported)"
+    assert c["mask"] == "compiled" and c["painter"] == "mask image replaced"
+    assert "painter" not in layer_report(res["layers"][0], False)
+    assert "cached" not in a
+
+
+def test_layers_carry_a_mask_effect_name_that_says_what_they_hold(tmp_path):
+    from substance_painter_mcp.surface.compose import describe_mask
+
+    s = _session(tmp_path)
+    doc = {"layers": [{"name": "a", "mask": {"parts": ["Left"]}},
+                      {"name": "b", "mask": {"union": [{"disc": {"center": [5, 0, 5], "radius": 1}},
+                                                       {"text": {"text": "XZ123", "center": [5, 0, 5],
+                                                                 "right": [1, 0, 0], "up": [0, 0, -1], "height": 2}}]}}]}
+    a, b = s.compile(doc, str(tmp_path / "o"))["layers"]
+    assert a["effect_name"] == "parts [Left] (bitmap)"
+    assert b["effect_name"] == "union of disc at [5.0, 0.0, 5.0], text 'XZ123' (bitmap)"
+    assert describe_mask({"invert": {"decal": {"image": "/x/logo.png"}}}) == "invert of decal logo.png"
+    assert describe_mask({"levels": [{"noise": {"scale": 3}}, 0.4, 0.6]}) == "levels of noise"
+
+
+def test_clay_views_point_to_the_baked_detail_they_cannot_show(tmp_path):
+    """Text placed from clay views crossed pockets that exist only in the baked normal map:
+    clay / parts views now say so, and where the detail can be seen, when there is a bake."""
+    p = tmp_path / "m.obj"
+    p.write_text(quads_obj())
+    s = Session()
+    s.load(str(p), {"M": 128})
+    assert "baked_detail" not in s.view("top", "clay", px=200)          # nothing baked: no hint
+    s.load(str(p), {"M": 128}, baked_mesh_maps={"M": ["curvature", "normal_base"]})
+    hint = s.view("top", "clay", px=200)["baked_detail"]
+    assert "low-poly" in hint and 'maps_json=["mesh:curvature"]' in hint and "M has baked maps" in hint
+    assert "baked_detail" in s.view("top", "parts", px=200)
+    s.load(str(p), {"M": 128}, baked_mesh_maps={"M": ["normal_base"]})
+    assert "bake curvature" in s.view("top", "clay", px=200)["baked_detail"]
+    s.painter["mesh:curvature"] = {"M": np.zeros((8, 8), np.float32)}  # read back already
+    hint = s.view("top", "clay", px=200)["baked_detail"]
+    assert 'channel="mesh:curvature"' in hint and "readback" not in hint
+    s.painter["basecolor"] = {"M": np.zeros((8, 8, 3), np.float32)}
+    assert "baked_detail" not in s.view("top", "painter", px=200)

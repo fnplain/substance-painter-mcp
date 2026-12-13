@@ -65,6 +65,14 @@ actual maps, exported at a small size (1024 by default) through an in-memory exp
 
 * `painter_surface_view(mode="painter")` renders the real base colour on the labelled views;
   `channel="roughness"`, `"mesh:curvature"` and so on show any other map that was read back.
+* `clay` and `parts` views render the low-poly mesh only. Pockets, holes and parting lines
+  that exist only in the baked normal map do not show there, so text placed from a clay view
+  can cross a pocket. Read back `"mesh:curvature"` and place text and decals on
+  `painter_surface_view(mode="painter", channel="mesh:curvature")`. A clay or parts view
+  says so in `baked_detail` whenever the project has baked maps (`painter_surface_load` asks
+  Painter which sets have them). Shading clay with the baked normal map instead was left
+  out: Painter's normal map is tangent-space and the engine has no tangent frames to decode
+  it.
 * `compare` (returned by the read-back whenever a paint document exists) lists, per texture
   set, the share of texels where Painter differs from the plan, where they are (parts, world
   position), and the document layers that mostly do not show as planned. Only texels the
@@ -130,9 +138,21 @@ Checked live: Painter keeps the 16-bit precision and reads both depths the same 
   evaluate on fully mirrored texture sets.
 * Decal images paint their alpha when they have transparency (RGBA, LA, a palette with a
   transparent colour) and their brightness otherwise (L, RGB, 16-bit grey, 1-bit, or an
-  alpha that is opaque everywhere): white paints, black does not. A layer that paints
-  nothing says so in the self-check, and for a decal why (an empty image, a projector that
-  meets no surface, or other terms removing it).
+  alpha that is opaque everywhere): white paints, black does not.
+* `text` and `decal` are planar projectors looking along `-(right x up)`. `center` need not
+  lie on the surface: the projector snaps to the surface nearest to `center` along that
+  axis (in front of it or behind it) that faces it within `max_angle` (if nothing under
+  `center` does, a hole, the nearest such surface under the rectangle). It reaches `depth`
+  world units in front of and behind that surface (default: half the rectangle's diagonal)
+  and paints only the first surface each ray meets, so the far wall of a hollow part or a
+  second object behind stays clean. Before, it took surfaces within half the rectangle's
+  longer side of `center` itself: text 2.8 units off a receiver painted at height 1 and
+  vanished at height 0.8.
+* Every term of a mask that covers nothing is named in the self-check with its likely cause
+  (`'Markings': union item 3 (text 'SAFE') covers nothing: it lands on no surface ...`; an
+  empty image, a projector that meets no surface, an unknown part name, other factors of a
+  product removing it), not only a layer that paints nothing at all. Only the deepest empty
+  term is named: a product emptied by one factor names that factor.
 * Paint normals are continuous across UV seams (many assets split shading normals there),
   hard edges sharper than 50 degrees stay hard.
 * Edge wear skips edges the model shades smoothly (`respect_smoothing`), so low-poly smooth

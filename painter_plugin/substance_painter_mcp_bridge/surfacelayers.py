@@ -34,15 +34,18 @@ def apply(params: dict[str, Any]) -> dict[str, Any]:
                     # the mask image did not change: no re-import (each import stays in the .spp)
                     if layer.get("fill_changed") and layer.get("fill"):
                         panels._apply_fill(node, layer.get("fill"))
+                        entry.setdefault("fill_updated", []).append(ts_name)
                     entry["texture_sets"][ts_name] = node.uid()
-                    entry.setdefault("kept", []).append(ts_name)
+                    entry.setdefault("mask_image_kept", []).append(ts_name)
                     continue
                 tile = _udim_key(ts_name)
+                eff_name = layer.get("effect_name")
                 if tile is None:
                     target = _legacy_tile_set(ts_name) or ts_name
-                    r = panels._install_mask(target, png, layer["name"], uids.get(ts_name), layer.get("fill"))
+                    r = panels._install_mask(target, png, layer["name"], uids.get(ts_name), layer.get("fill"),
+                                             effect_name=eff_name)
                 else:
-                    r = _install_tile(tile, png, layer["name"], uids.get(ts_name), layer.get("fill"))
+                    r = _install_tile(tile, png, layer["name"], uids.get(ts_name), layer.get("fill"), eff_name)
                 entry["texture_sets"][ts_name] = r.get("layer_uid")
             out.append(entry)
     return {"layers": out, "seconds": round(time.time() - t0, 2), "single_undo_step": bool(one)}
@@ -81,13 +84,21 @@ def _by_name(ts_key: str, name: str):
         pool = [c for g in groups for c in g.sub_layers()]
     def ours(n):        # only a layer this tool made: its mask holds our bitmap effect
         try:
-            return any(e.get_name() == "lines (bitmap)" for e in n.mask_effects())
+            return any(_our_effect(e.get_name()) for e in n.mask_effects())
         except Exception:  # noqa: BLE001
             return False
 
     hits = [n for n in pool if n.get_name() == want and n.get_type() == ls.NodeType.FillLayer
             and n.has_mask() and ours(n)]
     return hits[0].uid() if len(hits) == 1 else None
+
+
+def _our_effect(name) -> bool:
+    """A mask effect this tool installs: named after its mask, "text 'SAFE' (bitmap)" (or
+    "lines (bitmap)", the one name used before). painter_surface_build's "shape (bitmap)" is
+    another tool's."""
+    name = str(name or "")
+    return name.endswith(" (bitmap)") and name != "shape (bitmap)"
 
 
 def _udim_key(key: str):
@@ -145,7 +156,7 @@ def _tile_mask(node, tset, u: int, v: int) -> None:
     node.set_geometry_mask_enabled_uv_tiles([tile])
 
 
-def _install_tile(tile, png: str, name: str, layer_uid=None, fill=None) -> dict:
+def _install_tile(tile, png: str, name: str, layer_uid=None, fill=None, effect_name=None) -> dict:
     """UDIM texture set: one fill layer per tile, inside a group named after the layer, each
     limited to its tile by a geometry mask and holding that tile's mask image. The image is
     applied in UV projection, which repeats across tiles; the geometry mask keeps only its own."""
@@ -154,7 +165,7 @@ def _install_tile(tile, png: str, name: str, layer_uid=None, fill=None) -> dict:
 
     ts_name, u, v, udim = tile
     if layer_uid is not None:
-        return panels._install_mask(ts_name, png, name, layer_uid, fill)
+        return panels._install_mask(ts_name, png, name, layer_uid, fill, effect_name=effect_name)
     tset = ts.TextureSet.from_name(ts_name)
     stack = tset.get_stack()
     group = next((n for n in ls.get_root_layer_nodes(stack)
@@ -162,7 +173,7 @@ def _install_tile(tile, png: str, name: str, layer_uid=None, fill=None) -> dict:
     if group is None:
         group = ls.insert_group(ls.InsertPosition.from_textureset_stack(stack))
         group.set_name(name)
-    r = panels._install_mask(ts_name, png, f"{name} {udim}", None, fill, group=group.uid())
+    r = panels._install_mask(ts_name, png, f"{name} {udim}", None, fill, group=group.uid(), effect_name=effect_name)
     node = ls.get_node_by_uid(int(r["layer_uid"]))
     if isinstance(node, list):
         node = node[0]
@@ -189,6 +200,12 @@ def mesh_info(params: dict[str, Any]) -> dict[str, Any]:
     for s in ts.all_texture_sets():
         res[_tsname(s)] = s.get_resolution().width
     out = {"obj": path, "texture_sets": res, "material_map": dict(getattr(idx, "material_map", {}) or {})}
+    try:        # which sets have baked maps (detail the low-poly lacks: see painter_surface_view)
+        from .ops import _texture_set_info
+
+        out["baked_mesh_maps"] = {n: list(i.get("mesh_maps") or []) for n, i in _texture_set_info().items()}
+    except Exception:  # noqa: BLE001 - optional: the engine then simply does not know
+        pass
     unmapped = getattr(idx, "unmapped_materials", None)
     if unmapped:
         out["unmapped_materials"] = dict(unmapped)
