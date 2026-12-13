@@ -127,7 +127,11 @@ _RELOAD_REFUSED = ("bridge.reload is not available through the MCP tools: it wou
 
 @mcp.tool()
 def painter_project_info() -> str:
-    """Report the open project: path, mesh, texture sets and resolutions."""
+    """Report the open project: its .spp, mesh, texture sets and resolutions.
+
+    file_path is null (never_saved: true) until the project is saved; a project made from a
+    template then reports the template separately and has no name yet.
+    """
     return _call("project.info")
 
 
@@ -147,8 +151,11 @@ def painter_create_project(
     mesh_map_file_paths_json: str | list | None = None,
     export_path: str | None = None,
     default_save_path: str | None = None,
+    close_current: str = "refuse",
 ) -> str:
     """Create a project from a mesh, with Painter's project settings.
+
+    The new project has no file until painter_save_project(file_path=...) saves it.
 
     Args:
         mesh_file_path: Absolute path to the low-poly mesh (fbx, obj, dae, ply, abc, gltf, glb,
@@ -173,8 +180,12 @@ def painter_create_project(
         mesh_map_file_paths_json: Baked mesh map images to import with the mesh.
         export_path: Default texture export folder of the project.
         default_save_path: Default folder for saving the project.
+        close_current: A project already open: "refuse" (default, an error), "save" (save it
+            to its own .spp and close it) or "discard" (close it, losing unsaved changes).
     """
     params: dict[str, Any] = {"mesh_file_path": mesh_file_path}
+    if close_current and close_current != "refuse":  # left out: older plugins do not know it
+        params["close_current"] = close_current
     try:
         for key, value in (("auto_unwrap", auto_unwrap_json), ("usd", usd_json), ("gltf", gltf_json),
                            ("mesh_map_file_paths", mesh_map_file_paths_json)):
@@ -197,7 +208,8 @@ def painter_create_project(
     if '"error"' in created:
         return created
     try:
-        applied = {k: v for k, v in json.loads(created).items() if k in ("settings", "notes")}
+        applied = {k: v for k, v in json.loads(created).items()
+                   if k in ("settings", "notes", "closed_previous")}
     except ValueError:
         applied = {}
     ready = _wait_until_project_ready()
@@ -210,12 +222,28 @@ def painter_create_project(
 
 
 @mcp.tool()
-def painter_open_project(file_path: str) -> str:
-    """Open an existing .spp project."""
-    opened = _call("project.open", {"file_path": file_path})
+def painter_open_project(file_path: str, close_current: str = "refuse") -> str:
+    """Open an existing .spp project.
+
+    Args:
+        file_path: The .spp to open.
+        close_current: A project already open: "refuse" (default, an error), "save" (save it
+            to its own .spp and close it) or "discard" (close it, losing unsaved changes).
+    """
+    params: dict[str, Any] = {"file_path": file_path}
+    if close_current and close_current != "refuse":  # left out: older plugins do not know it
+        params["close_current"] = close_current
+    opened = _call("project.open", params)
     if '"error"' in opened:
         return opened
-    return _wait_until_project_ready()
+    ready = _wait_until_project_ready()
+    try:
+        closed = json.loads(opened).get("closed_previous")
+        if closed:
+            return json.dumps({**json.loads(ready), "closed_previous": closed}, indent=2, default=str)
+    except (ValueError, AttributeError, TypeError):
+        pass
+    return ready
 
 
 def _wait_until_project_ready(max_wait_seconds: int = 600) -> str:
@@ -250,7 +278,10 @@ def _wait_until_project_ready(max_wait_seconds: int = 600) -> str:
 
 @mcp.tool()
 def painter_save_project(file_path: str | None = None) -> str:
-    """Save the project, optionally to a new path."""
+    """Save the project to its .spp, or to file_path (a .spp) to save it as a new file.
+
+    A project never saved (just created, or made from a template) needs file_path.
+    """
     return _call("project.save", {"file_path": file_path} if file_path else {})
 
 

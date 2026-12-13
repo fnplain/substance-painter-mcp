@@ -206,14 +206,13 @@ class BridgeServer(QtCore.QObject):
 
 
 def _project_dir() -> str | None:
-    """The open project's folder, for the "<project>" allowlist token."""
+    """The open project's folder, for the "<project>" allowlist token. None for a project
+    never saved: Painter reports a project made from a template as being at the template's
+    path, and that folder (Painter's own templates) must not become writable."""
     try:
-        import substance_painter.project as project
-
-        if project.is_open():
-            path = project.file_path()
-            if path:
-                return os.path.dirname(os.path.abspath(path))
+        path = ops.saved_project_path()
+        if path:
+            return os.path.dirname(os.path.abspath(path))
     except Exception:  # noqa: BLE001
         pass
     return None

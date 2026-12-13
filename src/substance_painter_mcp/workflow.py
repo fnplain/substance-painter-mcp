@@ -82,7 +82,7 @@ OUTSIDE_HISTORY = {
     "painter_bake": "bakes mesh maps",
     "painter_bake_sets": "bakes mesh maps",
     "painter_set_baking_parameters": "changes bake settings",
-    "painter_project_file": "writes, reloads or annotates project files",
+    "painter_project_file": "writes, reloads, closes or annotates project files",
     "painter_import_resource": "imports a resource into the project",
     "painter_assets": "writes shelf files",
     "painter_set_resolution": "changes a texture set's size",
