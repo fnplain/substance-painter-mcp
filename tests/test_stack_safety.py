@@ -254,3 +254,45 @@ def test_a_timed_out_request_is_not_sent_again():
         bridge.close()
     finally:
         srv.close()
+
+
+# --------------------------------------------------------------------------- colour spaces
+
+
+def _bitmap_fill(P, tmp_path, color_space):
+    img = tmp_path / "plate_r.png"
+    img.write_bytes(b"png")
+    if P.hist is None:
+        P.use_undo()
+    return P.call("bridge.batch", name="Claude: plate", calls=[
+        {"op": "layers.insert_fill", "params": {"at": "top", "texture_set": "Body", "name": "plate"}},
+        {"op": "fill.set", "params": {"uid": "$0.uid", "channels": {
+            "BaseColor": {"file": str(img), "color_space": color_space}}}}])
+
+
+def test_a_rolled_back_batch_hands_back_no_uid(P, tmp_path):
+    """Live: painter_insert_layer with an unknown colour space returned results [{uid: 4668}]
+    next to rolled_back true, so the uid looked valid but named a node that was undone."""
+    P.use_undo()
+    before = set(F.STATE["nodes"])
+    out = _bitmap_fill(P, tmp_path, "sRGBish")
+    assert out["rolled_back"] is True and out["failed_at"] == 1
+    assert "results" not in out and out["undone_calls"] == ["layers.insert_fill"]
+    assert "uid" not in json.dumps(out)
+    assert set(F.STATE["nodes"]) == before
+    # the error names the colour spaces Painter accepts
+    assert "Invalid colour space 'sRGBish'" in out["error"] and "['sRGB', 'Data']" in out["error"]
+
+
+@pytest.mark.parametrize("given", ["Raw", "linear", "Non-Color", "data"])
+def test_colour_space_aliases_reach_painters_raw_data_name(P, tmp_path, given):
+    out = _bitmap_fill(P, tmp_path, given)
+    assert "failed_at" not in out, out
+    fill = out["results"][1]
+    assert fill["channels"]["BaseColor"]["color_space"] == "Data"
+    assert f"color space {given!r} is not a Painter name; used 'Data'" in fill["warnings"]
+
+
+def test_a_colour_space_painter_knows_is_set_as_given(P, tmp_path):
+    fill = _bitmap_fill(P, tmp_path, "sRGB")["results"][1]
+    assert fill["channels"]["BaseColor"]["color_space"] == "sRGB" and "warnings" not in fill

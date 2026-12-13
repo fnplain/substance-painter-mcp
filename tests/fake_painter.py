@@ -453,6 +453,8 @@ def build() -> dict[str, types.ModuleType]:
             return self.cs
 
         def set_color_space(self, cs):
+            if cs not in ("sRGB", "Data"):  # Painter 12.2, legacy colour management
+                raise ValueError(f"Invalid colorspace '{cs}'")
             self.cs = cs
 
     class SourceReference:

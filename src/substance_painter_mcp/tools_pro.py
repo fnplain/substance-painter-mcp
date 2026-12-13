@@ -49,10 +49,11 @@ def painter_set_fill(uid: int, channels_json: str | dict[str, Any] | None = None
         channels_json: per-channel content, e.g.
             {"BaseColor": "#7a5c3e", "Roughness": 0.65, "Metallic": 0,
              "Height": {"resource": "Grunge Map 003", "parameters": {"Balance": 0.4}},
-             "Normal": {"file": "C:/tex/plate_n.png", "color_space": "NormalXYZLeft"},
+             "Roughness": {"file": "C:/tex/plate_r.png", "color_space": "Data"},
              "Opacity": {"anchor": "Paint mask"}}
             Colours are sRGB as a colour picker shows them ('#rrggbb' or [r, g, b] 0..1); a
-            number is a grey value (roughness 0.65). Channel names accept Roughness /
+            number is a grey value (roughness 0.65). A bitmap's color_space is "sRGB"
+            (colour images) or "Data" (maps read as numbers). Channel names accept Roughness /
             SpecularRoughness, Metallic / BaseMetalness, Emissive / EmissionColor.
             By default the layer's active channels become exactly these channels, so a
             "roughness only" fill does not paint grey base colour over everything below.

@@ -1545,7 +1545,8 @@ def painter_batch(calls_json: str | list[Any], name: str = "Claude: batch", dry_
         name: label of the undo entry in Painter's history.
         dry_run: run everything, return the results and "changes" (layer-stack nodes added,
             removed, changed), then undo it all. Use it to try a risky edit safely.
-        rollback: all or nothing (default): if a call fails, the calls before it are undone.
+        rollback: all or nothing (default): if a call fails, the calls before it are undone
+            (the result then has no uids, only "undone_calls").
         diff: return "changes" for a real run too.
     """
     try:

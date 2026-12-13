@@ -281,6 +281,10 @@ export step rather than needing a separate assembly pass. Maps are named
 positional argument is the colour space, not alpha, so passing RGBA silently sets a
 bogus colour space.
 
+A bitmap source's `set_color_space(name)` takes Painter's names: on 12.2 (legacy colour
+management) `sRGB` and `Data` work and `Raw` is refused with `Invalid colorspace 'Raw'`.
+`fill.set` tries the name as given, then its alias (`Raw`, `linear`, `Non-Color` -> `Data`).
+
 ### Export presets are not shelf resources
 
 `resource.search("u:export")` returns nothing. The built-in presets come from

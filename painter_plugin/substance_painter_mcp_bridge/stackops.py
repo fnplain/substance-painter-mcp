@@ -69,6 +69,48 @@ CHANNEL_ALIASES = {
     "glossiness": ["Glossiness"],
 }
 
+#: Colour spaces Painter 12.2 accepts for a bitmap in a fill channel (seen live: "Raw" is
+#: refused with "Invalid colorspace"). An OCIO / ACE project may offer its config's spaces
+#: too, so any other name is still tried and only Painter's refusal is reported.
+BITMAP_COLOR_SPACES = ("sRGB", "Data")
+#: other spellings (normalised by _norm) -> the Painter name, tried after the name as given
+COLOR_SPACE_ALIASES = {
+    "srgb": "sRGB",
+    "data": "Data",
+    "raw": "Data",
+    "linear": "Data",
+    "noncolor": "Data",
+    "noncolour": "Data",
+    "utilityraw": "Data",
+}
+
+
+def set_color_space(src: Any, name: Any) -> list[str]:
+    """Set a bitmap source's colour space: the name as given, else its alias ("Raw",
+    "linear", "Non-Color" -> "Data"). Returns warnings; an unknown name raises with the list."""
+    if not isinstance(name, str) or not name.strip():
+        raise OpError(f"color_space must be a name such as {list(BITMAP_COLOR_SPACES)}, "
+                      f"got {name!r}.", kind="bad_params")
+    name = name.strip()
+    alias = COLOR_SPACE_ALIASES.get(_norm(name))
+    tries = [name] + ([alias] if alias and alias != name else [])
+    refusal = None
+    for cs in tries:
+        try:
+            src.set_color_space(cs)
+        except Exception as exc:  # noqa: BLE001 - Painter raises ValueError for an unknown name
+            refusal = refusal or exc
+            continue
+        return [] if cs == name else [f"color space {name!r} is not a Painter name; used {cs!r}"]
+    raise OpError(
+        f"Invalid colour space {name!r} (Painter: {refusal}). Use one of "
+        f"{list(BITMAP_COLOR_SPACES)}: sRGB for colour images (base colour, emissive), Data for "
+        "maps read as numbers (roughness, metallic, height, masks); an OCIO "
+        "project also accepts its config's colour spaces.",
+        kind="bad_params",
+    )
+
+
 PROJECTION_CLASSES = {
     "UV": "UVProjectionParams",
     "Triplanar": "TriplanarProjectionParams",
@@ -874,7 +916,7 @@ def apply_fill(
         if isinstance(value, dict) and value.get("color_space"):
             src = node.get_source(ct)
             if hasattr(src, "set_color_space"):
-                src.set_color_space(value["color_space"])
+                warnings += set_color_space(src, value["color_space"])
         if isinstance(value, dict) and (value.get("parameters") or value.get("inputs")):
             src = node.get_source(ct)
             if hasattr(src, "set_parameters"):

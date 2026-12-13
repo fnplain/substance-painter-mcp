@@ -1358,7 +1358,9 @@ def bridge_batch(params: dict[str, Any]) -> dict[str, Any]:
 
     All or nothing: if a call fails, the calls before it are undone (``rollback``: false keeps
     them). ``dry_run``: run everything, report the results and what changed in the layer
-    stacks, then undo it all. ``diff``: report what changed without undoing."""
+    stacks, then undo it all. ``diff``: report what changed without undoing. After a rollback
+    the results are left out (their uids name nodes that were undone): ``undone_calls`` lists
+    the ops that ran."""
     calls = require(params, "calls")
     dry = bool(params.get("dry_run"))
     rollback = bool(params.get("rollback", True))
@@ -1417,6 +1419,13 @@ def bridge_batch(params: dict[str, Any]) -> dict[str, Any]:
                                "still applied; undo in Painter")
         elif dry:
             out["hint"] = "nothing was kept: uids of nodes created in a dry run are no longer valid"
+        else:
+            # the results name nodes that no longer exist: never hand back their uids
+            out["undone_calls"] = [c.get("op") if isinstance(c, dict) else None for c in calls[:len(results)]]
+            del out["results"]
+            out.pop("changes", None)
+            out["hint"] = ("all or nothing: the calls before the failing one were undone, so nothing "
+                           "was kept and no node was created")
     elif failure and results:
         out["hint"] = "earlier calls were kept (rollback off); history.undo reverts them"
     return out
