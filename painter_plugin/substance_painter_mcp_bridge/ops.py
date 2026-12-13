@@ -7,6 +7,7 @@ holding a Python object.
 
 from __future__ import annotations
 
+import os
 import re
 import tempfile
 import time
@@ -335,18 +336,60 @@ def app_info(params: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+#: The template the bridge last created a project from. Painter reports a project created
+#: from a template as being at the template's path (and read only) until it is saved somewhere,
+#: so the template path must never be taken for the project's own file. Cleared on open, close
+#: and save_as.
+_session: dict[str, Any] = {"template": None}
+
+
+def _same_file(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def _project_file() -> tuple[str | None, str | None]:
+    """(the .spp the open project is saved as, the template it was made from while unsaved).
+
+    The saved path is None for a project that has never been saved: Painter reports either no
+    path or, for a project made from a template, the template's .spt (projects are .spp).
+    """
+    path = _try(project.file_path)
+    path = str(path) if path else None
+    template = _session["template"]
+    if path and (path.lower().endswith(".spt") or (template and _same_file(path, template))):
+        return None, template or path
+    return path, (template if path is None else None)
+
+
+def saved_project_path() -> str | None:
+    """The open project's .spp, or None when it has never been saved."""
+    return _project_file()[0] if _try(project.is_open) else None
+
+
+def _needs_saving() -> bool:
+    """Unsaved changes; an unreadable answer counts as yes, so nothing is closed unsaved."""
+    dirty = _try(project.needs_saving)
+    return True if dirty is None else bool(dirty)
+
+
 @op("project.info")
 def project_info(params: dict[str, Any]) -> dict[str, Any]:
+    """The open project. file_path is the .spp it is saved as: null (never_saved) for a project
+    not saved yet, whose template is reported separately and whose name is null until saved."""
     if not project.is_open():
         return {"open": False}
 
+    saved, template = _project_file()
     info: dict[str, Any] = {
         "open": True,
-        "file_path": marshal.value(_try(project.file_path)),
-        "name": marshal.value(_try(project.name)),
+        "file_path": saved,
+        "never_saved": saved is None,
+        "name": marshal.value(_try(project.name)) if saved or not template else None,
         "mesh_path": marshal.value(_try(project.last_imported_mesh_path)),
         "needs_saving": marshal.value(_try(project.needs_saving)),
     }
+    if template:
+        info["template"] = template
     info["texture_sets"] = [
         {
             "name": _tsname(ts),
@@ -387,21 +430,93 @@ def project_status(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _busy_reason() -> str | None:
+    """What keeps the open project from being closed now, if anything."""
+    from .projectops import _reload
+    from .setops import queue_busy
+
+    if _bake_state["running"] or queue_busy():
+        return "a bake is running"
+    if _reload["running"]:
+        return "a mesh reload is running"
+    if _try(project.is_busy):
+        return "Painter is busy (baking, exporting, saving or loading)"
+    return None
+
+
+def _close_project(save: bool = False, discard: bool = False) -> dict[str, Any]:
+    """Close the open project without ever losing unsaved changes by accident: with changes
+    it refuses unless ``save`` (save to its own .spp first) or ``discard``."""
+    if save and discard:
+        raise OpError("Pass save or discard, not both.", kind="bad_params")
+    busy = _busy_reason()
+    if busy:
+        raise OpError(f"Cannot close the project while {busy}. Wait for it to finish "
+                      "(painter_wait_idle) and try again.", kind="busy")
+    dirty = _needs_saving()
+    saved, _template = _project_file()
+    if dirty and not (save or discard):
+        raise OpError("The project has unsaved changes. Save it first (painter_save_project), or "
+                      "close with save=true to save it to its file or discard=true to lose the "
+                      "changes.", kind="unsaved_changes")
+    if dirty and save:
+        if saved is None:
+            raise OpError("The project has never been saved, so there is no file to save it to. "
+                          "Save it with painter_save_project(file_path=\"...spp\") first, or "
+                          "close it with discard to lose the changes.", kind="no_save_path")
+        project.save()
+        if _needs_saving():
+            raise OpError("Saving did not finish, so the project was left open.",
+                          kind="save_failed")
+    native.invalidate_mesh()
+    project.close()
+    _session["template"] = None
+    return {"file_path": saved, "saved": bool(dirty and save),
+            "discarded_changes": bool(dirty and discard)}
+
+
+_CLOSE_CURRENT = ("refuse", "save", "discard")
+
+
+def _make_room(close_current: Any) -> dict[str, Any] | None:
+    """Close the open project before project.create / project.open, as ``close_current``
+    says: refuse (default), save (save to its own .spp, then close) or discard."""
+    mode = str(close_current or "refuse").strip().lower()
+    if mode not in _CLOSE_CURRENT:
+        raise OpError(f"close_current is one of {', '.join(_CLOSE_CURRENT)}, not "
+                      f"{close_current!r}.", kind="bad_params")
+    if not project.is_open():
+        return None
+    if mode == "refuse":
+        saved, _template = _project_file()
+        what = saved or "a project that has never been saved"
+        changes = ", with unsaved changes" if _needs_saving() else ""
+        raise OpError(f"A project is already open ({what}{changes}). Pass close_current=\"save\" "
+                      "to save it and close it first, or close_current=\"discard\" to close it "
+                      "without saving.", kind="project_already_open")
+    return _close_project(save=mode == "save", discard=mode == "discard")
+
+
+def _require_file(path: Any, label: str) -> str:
+    if not Path(str(path)).is_file():
+        raise OpError(f"{label} not found: {path}", kind="bad_params")
+    return str(path)
+
+
 @op("project.create")
 def project_create(params: dict[str, Any]) -> dict[str, Any]:
     """Create a project from a mesh. Settings (all optional): normal_map_format (OpenGL |
     DirectX), tangent_space_mode (PerVertex | PerFragment), project_workflow (Default | UVTile
     for UDIMs | TextureSetPerUVTile), default_texture_resolution, import_cameras,
     mesh_unit_scale, default_save_path, export_path, auto_unwrap (true or options), usd /
-    gltf import options, mesh_map_file_paths, template_file_path."""
+    gltf import options, mesh_map_file_paths, template_file_path. close_current: what to do
+    with a project that is already open (refuse | save | discard; default refuse)."""
     native.invalidate_mesh()
-    if project.is_open():
-        raise OpError(
-            "A project is already open. Close it first or pass a different op.",
-            kind="project_already_open",
-        )
-
-    mesh = require(params, "mesh_file_path")
+    # everything is checked before an open project is closed to make room
+    mesh = _require_file(require(params, "mesh_file_path"), "Mesh file")
+    template = params.get("template_file_path")
+    if template:
+        template = os.path.abspath(_require_file(template, "Template file"))
     try:
         settings, applied, notes = projectsettings.create_settings(
             project, mesh,
@@ -424,47 +539,71 @@ def project_create(params: dict[str, Any]) -> dict[str, Any]:
     if missing:
         raise OpError(f"Mesh map files not found: {missing}", kind="bad_params")
 
+    closed = _make_room(params.get("close_current"))
     project.create(
         mesh_file_path=mesh,
         mesh_map_file_paths=maps,
-        template_file_path=params.get("template_file_path"),
+        template_file_path=template,
         settings=settings,
     )
+    _session["template"] = template or None
     out = project_info({})
     out["settings"] = applied
     if notes:
         out["notes"] = notes
+    if closed:
+        out["closed_previous"] = closed
     return out
 
 
 @op("project.open")
 def project_open(params: dict[str, Any]) -> dict[str, Any]:
+    """Open a .spp. close_current: what to do with a project that is already open (refuse |
+    save | discard; default refuse)."""
     native.invalidate_mesh()
-    if project.is_open():
-        raise OpError("A project is already open.", kind="project_already_open")
-    project.open(require(params, "file_path"))
-    return project_info({})
+    path = _require_file(require(params, "file_path"), "Project file")
+    closed = _make_room(params.get("close_current"))
+    project.open(path)
+    _session["template"] = None
+    out = project_info({})
+    if closed:
+        out["closed_previous"] = closed
+    return out
 
 
 @op("project.save")
 def project_save(params: dict[str, Any]) -> dict[str, Any]:
+    """Save to the project's own .spp, or to file_path (a .spp; mode Full | Incremental). A
+    project that has never been saved (e.g. made from a template) needs file_path."""
     _require_project()
     path = params.get("file_path")
     if path:
+        if str(path).lower().endswith(".spt"):
+            raise OpError("Projects are saved as .spp. To write a template use "
+                          "painter_project_file (action save_template).", kind="bad_params")
         # ProjectSaveMode is Full | Incremental - there is no "Overwrite".
         mode = params.get("mode", "Full")
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         project.save_as(path, _enum_member(project.ProjectSaveMode, mode, "save mode"))
+        _session["template"] = None
     else:
+        saved, template = _project_file()
+        if saved is None:
+            made = f" (it was made from the template {template})" if template else ""
+            raise OpError(f"This project has never been saved{made}, so it has no file of its own "
+                          "to save to. Pass file_path, a .spp to save it as.", kind="no_save_path")
         project.save()
-    return {"saved": True, "file_path": marshal.value(_try(project.file_path))}
+    saved, _template = _project_file()
+    return {"saved": True, "file_path": saved or (os.path.abspath(path) if path else None)}
 
 
 @op("project.close")
 def project_close(params: dict[str, Any]) -> dict[str, Any]:
+    """Close the project. With unsaved changes it refuses unless save (save to its own .spp
+    first; a project never saved must be saved with a file_path first) or discard."""
     _require_project()
-    project.close()
-    return {"open": False}
+    out = _close_project(save=bool(params.get("save")), discard=bool(params.get("discard")))
+    return {"open": False, **out}
 
 
 # ---------------------------------------------------------------------------

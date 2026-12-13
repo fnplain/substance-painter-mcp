@@ -299,6 +299,14 @@ The bridge cannot block waiting for this — the load runs on the same Qt event 
 serves bridge requests, so blocking would deadlock. Hence `project.status` for the client
 to poll; the MCP tools do this automatically.
 
+### A project made from a template reports the template as its file
+
+On 12.2, after `project.create(..., template_file_path=".../Roblox (SurfaceAppearance).spt")`,
+`project.file_path()` returns the template's path and `project.name()` its name, and the
+title bar says "(Read only)" until the project is saved somewhere. Projects are .spp, so the
+bridge treats a .spt path (or the template it created from) as "never saved": `file_path`
+null, the template reported separately, and a save without a new path refused.
+
 ### Opacity and blending need an explicit channel outside mask stacks
 
 `set_opacity(v)` on a normal layer raises a bare `ValueError` that does not name the

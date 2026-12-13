@@ -458,7 +458,7 @@ build does not have (Painter 12.2.0)"), instead of a bare Python error.
 | Tool | Purpose |
 | -- | -- |
 | `painter_status` | Reachability and version check |
-| `painter_project_info` / `painter_create_project` / `painter_open_project` / `painter_save_project` | Project lifecycle; creation takes Painter's settings (normal format, tangent space, UDIM, auto-unwrap, USD / glTF options) |
+| `painter_project_info` / `painter_create_project` / `painter_open_project` / `painter_save_project` | Project lifecycle; creation takes Painter's settings (normal format, tangent space, UDIM, auto-unwrap, USD / glTF options). A project never saved reports `file_path: null` (`never_saved`), and one made from a template names the template separately, so its .spt is never taken for the project's file; saving it needs a `file_path`. With a project already open, create and open refuse unless `close_current` is `save` (to its own .spp) or `discard` |
 | `painter_search_resources` | Find smart materials, generators, masks, export presets |
 | `painter_get_baking_parameters` / `painter_set_baking_parameters` | Inspect and set bake settings, including high-poly path and cage distance |
 | `painter_bake` / `painter_baking_status` | Bake mesh maps (async, with optional wait); status of the bake and the bake queue, cancel |
@@ -492,7 +492,7 @@ build does not have (Painter 12.2.0)"), instead of a bare Python error.
 | `painter_viewport_settings` | Painter's Display Settings by the labels it shows: environment exposure, rotation, blur, opacity, shadows, camera, every post effect and its sliders, TAA, SSS; switch the renderer to Iray or back and set its samples and time. Effects are switched on before their sliders; values Painter clamps are reported |
 | `painter_symmetry` | Paint-tool symmetry: on / off, mirror or radial, axis, plane offset, radial count and angle span, flip U / V, display options (plane, intersection, ...); for a fill layer its own symmetry through the API. Without settings, reads them |
 | `painter_selection` | What is selected (texture set, layers and effects, content / mask / geometry mask / properties, active tool, painting symmetry) or select them |
-| `painter_project_file` | Backup copy, template, mesh export, mesh reload (with auto-unwrap and USD options), notes stored in the .spp |
+| `painter_project_file` | Backup copy, template, mesh export, mesh reload (with auto-unwrap and USD options), notes stored in the .spp, close (refuses with unsaved changes unless `close_current` is `save` or `discard`; the `project.close` op likewise takes `save` / `discard`, and nothing closes while Painter is baking, exporting or loading) |
 | `painter_assets` | Shelves, outdated resources, save smart materials / masks, import to a shelf |
 | `painter_texture_set_tools` | Active texture set, baked mesh maps per set (and what still needs a bake, written out as images on request), UDIM tiles with names and per-tile resolution, external mesh maps, rename a texture set |
 | `painter_bake_sets` | Bake several texture sets in a row, only some maps (e.g. just AO) and at a size for this bake, each set's settings put back afterwards; link or unlink baking settings across sets |

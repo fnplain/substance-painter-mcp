@@ -394,7 +394,7 @@ def painter_project_file(action: str, path: str | None = None, texture_set: str 
                          mesh: str = "base", preserve_strokes: bool = True, import_cameras: bool = False,
                          metadata_json: str | dict | None = None, wait: bool = True,
                          auto_unwrap_json: str | bool | dict | None = None,
-                         usd_json: str | dict | None = None) -> str:
+                         usd_json: str | dict | None = None, close_current: str = "refuse") -> str:
     """Project file operations.
 
     action:
@@ -410,7 +410,14 @@ def painter_project_file(action: str, path: str | None = None, texture_set: str 
                      unless wait=false.
       metadata       notes stored inside the .spp: metadata_json {key: value} to set; returns
                      all keys (survives save / reopen, e.g. the texturing brief).
+      close          close the project. With unsaved changes it refuses unless
+                     close_current="save" (save to its .spp first) or "discard" (lose them).
     """
+    if action == "close":
+        if close_current not in ("refuse", "save", "discard"):
+            return _err(f"close_current is refuse, save or discard, not {close_current!r}")
+        return _call("project.close", {"save": close_current == "save",
+                                       "discard": close_current == "discard"})
     if action == "metadata":
         try:
             md = _json_arg(metadata_json, "metadata_json")
