@@ -441,6 +441,14 @@ def _busy_reason() -> str | None:
         return "a mesh reload is running"
     if _try(project.is_busy):
         return "Painter is busy (baking, exporting, saving or loading)"
+    from .eventops import pending_jobs
+
+    jobs = pending_jobs()
+    if jobs:
+        # a queued layer edit or export would otherwise run on the next project
+        return (f"background job(s) are queued or running: {', '.join(jobs[:5])}"
+                f"{' and more' if len(jobs) > 5 else ''} (painter_jobs: wait for them, or "
+                "cancel the queued ones)")
     return None
 
 
@@ -1548,7 +1556,8 @@ def bridge_batch(params: dict[str, Any]) -> dict[str, Any]:
 
     # every call runs under this connection's session, whatever happens around it
     session = policy.current_session()
-    with scope.modification(params.get("name", "Claude: batch"), params.get("scoped", True)) as one:
+    with scope.batch(), \
+            scope.modification(params.get("name", "Claude: batch"), params.get("scoped", True)) as one:
         for i, call in enumerate(calls):
             try:
                 name = call["op"]
@@ -1835,17 +1844,31 @@ def _undo_stack() -> Any:
     return None
 
 
+def _temporary_entry(text: str) -> bool:
+    """Whether a history entry is one of export.layer's temporary edits (probe and matte
+    fills, the anchor, hidden layers), which it undid itself: redoing one would bring them
+    back into the stack."""
+    from .exportops import TEMP_LABEL
+
+    return TEMP_LABEL in str(text or "")
+
+
 def _history(which: str, params: dict[str, Any]) -> dict[str, Any]:
     _require_project()
     steps = max(1, min(int(params.get("steps", 1)), 50))
     done = 0
     names = []
     stack = _undo_stack()
+    blocked = None
     for _ in range(steps):
         if stack is not None:
             if not (stack.canUndo() if which == "undo" else stack.canRedo()):
                 break
-            names.append(str(stack.undoText() if which == "undo" else stack.redoText()))
+            text = str(stack.undoText() if which == "undo" else stack.redoText())
+            if which == "redo" and _temporary_entry(text):
+                blocked = text
+                break
+            names.append(text)
             stack.undo() if which == "undo" else stack.redo()
             done += 1
             continue
@@ -1856,15 +1879,25 @@ def _history(which: str, params: dict[str, Any]) -> dict[str, Any]:
             name = str(act.text()).replace("&", "").strip()
         except RuntimeError:
             break
+        if which == "redo" and _temporary_entry(name):
+            blocked = name
+            break
         try:
             act.trigger()
         except RuntimeError:
             pass  # the action is rebuilt while the step is applied
         names.append(name)
         done += 1
-    return {which: done, "requested": steps, "steps": names,
-            "via": "undo_stack" if stack is not None else "menu_action",
-            "note": "" if done == steps else f"nothing more to {which}"}
+    out = {which: done, "requested": steps, "steps": names,
+           "via": "undo_stack" if stack is not None else "menu_action",
+           "note": "" if done == steps else f"nothing more to {which}"}
+    if blocked is not None:
+        out["note"] = (f"stopped before {blocked!r}: it is a temporary edit painter_export_layer / "
+                       "probe_mask made and undid (probe or matte fills, an anchor, hidden layers); "
+                       "redoing it would put them back into the stack. Nothing further was redone. "
+                       "Any new edit drops it from the history")
+        out["refused"] = blocked
+    return out
 
 
 @op("history.list")
@@ -1889,6 +1922,8 @@ def history_undo(params: dict[str, Any]) -> dict[str, Any]:
 
 @op("history.redo")
 def history_redo(params: dict[str, Any]) -> dict[str, Any]:
+    """Redo the next ``steps`` undone entries. Stops before an entry export.layer made and
+    undid itself (its temporary probes would come back): ``refused`` names it."""
     return _history("redo", params)
 
 

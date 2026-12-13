@@ -376,3 +376,22 @@ def test_glb_handles_data_uris_and_several_buffers(tmp_path):
     second = doc["bufferViews"][1]
     assert second["byteOffset"] % 4 == 0 and blob[second["byteOffset"]:second["byteOffset"] + 2] == b"XY"
     assert json.loads(json.dumps(doc))["asset"]["version"] == "2.0"
+
+
+def test_docs_match_the_readback_depths_and_the_sandbox():
+    """painter_texture_set_tools says what readback_config does (exr: the other maps at 16f,
+    tiff: deep maps at 32f), and no doc says the exec sandbox cannot edit projections."""
+    from substance_painter_mcp import tools_pro
+
+    info = {"Body": {**INFO["Body"], "mesh_maps": ["curvature"]}}
+    specs = ["basecolor", "height", "mesh:curvature"]
+    depths = {fmt: [m["parameters"]["bitDepth"] for m in _one(X.readback_config(info, specs, 512, "/o", fmt=fmt)[0])[0]]
+              for fmt in ("png", "exr", "tiff")}
+    assert depths == {"png": ["8", "16", "8"], "exr": ["16f", "32f", "16f"], "tiff": ["8", "32f", "8"]}
+    doc = " ".join(tools_pro.painter_texture_set_tools.__doc__.split())
+    assert "16 in png, 32f in exr or tiff" in doc and "(8, or 16f in exr)" in doc
+    root = Path(__file__).resolve().parents[1]
+    for path in (root / "docs" / "api-findings.md", _BRIDGE / "smartmat.py"):
+        text = " ".join(path.read_text(encoding="utf-8").split())
+        assert "sandbox cannot edit" not in text, path
+        assert "sandbox can edit" in text, path

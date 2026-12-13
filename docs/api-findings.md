@@ -571,7 +571,9 @@ the rest is deterministic and scriptable.
   shape_crop_mode, hardness, uv_transformation=UVTransformationParams(scale_mode=Factors,
   scale=[12.92, 12.92], rotation, offset), projection_3d=Projection3DParams(offset, rotation,
   scale))`); `get_projection_parameters()` returns a copy, so a change needs
-  `set_projection_parameters()`. The exec sandbox cannot edit them: `projections.scale` does.
+  `set_projection_parameters()`. The restricted exec sandbox can edit their fields (to plain
+  data) and set them back; `projections.scale` (painter_scale_projections) remains the tool
+  for scaling every fill under some nodes in one undo step.
 * A `.spsm` carries no source-mesh information. Painted strokes and polygon-fill selections
   (all 8 group masks of that material) are stored per face / UV of the source mesh and land on
   unrelated faces of another mesh.

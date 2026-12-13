@@ -298,7 +298,10 @@ def painter_export_layer(uid: int, part: str = "mask", channels_json: str | list
 
     The probes (an anchor point, fill layers, hidden layers) are temporary: they are undone
     afterwards and restore.restored confirms the stacks match the start. Painter still
-    marks the project modified. Refuses while undone steps could be redone (discard_redo).
+    marks the project modified (marked_modified: closing it then asks for save or discard),
+    and the undone probes stay on Painter's redo side until the next edit: painter_undo
+    redo stops before them, Painter's own Redo (Ctrl+Y) would bring them back. Refuses
+    inside a batch, and while undone steps could be redone (discard_redo).
     size: power of two (default the texture set's). out_dir: default a temp folder.
     """
     try:

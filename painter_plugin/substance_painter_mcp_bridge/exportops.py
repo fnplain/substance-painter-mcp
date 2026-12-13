@@ -1336,12 +1336,14 @@ def export_layer(params: dict[str, Any]) -> dict[str, Any]:
     white, for ``channels`` (default the layer's active channels); both renders are written as
     8-bit PNG (the server mattes them). Alpha in every file marks the UV islands (transparent
     padding, no dilation). Every temporary edit is undone afterwards, and ``restored`` says
-    whether the stacks match the start. Refuses inside a batch, and while undone steps could
-    be redone (``discard_redo``: true allows it)."""
+    whether the stacks match the start; the undone edits stay on Painter's redo side until the
+    next edit (history.redo stops before them, Painter's own Redo does not), and a note says
+    so. Refuses inside a batch, and while undone steps could be redone (``discard_redo``: true
+    allows it)."""
     from . import ops, stackops
 
     _require_project()
-    if scope._depth:
+    if scope.in_batch():
         raise OpError("export.layer cannot run inside a batch: its temporary edits must be "
                       "undone on their own", kind="bad_params")
     node = ops._node(require(params, "uid"))
@@ -1367,6 +1369,7 @@ def export_layer(params: dict[str, Any]) -> dict[str, Any]:
                       "discard_redo: true. Nothing was changed.", kind="redo_pending")
     stack = node.get_stack()
     ts = str(stackops._ts_name(node) or "")
+    was_saved = _try(ops.project.needs_saving) is False
     out_dir = os.path.abspath(str(params.get("out_dir") or os.path.join(
         tempfile.gettempdir(), "substance_painter_mcp_layers")))
     os.makedirs(out_dir, exist_ok=True)
@@ -1464,6 +1467,19 @@ def export_layer(params: dict[str, Any]) -> dict[str, Any]:
         out.setdefault("warnings", []).append(
             "the layer stacks do not match the start after undoing the temporary edits: "
             f"{out['restore'].get('left_over', {}).get('summary')}; check the stack")
+    if was_saved and _try(ops.project.needs_saving) is not False:
+        # Painter's flag is not cleared by an undo, and its API cannot clear it
+        out["marked_modified"] = True
+        notes.append("Painter now marks the project as having unsaved changes, although the "
+                     "stacks are as they were: closing it (or opening another project) will ask "
+                     "for close_current / save or discard; saving writes the same content")
+    left = (_try(lambda: [str(hist.text(i)) for i in range(hist.index(), hist.count())]) or []
+            if hist is not None and _try(hist.canRedo) else [])
+    if any(t.startswith(TEMP_LABEL) for t in left):
+        # Painter's API has no way to drop undone entries short of a new edit
+        notes.append("the temporary edits were undone and stay in Painter's redo history: Redo "
+                     "in Painter (Ctrl+Y / Edit > Redo) would bring the probe fills back. "
+                     "painter_undo(redo=true) stops before them, and any new edit clears them")
     if notes:
         out["notes"] = notes
     return out

@@ -234,6 +234,13 @@ def test_export_layer_refusals(P):
         P.call("export.layer", uid=top, bit_depth="32f")
     out = P.call("bridge.batch", calls=[{"op": "export.layer", "params": {"uid": top}}])
     assert "inside a batch" in out["error"]
+    # an unscoped batch opens no ScopedModification, and is still a batch
+    P.state["render"] = _render(P, [])
+    before = F.fingerprint()
+    out = P.call("bridge.batch", scoped=False, calls=[{"op": "export.layer", "params": {"uid": top}}])
+    assert "inside a batch" in out["error"] and not out["results"] and F.fingerprint() == before
+    assert not P.state["exports"]
+    P.state.pop("render")
     # someone else's undone step would be lost: refuse unless told
     P.undo.begin("Fill colour")
     P.undo.end()
@@ -266,6 +273,7 @@ def test_probe_mask_says_whether_a_bare_mask_is_painted(P, value, painted):
     assert got["painted"] is painted and got["probe_restored"] is True
     assert got["coverage"] == (0.5 if painted else 0.0)     # top half of the island
     assert "Polygon Fill" in got["probe_note"] and F.fingerprint() == before
+    assert [n for n in got["probe_notes"] if "Ctrl+Y" in n]      # the probe is not a pure read
 
 
 def test_export_layer_is_in_the_texturing_profile_and_its_folder_is_checked(P):
@@ -288,3 +296,55 @@ def test_an_undo_that_does_not_restore_falls_back_to_cleanup(P, monkeypatch):
     out = P.call("export.layer", uid=top, part="content", channels=["roughness"], out_dir=str(P.tmp / "o"))
     assert out["restore"] == {"via": "cleanup", "restored": True}
     assert F.fingerprint() == before
+
+
+def test_redo_stops_before_the_undone_probes(P):
+    """export.layer undoes its probes, which leaves them on Painter's redo side: history.redo
+    must not bring the probe fill and anchor back, and the result says Painter's own Redo
+    would."""
+    under, top = _stack(P)
+    P.call("layers.edit", uid=under, visible=False)
+    P.undo.begin("Fill colour")                 # one of the person's edits, then undone
+    P.undo.end()
+    P.undo.undo()
+    P.state["render"] = _render(P, [])
+    before = F.fingerprint()
+    out = P.call("export.layer", uid=top, discard_redo=True, out_dir=str(P.tmp / "o"))
+    assert any("Ctrl+Y" in n and "any new edit clears them" in n for n in out["notes"])
+    assert P.undo.canRedo()
+    got = P.call("history.redo", steps=3)
+    assert got["redo"] == 0 and got["refused"].startswith("Claude: export layer (temporary)")
+    assert "would put them back" in got["note"]
+    assert F.fingerprint() == before and P.named("mcp_probe") is None
+    # an ordinary redo still works
+    P.undo.begin("Mine")
+    P.undo.end()
+    P.undo.undo()
+    assert P.call("history.redo")["redo"] == 1
+
+
+def test_no_redo_note_when_nothing_is_left_to_redo(P, monkeypatch):
+    from substance_painter_mcp_bridge import ops
+
+    monkeypatch.setattr(ops, "_undo_stack", lambda: None)      # cleaned up directly
+    under, top = _stack(P)
+    P.state["render"] = _render(P, [])
+    out = P.call("export.layer", uid=top, out_dir=str(P.tmp / "o"))
+    assert not any("Ctrl+Y" in n for n in out.get("notes", []))
+
+
+def test_a_saved_project_marked_modified_by_the_probes_is_reported(P, monkeypatch):
+    from substance_painter_mcp_bridge import ops
+
+    # like Painter (and fake_painter's history): an edit sets the flag, an undo keeps it
+    monkeypatch.setattr(ops.project, "needs_saving", lambda: bool(F.STATE.get("needs_saving")))
+    under, top = _stack(P)
+    P.state["render"] = _render(P, [])
+    F.STATE["needs_saving"] = False                  # just saved
+    out = P.call("export.layer", uid=top, out_dir=str(P.tmp / "o"))
+    assert out["restore"]["restored"] and out["marked_modified"] is True
+    assert any("unsaved changes" in n and "save or discard" in n for n in out["notes"])
+    # already modified before: nothing new to say
+    out = P.call("export.layer", uid=top, out_dir=str(P.tmp / "o"))
+    assert "marked_modified" not in out
+    assert not any("unsaved changes" in n for n in out["notes"])

@@ -78,6 +78,7 @@ OUTSIDE_HISTORY = {
     "painter_export_engine": "writes texture files",
     "painter_export": "writes texture files",
     "painter_export_mesh": "writes mesh files",
+    "painter_export_layer": "writes image files (and marks the project modified)",
     "painter_export_presets": "writes or removes export presets",
     "painter_bake": "bakes mesh maps",
     "painter_bake_sets": "bakes mesh maps",
@@ -728,6 +729,8 @@ def is_read_only(tool: str, args: dict[str, Any] | None) -> bool:
         return True
     if tool == "painter_baking_status":     # cancel stops bakes
         return not args.get("cancel")
+    if tool == "painter_inspect_layer" and args.get("probe_mask"):
+        return False                         # temporary edits, files, the modified flag
     if tool in READ_ONLY_TOOLS:
         return True
     action = args.get("action")
@@ -793,6 +796,9 @@ def outside_history(step: dict[str, Any], args: dict[str, Any] | None = None) ->
             return "waits for Painter events" if args.get("action") == "wait" else None
         if tool == "painter_baking_status":
             return "cancels bakes" if args.get("cancel") else None
+        if tool == "painter_inspect_layer":
+            return ("renders the mask through temporary edits (undone), writes temporary files "
+                    "and marks the project modified") if args.get("probe_mask") else None
         return OUTSIDE_HISTORY.get(tool)
     if step.get("op"):
         return _op_outside(step["op"], args)

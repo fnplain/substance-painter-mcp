@@ -232,6 +232,13 @@ def mask_probe(call, uid: int, mask: dict[str, Any]) -> dict[str, Any]:
         shutil.rmtree(tmp, ignore_errors=True)
     out: dict[str, Any] = {"coverage": stats.get("coverage"), "probe": stats,
                            "probe_restored": (got.get("restore") or {}).get("restored")}
+    # what the temporary edits leave behind: the modified flag, the redo entries
+    side = [n for n in got.get("notes") or [] if not str(n).startswith("grey =")
+            and not str(n).startswith("inside group")]
+    if side:
+        out["probe_notes"] = side
+    if got.get("marked_modified"):
+        out["probe_marked_modified"] = True
     bg = str(mask.get("background") or "").lower()
     plain = 0.0 if bg == "black" else 1.0
     differs = stats.get("texels", 0) > 0 and max(abs(stats["min"] - plain),
@@ -255,7 +262,9 @@ def painter_inspect_layer(uid: int, deep: bool = False, probe_mask: bool = False
 
     mask.may_hold_paint is a guess (the API cannot read mask pixels). probe_mask=true renders
     the mask through a temporary probe (undone afterwards) and adds mask.coverage and, for a
-    mask with no effects, mask.painted: true / false."""
+    mask with no effects, mask.painted: true / false. The probe is not a pure read: Painter
+    marks the project modified (closing then asks for save or discard; mask.probe_notes says
+    so) and the undone probe stays on Painter's redo side until the next edit."""
     got, err = _call_raw("layers.inspect", {"uid": uid, "deep": deep})
     if got is None:
         return err
@@ -497,6 +506,18 @@ def painter_project_file(action: str, path: str | None = None, texture_set: str 
     if action == "close":
         if close_current not in ("refuse", "save", "discard"):
             return _err(f"close_current is refuse, save or discard, not {close_current!r}")
+        # a plugin from before the close guard ignores save / discard and closes at once,
+        # losing unsaved changes; its project.info has no never_saved
+        info, err = _call_raw("project.info", {})
+        if info is None:
+            return err
+        if info.get("open") and "never_saved" not in info:
+            return json.dumps({
+                "error": "The Painter plugin is older than this server: its project.close closes "
+                         "at once, without checking for unsaved changes, saving or waiting for a "
+                         "bake. Nothing was closed. Update the plugin (copy painter_plugin into "
+                         "Painter's python/plugins folder and reload it), or close the project in "
+                         "Painter yourself.", "kind": "plugin_outdated"}, indent=2)
         return _call("project.close", {"save": close_current == "save",
                                        "discard": close_current == "discard"})
     if action == "metadata":
@@ -594,8 +615,9 @@ def painter_texture_set_tools(action: str, texture_set: str | None = None,
                        but not baked. export_dir writes the baked maps (or map) there at
                        size (default the bake size), file_format (png; exr, tiff...) and
                        bit_depth (8, 16, 16f, 32f). Default: Position, WorldSpaceNormal and
-                       Height at 16 bit (32f in exr), since 8 bit is too coarse to rebuild
-                       positions or normals; the rest at 8. Written depths are checked.
+                       Height at the format's deepest depth (16 in png, 32f in exr or tiff),
+                       since 8 bit is too coarse to rebuild positions or normals; the rest at
+                       its lowest (8, or 16f in exr). Written depths are checked.
       mesh_map         use an external image as a baked map (map: AO, Curvature, Normal, ID,
                        Position, Thickness, WorldSpaceNormal, Height, Opacity, BentNormals) from
                        file_path or resource; clear=true unsets it. Generators then use it.

@@ -371,7 +371,69 @@ def test_project_file_close_action(P, tools):
     assert out["saved"] is True and not P.state["open"] and P.made() == ["save", "close"]
 
 
+def test_project_file_close_refuses_a_plugin_without_the_close_guard(P, tools, monkeypatch):
+    """An older plugin's project.close ignores save / discard and closes at once: never send
+    it a close that could lose work."""
+    server, tools_pro = tools
+    _dirty_open(P)
+    real = server._bridge.call
+    sent = []
+
+    def older(op, params=None, timeout=None):
+        sent.append(op)
+        got = real(op, params, timeout)
+        if op == "project.info":                 # as before the close guard
+            got = {k: v for k, v in got.items() if k not in ("never_saved", "template")}
+        return got
+
+    monkeypatch.setattr(server._bridge, "call", older)
+    for mode in ("refuse", "save", "discard"):
+        out = json.loads(tools_pro.painter_project_file("close", close_current=mode))
+        assert out["kind"] == "plugin_outdated" and "Nothing was closed" in out["error"]
+    assert "project.close" not in sent and P.state["open"] and "close" not in P.made()
+    # the current plugin: the guard answers
+    monkeypatch.setattr(server._bridge, "call", real)
+    assert json.loads(tools_pro.painter_project_file("close"))["kind"] == "unsaved_changes"
+
+
 def test_workflow_trial_skips_closing():
     from substance_painter_mcp import workflow as W
     assert W.outside_history({"tool": "painter_project_file", "args": {"action": "close"}})
     assert W.outside_history({"op": "project.close"})
+
+
+def _job(params):
+    from substance_painter_mcp_bridge import registry
+
+    return registry.dispatch("jobs.start", params)
+
+
+def test_close_refuses_while_a_job_is_queued_or_running(P, monkeypatch):
+    """A queued job (a layer edit, an export) would run on whatever project is open next."""
+    from substance_painter_mcp_bridge import eventops
+
+    queue: list = []
+    monkeypatch.setattr(eventops, "_schedule", queue.append)
+    P.call("project.open", file_path=P.spp)
+    job = _job({"kind": "op", "op": "app.info"})
+    msg = refused(P, "busy", "project.close", discard=True)
+    assert f"job {job['id']} (app.info, queued)" in msg and "painter_jobs" in msg
+    refused(P, "busy", "project.open", file_path=P.spp, close_current="discard")
+    assert P.state["open"] and "close" not in P.made()
+    eventops._state()["jobs"][job["id"]]["state"] = "running"
+    assert "app.info, running" in refused(P, "busy", "project.close", discard=True)
+    eventops._state()["jobs"][job["id"]]["state"] = "queued"
+    queue.pop()()                                  # the job runs: nothing holds the close back
+    assert P.call("jobs.status", id=job["id"])["state"] == "done"
+    assert P.call("project.close", discard=True)["open"] is False
+
+
+def test_a_job_may_close_the_project_itself(P, monkeypatch):
+    from substance_painter_mcp_bridge import eventops
+
+    queue: list = []
+    monkeypatch.setattr(eventops, "_schedule", queue.append)
+    P.call("project.open", file_path=P.spp)
+    job = _job({"kind": "op", "op": "project.close", "params": {"discard": True}})
+    queue.pop()()
+    assert P.call("jobs.status", id=job["id"])["state"] == "done" and not P.state["open"]

@@ -13,7 +13,8 @@ over to another mesh:
   the inserted fills' tiling by target / source in the same undo step.
 
 ``projections.scale`` multiplies the tiling of every matching fill under some nodes, in one
-undo step (the exec sandbox cannot edit projection parameters).
+undo step. The exec sandbox can edit one fill's projection parameters too (get, change the
+dataclass fields, set back); this op is the bulk tool for a whole stack.
 """
 from __future__ import annotations
 

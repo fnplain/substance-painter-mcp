@@ -1631,7 +1631,9 @@ def painter_batch(calls_json: str | list[Any], name: str = "Claude: batch", dry_
 @mcp.tool()
 def painter_undo(steps: int = 1, redo: bool = False) -> str:
     """Undo (or redo) history steps in Painter. A painter_surface_paint document, a
-    painter_surface_build stack and a painter_batch are each one step."""
+    painter_surface_build stack and a painter_batch are each one step. Redo stops before the
+    temporary edits painter_export_layer / probe_mask made and undid (they would put probe
+    fills back into the stack) and says so in "refused"."""
     return _call("history.redo" if redo else "history.undo", {"steps": steps})
 
 
