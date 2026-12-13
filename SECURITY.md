@@ -30,8 +30,9 @@ Knowing this helps you judge a report, and run the tool safely.
   Painter JavaScript, no Python internals, and no Painter calls that take a file path.
   Code can set properties that Painter's objects define and the fields of Painter's
   parameter objects (dataclasses from `substance_painter`, such as projection
-  parameters), and only to plain data. It cannot add attributes, replace methods, or
-  change classes and modules. `getattr` follows the same name rules as `obj.name`. `type()`
+  parameters), and only to plain data, stored as a copy (a class counts as Painter's only
+  when it is the class Painter's module holds, not because it claims that module's name).
+  It cannot add attributes, replace methods, or change classes and modules. `getattr` follows the same name rules as `obj.name`. `type()`
   is not available, because it would hand out classes the sandbox withholds; `type_name()`
   returns the class name as a string instead.
   The sandbox is a strong guard, not a proof: code can still freeze Painter with a very

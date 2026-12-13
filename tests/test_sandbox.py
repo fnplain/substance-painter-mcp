@@ -1024,6 +1024,26 @@ def test_a_checked_method_loop_still_runs_fast_enough():
 # ---------------------------------------------------------------------------
 
 
+_REGISTERED: dict[str, object] = {}
+
+
+def _register(name, module):
+    """Put a fake module into sys.modules until the test ends (see _unregister)."""
+    _REGISTERED.setdefault(name, sys.modules.get(name, _REGISTERED))
+    sys.modules[name] = module
+
+
+@pytest.fixture(autouse=True)
+def _unregister():
+    yield
+    for name, old in _REGISTERED.items():
+        if old is _REGISTERED:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = old
+    _REGISTERED.clear()
+
+
 def make_value_root():
     """make_root plus layerstack dataclasses shaped like Painter 12.2's projection
     parameters, a node that stores them, and look-alikes that must stay read-only."""
@@ -1086,6 +1106,9 @@ def make_value_root():
     FillNode.__module__ = here
 
     node = FillNode()
+    # like Painter's: the classes are what their modules hold (a field store checks that)
+    _register("substance_painter", root)
+    _register(here, ls)
     ls.ScaleMode, ls.UVTransformationParams = ScaleMode, UVTransformationParams
     ls.TriplanarProjectionParams, ls.UVTile, ls.WithMethod = (
         TriplanarProjectionParams, UVTile, WithMethod)
@@ -1157,6 +1180,74 @@ def test_value_object_stores_stay_narrow(code, why):
     assert node.stored == before
     assert root.layerstack.UVTransformationParams.rotation == 0.0
     assert root.layerstack.TriplanarProjectionParams.hardness == 0.5
+
+
+@pytest.mark.parametrize("code", [
+    # a class claiming Painter's module is not Painter's: it is not what the module holds
+    "import collections\nNT = collections.namedtuple('P', 'a', module='substance_painter.layerstack')\n"
+    "pr.hardness = NT(len)",
+    "import collections\nNT = collections.namedtuple('UVTile', 'a', module='substance_painter.layerstack')\n"
+    "pr.hardness = NT(len)",
+    "class P:\n    __module__ = 'substance_painter.layerstack'\npr.hardness = P()",
+    "import collections\nNT = collections.namedtuple('P', 'a', module='substance_painter.layerstack')\n"
+    "from dataclasses import replace\npr = replace(pr, hardness=NT(len))",
+])
+def test_a_class_claiming_painters_module_is_not_data(code):
+    root, node, _ = make_value_root()
+    before = copy.deepcopy(node.stored)
+    with pytest.raises(REFUSED + (S.RefusedName,)):
+        S.run("pr = layerstack.get_fill().get_projection_parameters()\n" + code + "\n"
+              "layerstack.get_fill().set_projection_parameters(pr)", S.painter_api(root), timeout=5)
+    assert node.stored == before
+
+
+def test_painter_classes_are_found_where_their_module_holds_them():
+    root, _, _ = make_value_root()
+    ls = root.layerstack
+    assert S._from_painter(ls.UVTransformationParams) and S._from_painter(ls.ScaleMode)
+    fake = collections.namedtuple("UVTransformationParams", "a", module="substance_painter.layerstack")
+    assert not S._from_painter(fake)
+    # a compiled submodule that sys.modules does not list is reached from its package
+    sub = types.ModuleType("substance_painter.hidden")
+    sub.Thing = type("Thing", (), {"__module__": "substance_painter.hidden"})
+    root.hidden = sub
+    assert S._from_painter(sub.Thing)
+    Nested = type("Inner", (), {"__module__": "substance_painter.hidden", "__qualname__": "Thing.Inner"})
+    assert not S._from_painter(Nested)
+    sub.Thing.Inner = Nested
+    assert S._from_painter(Nested)
+
+
+@pytest.mark.parametrize("code", [
+    "lst = [1.0, 1.0]\npr.uv_transformation.scale = lst\nlst.append(print)",
+    "lst = [1.0]\npr.uv_transformation.scale = [lst, 2.0]\nlst.append(print)",
+    "lst = [1.0, 1.0]\nfrom dataclasses import replace\n"
+    "pr.uv_transformation = replace(pr.uv_transformation, scale=lst)\nlst.append(print)",
+])
+def test_a_stored_list_is_a_copy_the_code_does_not_hold(code):
+    root, node, _ = make_value_root()
+    S.run("pr = layerstack.get_fill().get_projection_parameters()\n" + code + "\n"
+          "layerstack.get_fill().set_projection_parameters(pr)", S.painter_api(root), timeout=5)
+    scale = node.stored.uv_transformation.scale
+
+    def plain(v):
+        return all(plain(x) for x in v) if isinstance(v, (list, tuple)) else isinstance(v, float)
+    assert plain(scale) and scale, scale
+
+
+def test_an_augmented_store_does_not_extend_the_field_in_place():
+    root, node, _ = make_value_root()
+    with pytest.raises(S.RefusedName, match="not data"):
+        S.run("pr = layerstack.get_fill().get_projection_parameters()\n"
+              "uv = pr.uv_transformation\nkept = uv.scale\n"
+              "try:\n    uv.scale += [print]\nfinally:\n"
+              "    layerstack.get_fill().set_projection_parameters(pr)", S.painter_api(root), timeout=5)
+    assert node.stored.uv_transformation.scale == [1.0, 1.0]
+    out, node = run_values("pr = layerstack.get_fill().get_projection_parameters()\n"
+                           "pr.uv_transformation.scale += [3.0]\n"
+                           "layerstack.get_fill().set_projection_parameters(pr)\n"
+                           "result = pr.uv_transformation.scale")
+    assert out["result"] == [1.0, 1.0, 3.0] == node.stored.uv_transformation.scale
 
 
 def test_private_fields_and_names_are_refused_up_front():

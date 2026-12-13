@@ -66,7 +66,10 @@ Defence in depth
    itself uses, cannot be monkeypatched). The one other store allowed is a declared field of
    a Painter value object (see :func:`_value_field`): an instance of a dataclass defined in
    the ``substance_painter`` package, such as ``layerstack.UVTransformationParams``, set to
-   plain data (see :func:`_field_value_refusal`). On top, :func:`run` traces the sandbox's
+   plain data (see :func:`_field_value_refusal`); lists and tuples are stored as fresh
+   copies, so the code keeps no reference to them. A class counts as Painter's only when it
+   is the object its module holds under its qualified name, not because its
+   ``__module__`` says so (:func:`_at_home`). On top, :func:`run` traces the sandbox's
    own frames with :func:`sys.settrace` and raises :class:`SandboxTimeout` on the first line
    event past the deadline.
 6. **Replacements.** ``getattr`` is a checked version (:func:`_safe_getattr`): the same
@@ -96,7 +99,8 @@ Limits (honest)
   ``len``), and lazy iterators a library built around a foreign function (a ``map`` object
   Painter made over ``os.system`` would call it when iterated).
   Every check is by module name: an object of a class Painter defines with ``__module__``
-  set to its own package passes, whatever it does.
+  set to its own package passes, whatever it does. (Field stores go further: the class must
+  be the one its module holds, see :func:`_at_home`.)
 * Checking costs time: one extra Python call per call, attribute read, subscript and item
   taken from an iterable (each also a call event for the tracer). A tight loop of method
   calls runs about twice as long as without the checks; loops over ``range()`` and plain
@@ -106,7 +110,9 @@ Limits (honest)
   guarded, since they are not sandbox code) can be registered as Painter callbacks; they can
   only call what restricted code could call anyway. The plain-data rule for fields of Painter
   value objects covers stores and ``dataclasses.replace``, not their constructors, which take
-  any value the code holds (as every Painter call does).
+  any value the code holds (as every Painter call does), and not the methods and item
+  stores of a list read back from a field (``pr.scale.append(x)``, ``pr.scale[0] = x``:
+  the list is the field's own, as any mutable value Painter returns).
 * The deadline is wall-clock time, including time spent inside Painter's API.
 """
 
@@ -1494,12 +1500,42 @@ _FIELD_DATA = ("numbers, strings, None, Painter enums and value objects, or list
 
 def _from_painter(kind: type, packages: Iterable[str] = ("substance_painter",)) -> bool:
     """Whether the class ``kind`` is defined in one of Painter's packages (exact package
-    name: ``substance_painter_mcp_bridge`` is not Painter's)."""
+    name: ``substance_painter_mcp_bridge`` is not Painter's) and really is the class found
+    there (see :func:`_at_home`): ``__module__`` alone is a claim any class can make, such
+    as ``collections.namedtuple(..., module="substance_painter.layerstack")``."""
     try:
         module = _MODULE(kind)
     except Exception:  # noqa: BLE001
         return False
-    return isinstance(module, str) and module.partition(".")[0] in packages
+    return (isinstance(module, str) and module.partition(".")[0] in packages
+            and _at_home(kind, module))
+
+
+def _at_home(kind: type, module: str) -> bool:
+    """Whether ``kind`` is the object its module holds under its ``__qualname__``: the
+    module from ``sys.modules`` (or reached from its top package, for a compiled submodule
+    that is not registered there), then each dotted part of the qualified name from the
+    namespace's own ``__dict__`` (no ``__getattr__``, no descriptors). A class made at run
+    time, or one defined in a function (``<locals>``), is not at home."""
+    try:
+        qualname = _QUALNAME(kind)
+        if not isinstance(qualname, str) or "<" in qualname:
+            return False
+        found = sys.modules.get(module)
+        if found is None:
+            top, *rest = module.split(".")
+            found = sys.modules.get(top)
+            for part in rest:
+                found = vars(found).get(part) if found is not None else None
+                if not isinstance(found, types.ModuleType):
+                    return False
+        for part in qualname.split("."):
+            if found is None:
+                return False
+            found = (vars(found) if isinstance(found, (types.ModuleType, type)) else {}).get(part)
+        return found is kind
+    except Exception:  # noqa: BLE001 - when in doubt, not Painter's
+        return False
 
 
 def _value_field(obj: Any, attr: str) -> Any:
@@ -1547,6 +1583,18 @@ def _field_value_refusal(value: Any, depth: int = 0) -> str | None:
     except Exception:  # noqa: BLE001 - when in doubt, refuse
         pass
     return f"{_describe(value)} cannot be stored in a field (allowed: {_FIELD_DATA})"
+
+
+def _field_copy(value: Any, depth: int = 0) -> Any:
+    """A fresh copy of the lists and tuples in a value bound for a field, so the code keeps
+    no reference to what is stored (``lst = [1.0]; pr.scale = lst; lst.append(f)``). Copies
+    only as far as :func:`_field_value_refusal` accepts: anything deeper or larger is
+    returned as it is, and that check refuses it."""
+    kind = type(value)
+    if (kind is list or kind is tuple) and depth < 4 and len(value) <= _MAX_FIELD_ITEMS:
+        items = [_field_copy(item, depth + 1) for item in value]
+        return items if kind is list else tuple(items)
+    return value
 
 
 def _field_store_refusal(obj: Any, field: Any, value: Any) -> str | None:
@@ -1613,14 +1661,16 @@ def _safe_replace(obj: Any, /, **changes: Any) -> Any:
     if isinstance(obj, type) or not _from_painter(type(obj)) or not _is_dataclass(type(obj)):
         raise TypeError("dataclasses.replace() in restricted mode takes a Painter value object "
                         f"(such as layerstack.UVTransformationParams), not {_describe(obj)}")
+    copied = {}
     for name, value in changes.items():
         field = _value_field(obj, name) if isinstance(name, str) else None
         if field is None:
             raise TypeError(f"{type(obj).__name__} has no field {name!r}")
+        copied[name] = value = _field_copy(value)
         why = _field_value_refusal(value)
         if why:
             raise TypeError(f"cannot set {name!r} in restricted mode: {why}")
-    return _check(dataclasses.replace(obj, **changes))
+    return _check(dataclasses.replace(obj, **copied))
 
 
 def _is_dataclass(kind: type) -> bool:
@@ -1710,6 +1760,8 @@ class _Session:
                     pass
 
         def checked_setattr(obj: Any, attr: str, value: Any) -> None:
+            if _value_field(obj, attr) is not None:
+                value = _field_copy(value)     # checked and stored: the same fresh copy
             why = _setattr_refusal(obj, attr, value)
             if why:
                 raise RefusedName(f"cannot set {attr!r} on {_kind(obj)} in restricted "
@@ -1719,7 +1771,13 @@ class _Session:
         def checked_augattr(obj: Any, attr: str, op: str, value: Any) -> None:
             why = _setattr_refusal(obj, attr, None)
             if not why:
-                value = _INPLACE[op](_check(getattr(obj, attr)), value)
+                current = _check(getattr(obj, attr))
+                if _value_field(obj, attr) is not None:
+                    # ``pr.scale += [f]`` would extend the stored list in place before the
+                    # result is checked: work on a copy, and store a copy of the result
+                    value = _field_copy(_INPLACE[op](_field_copy(current), value))
+                else:
+                    value = _INPLACE[op](current, value)
                 why = _setattr_refusal(obj, attr, value)
             if why:
                 raise RefusedName(f"cannot set {attr!r} on {_kind(obj)} in restricted "

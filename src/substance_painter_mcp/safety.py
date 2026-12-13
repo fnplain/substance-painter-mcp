@@ -209,7 +209,8 @@ EXEC_DOCS = {
         pr = node.get_projection_parameters()
         pr.uv_transformation.scale = [2.0, 2.0]
         node.set_projection_parameters(pr)
-    You cannot add attributes, replace methods, or change classes and modules.
+    A list or tuple is stored as a copy (changing yours afterwards does not change the
+    field). You cannot add attributes, replace methods, or change classes and modules.
 
     Args:
         code: the Python to run.
