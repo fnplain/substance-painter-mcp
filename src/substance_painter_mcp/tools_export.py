@@ -1,13 +1,15 @@
 """Export tools: textures for every texture set with any preset, export presets saved into
-Painter, and mesh export (glTF / GLB with textures wired in).
+Painter, mesh export (glTF / GLB with textures wired in), and one layer's mask or content.
 
 Registered on the same FastMCP server as server.py (imported at its end).
 """
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
 
+from .bridge import BridgeError
 from .server import _bridge, _call, _json_arg, mcp
 
 
@@ -50,6 +52,7 @@ def painter_export(preset: str | None = "pbr_metal_rough", out_dir: str | None =
       ambientOcclusion, diffuse, specular, glossiness, user0..), "mesh:<baked map>",
       "virtual:<converted map>" (Normal_OpenGL, Normal_DirectX, AO_Mixed, Glossiness, Diffuse,
       Specular, f0), "black" / "white"; ".r" etc. takes one component; "a|b" = first available.
+      A map's own "format" / "bit_depth" win over the options below.
 
     Options: out_dir (default: the project's export folder), size (power of two; default
     each set's own), file_format (png, tga, jpeg, exr, tiff, psd, ...), bit_depth (8, 16,
@@ -59,8 +62,10 @@ def painter_export(preset: str | None = "pbr_metal_rough", out_dir: str | None =
     shader_params (also write the shader parameters JSON), dry_run (list the files Painter
     would write, write nothing).
 
-    Returns the files per texture set, missing_files (expected but not written), empty_files
-    and omitted_channels (sources a set lacks, left out of its files).
+    Returns the files per texture set, missing_files (expected but not written), empty_files,
+    omitted_channels (sources a set lacks, left out of its files) and bit_depth_check: each
+    written PNG / TIFF / EXR header is read back, and a file at another depth than asked is
+    listed in warnings. (Pillow opens 16-bit colour PNGs as 8-bit "RGB": trust the check.)
     """
     try:
         params: dict[str, Any] = {"padding": padding, "dry_run": dry_run}
@@ -219,3 +224,93 @@ def painter_export_mesh(path: str, mesh: str = "base", textures: bool = False,
         if sets:
             params["texture_sets"] = sets
     return _call("export.mesh", params, timeout=3600)
+
+
+_RENDERS = "substance_painter_mcp_layers"
+
+
+def _numpy_note(exc: Exception) -> str:
+    return (f"statistics and matting need numpy and Pillow (the 'surface' extra): {exc}")
+
+
+def export_layer(call, uid: int, part: str = "mask", channels: list[str] | None = None,
+                 out_dir: str | None = None, size: int | None = None,
+                 file_format: str | None = None, bit_depth: str | None = None,
+                 discard_redo: bool = False) -> dict[str, Any]:
+    """Run export.layer through ``call(op, params)`` and add what the server computes: mask
+    statistics, or the matted content files (the renders are deleted afterwards)."""
+    import shutil
+
+    params: dict[str, Any] = {"uid": uid, "part": part}
+    for key, value in (("channels", channels), ("out_dir", out_dir), ("size", size),
+                       ("format", file_format), ("bit_depth", bit_depth)):
+        if value not in (None, "", []):
+            params[key] = value
+    if discard_redo:
+        params["discard_redo"] = True
+    got = call("export.layer", params)
+    try:
+        from . import layerimage
+    except ImportError as exc:
+        got["note"] = _numpy_note(exc)
+        return got
+    if got.get("part") == "mask":
+        if str(got.get("format")) in ("exr", "hdr", "pfm"):
+            got["stats_note"] = f"no statistics for {got['format']} files (Pillow cannot read them)"
+        else:
+            try:
+                got["stats"] = layerimage.mask_report(got.get("files") or [])
+            except Exception as exc:  # noqa: BLE001 - the files are still there
+                got["stats_error"] = f"could not read the mask file: {exc}"
+        return got
+    render_dir = got.pop("render_dir", None)
+    try:
+        report = layerimage.content_report(got.get("channels") or [], got["out_dir"],
+                                           got.get("file_stem") or f"layer_{uid}")
+    finally:
+        # only the bridge's own temp folder for these renders is ever removed
+        if render_dir and os.path.basename(os.path.dirname(render_dir)) == _RENDERS:
+            shutil.rmtree(render_dir, ignore_errors=True)
+    got["files"] = report["files"]
+    got["stats"] = report["channels"]
+    got["channels"] = [{k: c[k] for k in ("channel", "encoding") if k in c}
+                       for c in got.get("channels") or []]
+    got.pop("file_stem", None)
+    return got
+
+
+@mcp.tool()
+def painter_export_layer(uid: int, part: str = "mask", channels_json: str | list[str] | None = None,
+                         out_dir: str | None = None, size: int | None = None,
+                         file_format: str | None = None, bit_depth: str | None = None,
+                         discard_redo: bool = False) -> str:
+    """Export ONE layer's mask, or ONE layer's own content with alpha, as image files.
+
+    part "mask": the mask as Painter computes it (background, effects and painted strokes):
+      grey = mask value, alpha = UV islands; one file per texture set / UDIM tile.
+      file_format / bit_depth: default png 16. stats: coverage (mean value over the UV
+      islands), painted_fraction (share above 0.5), min, max.
+    part "content": the layer's channels (channels_json, default its active channels) as
+      8-bit PNGs with straight alpha (RGBA for colour channels, sRGB; grey + alpha
+      otherwise), rendered over black and over white with every other layer hidden and
+      matted in linear space. stats per channel: coverage (mean alpha), alpha min / max.
+      Parent groups' masks and opacity still apply (noted).
+
+    The probes (an anchor point, fill layers, hidden layers) are temporary: they are undone
+    afterwards and restore.restored confirms the stacks match the start. Painter still
+    marks the project modified (marked_modified: closing it then asks for save or discard),
+    and the undone probes stay on Painter's redo side until the next edit: painter_undo
+    redo stops before them, Painter's own Redo (Ctrl+Y) would bring them back. Refuses
+    inside a batch, and while undone steps could be redone (discard_redo).
+    size: power of two (default the texture set's). out_dir: default a temp folder.
+    """
+    try:
+        chans = _list(channels_json, "channels_json")
+    except ValueError as exc:
+        return _err(exc)
+    try:
+        result = export_layer(lambda op, p: _bridge.call(op, p, timeout=1800), uid, part, chans,
+                              out_dir, size, file_format, bit_depth, discard_redo)
+    except BridgeError as exc:
+        return json.dumps({"error": str(exc), "kind": exc.kind}, indent=2)
+    return json.dumps(result, indent=2, default=str)

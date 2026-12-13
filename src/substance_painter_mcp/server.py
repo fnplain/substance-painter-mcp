@@ -127,7 +127,11 @@ _RELOAD_REFUSED = ("bridge.reload is not available through the MCP tools: it wou
 
 @mcp.tool()
 def painter_project_info() -> str:
-    """Report the open project: path, mesh, texture sets and resolutions."""
+    """Report the open project: its .spp, mesh, texture sets and resolutions.
+
+    file_path is null (never_saved: true) until the project is saved; a project made from a
+    template then reports the template separately and has no name yet.
+    """
     return _call("project.info")
 
 
@@ -147,8 +151,11 @@ def painter_create_project(
     mesh_map_file_paths_json: str | list | None = None,
     export_path: str | None = None,
     default_save_path: str | None = None,
+    close_current: str = "refuse",
 ) -> str:
     """Create a project from a mesh, with Painter's project settings.
+
+    The new project has no file until painter_save_project(file_path=...) saves it.
 
     Args:
         mesh_file_path: Absolute path to the low-poly mesh (fbx, obj, dae, ply, abc, gltf, glb,
@@ -173,8 +180,12 @@ def painter_create_project(
         mesh_map_file_paths_json: Baked mesh map images to import with the mesh.
         export_path: Default texture export folder of the project.
         default_save_path: Default folder for saving the project.
+        close_current: A project already open: "refuse" (default, an error), "save" (save it
+            to its own .spp and close it) or "discard" (close it, losing unsaved changes).
     """
     params: dict[str, Any] = {"mesh_file_path": mesh_file_path}
+    if close_current and close_current != "refuse":  # left out: older plugins do not know it
+        params["close_current"] = close_current
     try:
         for key, value in (("auto_unwrap", auto_unwrap_json), ("usd", usd_json), ("gltf", gltf_json),
                            ("mesh_map_file_paths", mesh_map_file_paths_json)):
@@ -197,7 +208,8 @@ def painter_create_project(
     if '"error"' in created:
         return created
     try:
-        applied = {k: v for k, v in json.loads(created).items() if k in ("settings", "notes")}
+        applied = {k: v for k, v in json.loads(created).items()
+                   if k in ("settings", "notes", "closed_previous")}
     except ValueError:
         applied = {}
     ready = _wait_until_project_ready()
@@ -210,12 +222,28 @@ def painter_create_project(
 
 
 @mcp.tool()
-def painter_open_project(file_path: str) -> str:
-    """Open an existing .spp project."""
-    opened = _call("project.open", {"file_path": file_path})
+def painter_open_project(file_path: str, close_current: str = "refuse") -> str:
+    """Open an existing .spp project.
+
+    Args:
+        file_path: The .spp to open.
+        close_current: A project already open: "refuse" (default, an error), "save" (save it
+            to its own .spp and close it) or "discard" (close it, losing unsaved changes).
+    """
+    params: dict[str, Any] = {"file_path": file_path}
+    if close_current and close_current != "refuse":  # left out: older plugins do not know it
+        params["close_current"] = close_current
+    opened = _call("project.open", params)
     if '"error"' in opened:
         return opened
-    return _wait_until_project_ready()
+    ready = _wait_until_project_ready()
+    try:
+        closed = json.loads(opened).get("closed_previous")
+        if closed:
+            return json.dumps({**json.loads(ready), "closed_previous": closed}, indent=2, default=str)
+    except (ValueError, AttributeError, TypeError):
+        pass
+    return ready
 
 
 def _wait_until_project_ready(max_wait_seconds: int = 600) -> str:
@@ -250,7 +278,10 @@ def _wait_until_project_ready(max_wait_seconds: int = 600) -> str:
 
 @mcp.tool()
 def painter_save_project(file_path: str | None = None) -> str:
-    """Save the project, optionally to a new path."""
+    """Save the project to its .spp, or to file_path (a .spp) to save it as a new file.
+
+    A project never saved (just created, or made from a template) needs file_path.
+    """
     return _call("project.save", {"file_path": file_path} if file_path else {})
 
 
@@ -423,7 +454,9 @@ def painter_layer_tree(texture_set: str | None = None, deep: bool = True) -> str
     """Show the layer stack, including groups, effects and masks.
 
     Every node has a "uid" — pass it to the layer and source tools to target
-    that specific layer.
+    that specific layer. A layer's "mask" gives its background and may_hold_paint: a guess
+    (the API cannot read mask pixels) that strokes no effect explains are in it;
+    painter_inspect_layer(probe_mask=true) checks.
     """
     params: dict[str, Any] = {"deep": deep}
     if texture_set:
@@ -439,8 +472,20 @@ def painter_insert_smart_material(
     uid: int | None = None,
     stack: str = "Substack",
     name: str | None = None,
+    source_size: float | None = None,
+    match_scale: bool = False,
 ) -> str:
     """Insert a smart material from the shelf into the layer stack.
+
+    "warnings" names the parts tied to the mesh the material was made on (masks with no
+    effects, which may hold painted or polygon-fill content, paint layers and paint
+    effects): on another mesh they cover unrelated areas.
+
+    Painter sizes triplanar and other 3D projections relative to the mesh's longest
+    bounding-box side, so a material made on a bigger mesh comes out denser on a smaller
+    one. "projection_scale" reports this mesh's size, the 3D-projected fills and, when the
+    source size is known (given, or recorded when painter_assets saved the material), the
+    factor; a difference over 5% is warned about.
 
     Args:
         material_name: Shelf name, e.g. "Rust Fine". Resolved by search.
@@ -449,8 +494,16 @@ def painter_insert_smart_material(
         uid: Target node uid, required unless at="top".
         stack: For at="inside" — "Substack", "Content" or "Mask".
         name: Rename the inserted group.
+        source_size: longest bounding-box side of the mesh the material was made on, in
+            scene units (cm for most FBX files).
+        match_scale: multiply the 3D-projected fills' tiling by this mesh's size / the
+            source size, in the same undo step. Needs the source size.
     """
     params: dict[str, Any] = {"at": at, "stack": stack}
+    if source_size is not None:
+        params["source_size"] = source_size
+    if match_scale:
+        params["match_scale"] = True
     if material_name:
         params["material_name"] = material_name
     if material_url:
@@ -1045,9 +1098,13 @@ def painter_get_camera() -> str:
     """Viewport size, the 3D camera and the mesh.
 
     camera: position, rotation [x, y, z] degrees, projection, orthographic_height
-    (Painter's normalised value) and world_height (visible height in mesh units).
-    mesh: bounding box, triangle count, texture sets (materials) and OBJ groups,
-    to pick positions, axes and group names for painter_line_mask.
+    (Painter's normalised value) and world_height (visible height in scene units).
+    mesh: bounding box (bbox_min / bbox_max), triangle count, texture sets (materials)
+    and OBJ groups, to pick positions, axes and group names for painter_line_mask.
+
+    Positions, sizes and world_height are in Painter's scene units, the units the mesh
+    was imported in: centimetres for FBX, so 100 x Blender's metres (a 2 m part spans 200).
+    Read the mesh's bounding box here before choosing a center or world_height.
     """
     return _call("paint.viewport")
 
@@ -1065,6 +1122,8 @@ def painter_set_camera(
 
     rotation is [x, y, z] in degrees, applied as Rx(x) * Ry(y); at [0, 0, 0] the
     camera looks down -Z with +Y up. projection_type: "Perspective" or "Orthographic".
+    position and world_height (visible height, orthographic) are in Painter's scene units
+    (centimetres for FBX meshes); painter_get_camera shows the mesh's bounding box.
     """
     params: dict[str, Any] = {}
     try:
@@ -1111,7 +1170,7 @@ def painter_line_mask(
     Args:
         sources_json: list of line sources. Each is an object with "type":
           - "sections": parallel plane cuts. axis "x"|"y"|"z"|[x,y,z],
-            spacing (world units) or count, optional start/end.
+            spacing (scene units) or count, optional start/end.
             Best for fuselage frames (axis along the length) and stringers.
           - "plane": one cut. origin [x,y,z], normal [x,y,z].
           - "edges": mesh edges. kind "group_boundary" | "material_boundary" |
@@ -1124,7 +1183,8 @@ def painter_line_mask(
           side, value (0..1 grey level), exterior_only, min_sky.
           "rivets": {"spacing": 5, "offset": 2.5 or [2.5,-2.5] (rows either
           side), "diameter": 0.8 or "diameter_px": 2, "shape": "circle"|"square"}.
-        width: default line width in world units (mesh units, e.g. cm).
+        width: default line width in Painter's scene units (centimetres for FBX
+            meshes, so 100 x Blender's metres; see painter_get_camera's mesh bbox).
         width_px: default line width in texels instead (default 2 if neither).
         exterior_only: drop line parts inside the model (cockpit tub, intakes,
             inner faces) using ray-cast sky visibility.
@@ -1215,9 +1275,12 @@ def painter_capture_views(
             bottom), "bottom" looks up +Y. painter_surface_view uses the same views.
             Object form: {"name": "right", "id": "nose_side", "dir": [x,y,z]
             (towards the camera), "center": [x,y,z], "world_height": 400
-            (zoom: visible height in mesh units), "parts": ["Fuselage"],
+            (zoom: visible height), "parts": ["Fuselage"],
             "hide": ["Landing Gear*"], "source": "viewport"|"mesh", "size": 1000}.
             Default: front_right, right, top, front.
+            center and world_height are in Painter's scene units, the units the mesh
+            was imported in: centimetres for FBX, so 100 x Blender's metres (a 2 m wide
+            wing is 200 across). painter_get_camera gives the mesh's bbox_min / bbox_max.
         source: "viewport" = Painter's real render (textures, current layers);
             brings Painter's window to the top for about a second per view.
             "mesh" = built-in render, works even when Painter is hidden,
@@ -1538,14 +1601,20 @@ def painter_batch(calls_json: str | list[Any], name: str = "Claude: batch", dry_
     Args:
         calls_json: [{"op": "<op name from painter_list_ops>", "params": {...}}, ...].
             A string "$<i>.<field>" inside params is replaced with a field of the i-th
-            call's result, e.g. insert a fill then mask it:
+            call's result (counted from 0), e.g. insert a fill then mask it:
             [{"op": "layers.insert_fill", "params": {"name": "Rust"}},
              {"op": "layers.add_mask", "params": {"uid": "$0.uid", "background": "Black"}}]
+            The path can go deeper, a number picking a list item: "$0.inserted.0.uid" is
+            the uid of the first node effects.insert returned. "$<i>" alone is the whole
+            result. The reference must be the whole string ("layer $0.uid" stays text),
+            keeps the value's type, and takes letters, digits and _ only (no negative
+            indexes). A missing field or index fails that call.
             Stops at the first failing call and reports it.
         name: label of the undo entry in Painter's history.
         dry_run: run everything, return the results and "changes" (layer-stack nodes added,
             removed, changed), then undo it all. Use it to try a risky edit safely.
-        rollback: all or nothing (default): if a call fails, the calls before it are undone.
+        rollback: all or nothing (default): if a call fails, the calls before it are undone
+            (the result then has no uids, only "undone_calls").
         diff: return "changes" for a real run too.
     """
     try:
@@ -1562,7 +1631,9 @@ def painter_batch(calls_json: str | list[Any], name: str = "Claude: batch", dry_
 @mcp.tool()
 def painter_undo(steps: int = 1, redo: bool = False) -> str:
     """Undo (or redo) history steps in Painter. A painter_surface_paint document, a
-    painter_surface_build stack and a painter_batch are each one step."""
+    painter_surface_build stack and a painter_batch are each one step. Redo stops before the
+    temporary edits painter_export_layer / probe_mask made and undid (they would put probe
+    fills back into the stack) and says so in "refused"."""
     return _call("history.redo" if redo else "history.undo", {"steps": steps})
 
 
@@ -1888,7 +1959,8 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
     beading, pinholes, stray specks, sub-texel dots, island-gutter faults, posterised
     gradients), and (with "expect_symmetry": true in the document) left/right symmetry.
 
-    Mask expressions (world units, Painter axes; read coordinates from painter_surface_view):
+    Mask expressions (world units = Painter's scene units, cm for FBX meshes; Painter axes;
+    read coordinates from painter_surface_view):
       Selection:  "all" | {"parts": [names]} | {"not_parts": [names]}
       {"box": {"lo": [x,y,z], "hi": [x,y,z], "feather": 0}}   (null = unbounded)
       {"halfspace": {"origin", "normal", "feather"}} | {"gradient": {"start", "end", "ease"}}

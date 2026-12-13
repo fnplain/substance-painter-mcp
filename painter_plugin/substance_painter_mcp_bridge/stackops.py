@@ -69,6 +69,48 @@ CHANNEL_ALIASES = {
     "glossiness": ["Glossiness"],
 }
 
+#: Colour spaces Painter 12.2 accepts for a bitmap in a fill channel (seen live: "Raw" is
+#: refused with "Invalid colorspace"). An OCIO / ACE project may offer its config's spaces
+#: too, so any other name is still tried and only Painter's refusal is reported.
+BITMAP_COLOR_SPACES = ("sRGB", "Data")
+#: other spellings (normalised by _norm) -> the Painter name, tried after the name as given
+COLOR_SPACE_ALIASES = {
+    "srgb": "sRGB",
+    "data": "Data",
+    "raw": "Data",
+    "linear": "Data",
+    "noncolor": "Data",
+    "noncolour": "Data",
+    "utilityraw": "Data",
+}
+
+
+def set_color_space(src: Any, name: Any) -> list[str]:
+    """Set a bitmap source's colour space: the name as given, else its alias ("Raw",
+    "linear", "Non-Color" -> "Data"). Returns warnings; an unknown name raises with the list."""
+    if not isinstance(name, str) or not name.strip():
+        raise OpError(f"color_space must be a name such as {list(BITMAP_COLOR_SPACES)}, "
+                      f"got {name!r}.", kind="bad_params")
+    name = name.strip()
+    alias = COLOR_SPACE_ALIASES.get(_norm(name))
+    tries = [name] + ([alias] if alias and alias != name else [])
+    refusal = None
+    for cs in tries:
+        try:
+            src.set_color_space(cs)
+        except Exception as exc:  # noqa: BLE001 - Painter raises ValueError for an unknown name
+            refusal = refusal or exc
+            continue
+        return [] if cs == name else [f"color space {name!r} is not a Painter name; used {cs!r}"]
+    raise OpError(
+        f"Invalid colour space {name!r} (Painter: {refusal}). Use one of "
+        f"{list(BITMAP_COLOR_SPACES)}: sRGB for colour images (base colour, emissive), Data for "
+        "maps read as numbers (roughness, metallic, height, masks); an OCIO "
+        "project also accepts its config's colour spaces.",
+        kind="bad_params",
+    )
+
+
 PROJECTION_CLASSES = {
     "UV": "UVProjectionParams",
     "Triplanar": "TriplanarProjectionParams",
@@ -874,7 +916,7 @@ def apply_fill(
         if isinstance(value, dict) and value.get("color_space"):
             src = node.get_source(ct)
             if hasattr(src, "set_color_space"):
-                src.set_color_space(value["color_space"])
+                warnings += set_color_space(src, value["color_space"])
         if isinstance(value, dict) and (value.get("parameters") or value.get("inputs")):
             src = node.get_source(ct)
             if hasattr(src, "set_parameters"):
@@ -1555,6 +1597,8 @@ def inspect_node(node: Any, deep: bool = False) -> dict[str, Any]:
     out.update(_blend_out(node))
     if isinstance(node, layerstack.LayerNode):
         out["mask"] = mask_out(node)
+        if out["mask"]:
+            out["mask"].update(mask_paint(node) or {})
         gm = geometry_mask_out(node)
         if gm:
             out["geometry_mask"] = gm
@@ -1625,7 +1669,22 @@ def inspect_node(node: Any, deep: bool = False) -> dict[str, Any]:
 def layers_inspect(params: dict[str, Any]) -> dict[str, Any]:
     """Everything about a node: per-channel opacity / blending, mask, geometry mask, fill
     sources and projection, generator parameters, effect settings. ``deep``: its children too."""
-    return inspect_node(_node(require(params, "uid")), deep=bool(params.get("deep", False)))
+    out = inspect_node(_node(require(params, "uid")), deep=bool(params.get("deep", False)))
+    if any_may_hold_paint([out]):
+        out["mask_note"] = MASK_PAINT_NOTE
+    return out
+
+
+def any_may_hold_paint(nodes: list[dict[str, Any]]) -> bool:
+    """Whether a mask in these node dicts (or their children) has may_hold_paint."""
+    for n in nodes:
+        if (n.get("mask") or {}).get("may_hold_paint"):
+            return True
+        kids = [c for k in ("sub_layers", "content_effects", "mask_effects")
+                for c in n.get(k) or []]
+        if kids and any_may_hold_paint(kids):
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -1756,17 +1815,50 @@ def _paint_warning(node: Any) -> str:
             "captured: Painter's API cannot read them; an empty paint effect is re-created")
 
 
+def _bare_mask_likelihood(background: str) -> str:
+    """How likely a mask with no effects holds strokes painted straight onto it (the mask
+    selected, no paint effect): those are not an effect, and Painter's API cannot read them.
+    A black one with nothing in it would hide the whole layer, so it almost certainly does."""
+    if background == "black":
+        return ("a black mask with no effects hides the whole layer, so it almost certainly "
+                "holds")
+    return "it may hold"
+
+
 def _bare_mask_warning(node: Any, background: str) -> str:
-    """A mask with no effects. Strokes painted straight onto a mask (the mask selected, no paint
-    effect) are not an effect and Painter's API cannot read them, so such a mask comes back as
-    its plain background. A black one with nothing in it would hide the whole layer: it almost
-    certainly holds strokes."""
+    """A mask with no effects comes back as its plain background (see _bare_mask_likelihood)."""
     name = _try(node.get_name)
-    likely = ("a black mask with no effects hides the whole layer, so it almost certainly "
-              "holds" if background == "black" else "it may hold")
-    return (f"mask of {name!r} has no effects: {likely} paint strokes painted directly on the "
-            "mask, which cannot be captured (Painter's API cannot read them); it is re-created "
-            f"as a plain {background} mask")
+    return (f"mask of {name!r} has no effects: {_bare_mask_likelihood(background)} paint "
+            "strokes painted directly on the mask, which cannot be captured (Painter's API "
+            f"cannot read them); it is re-created as a plain {background} mask")
+
+
+#: said once per answer next to "may_hold_paint"
+MASK_PAINT_NOTE = (
+    "may_hold_paint is a guess: Painter's API cannot read mask pixels, so a mask holding brush "
+    "strokes or a Polygon Fill looks like an empty one. Painted masks are stored on this "
+    "mesh's UVs: they land wrong on another mesh and a recipe cannot carry them. "
+    "painter_inspect_layer(probe_mask=true) renders the mask to check."
+)
+
+
+def mask_paint(node: Any) -> dict[str, Any] | None:
+    """For a layer's mask, whether it may hold paint that no effect explains (the heuristic
+    stack recipes use): {"may_hold_paint": bool, "paint_hint": why}. None without a mask."""
+    if not isinstance(node, layerstack.LayerNode) or not _try(node.has_mask):
+        return None
+    effects = [c for w, c in _children(node) if w == "mask"]
+    painters = [str(_try(e.get_name)) for e in effects
+                if _cname(_try(e.get_type)) == "PaintEffect"]
+    if painters:
+        return {"may_hold_paint": True,
+                "paint_hint": f"paint effect {', '.join(repr(n) for n in painters)} holds strokes"}
+    if not effects:
+        bg = str(_cname(_try(node.get_mask_background)) or "").lower()
+        return {"may_hold_paint": True,
+                "paint_hint": f"no effects: {_bare_mask_likelihood(bg)} strokes painted on "
+                              "the mask"}
+    return {"may_hold_paint": False, "paint_hint": "its effects make it"}
 
 
 def capture(node: Any, warnings: list[str]) -> dict[str, Any]:

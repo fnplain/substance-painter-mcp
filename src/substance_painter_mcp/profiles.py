@@ -30,6 +30,7 @@ TEXTURING = CORE + [
     # parameter editing (painter_bake_sets covers the usual bake).
     "painter_create_project", "painter_import_resource", "painter_apply_preset",
     "painter_export_engine", "painter_export_presets", "painter_export_mesh",
+    "painter_export_layer",
     "painter_bake", "painter_baking_status", "painter_bake_sets",
     "painter_set_channel", "painter_set_resolution", "painter_texture_set_tools",
     "painter_channels",
@@ -37,7 +38,7 @@ TEXTURING = CORE + [
     "painter_surface_load", "painter_surface_view", "painter_surface_readback",
     "painter_surface_reference", "painter_surface_paint", "painter_surface_build",
     "painter_surface_document",
-    "painter_stack_recipe", "painter_id_map_colors", "painter_display", "painter_assets",
+    "painter_stack_recipe", "painter_scale_projections", "painter_id_map_colors", "painter_display", "painter_assets",
     "painter_validate", "painter_wait_idle", "painter_events", "painter_jobs", "painter_project_file",
     "asset_download", "asset_library", "painter_store_status", "painter_store_search",
     "painter_store_item", "painter_store_download",

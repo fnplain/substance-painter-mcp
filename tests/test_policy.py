@@ -496,6 +496,77 @@ def test_each_socket_has_its_own_session(bridge):
     assert BP.current_session() is None
 
 
+@pytest.fixture()
+def logged(bridge, monkeypatch):
+    """What the bridge writes to Painter's log: [(level, message)]."""
+    lines = []
+    splog = bridge.server.splog
+    for level in ("info", "warning", "error"):
+        monkeypatch.setattr(splog, level, lambda msg, level=level: lines.append((level, msg)))
+    return lines
+
+
+def _answer(bridge, request, policy=None):
+    """Run one request through BridgeServer._handle_request; the payload it sends."""
+    BP = bridge.policy
+    sent = []
+    stub = type("Stub", (), {})()
+    stub._sessions = {"s": BP.Session(policy or BP.base())}
+    stub._send = lambda sock, payload: sent.append(payload)
+    bridge.server.BridgeServer._handle_request(stub, "s", {"id": 1, **request})
+    (payload,) = sent
+    return payload
+
+
+def test_caller_errors_are_not_logged_as_bridge_failures(bridge, logged, box, monkeypatch):
+    """A refused or failing request from the caller is answered, not reported in red with a
+    traceback in Painter's status bar; only a bug in an op is."""
+    BP = bridge.policy
+    restricted = BP.Policy("restricted")
+
+    def exec_(code, policy=None):
+        return _answer(bridge, {"op": "python.exec", "params": {"code": code}}, policy)
+
+    # sandbox refusals: up front, a withheld name, a refused attribute store
+    for code in ("import os", "from substance_painter import project\nproject.save_as('x')",
+                 "from substance_painter import project\nproject.name = 1"):
+        got = exec_(code, restricted)
+        assert got["error"]["kind"] == "sandbox_refused", got
+    # the caller's own code failing, in either mode: its type and traceback come back
+    for policy in (restricted, BP.Policy("full")):
+        got = exec_("x = 1\nresult = x / 0", policy)
+        assert got["error"]["kind"] == "ZeroDivisionError"
+        assert "Traceback" in got["error"]["traceback"] and "line 2" in got["error"]["traceback"]
+    got = exec_("from substance_painter import project\nproject.no_such_function()", restricted)
+    assert got["error"]["kind"] == "AttributeError"
+    got = exec_("import substance_painter.project as p\np.no_such_function()", BP.Policy("full"))
+    assert got["error"]["kind"] == "unsupported"   # Painter API this build lacks
+    # bad parameters, unknown ops, a path refused by the policy, exec turned off
+    assert _answer(bridge, {"op": "project.info", "params": {"bogus": 1}})["error"]["kind"] == (
+        "bad_params")
+    assert _answer(bridge, {"op": "no.such.op", "params": {}})["error"]["kind"] == "unknown_op"
+    path = {"op": "ui.screenshot", "params": {"file_path": str(box / "home" / ".bashrc")}}
+    assert _answer(bridge, path)["error"]["kind"] == "path_denied"
+    assert exec_("result = 1", BP.Policy("off"))["error"]["kind"] == "exec_disabled"
+
+    assert not [line for line in logged if line[0] != "info"], logged
+    assert not [line for line in logged if "Traceback" in line[1] or "\n" in line[1]], logged
+    refused = [msg for _, msg in logged if "refused" in msg]
+    assert len(refused) == 5   # three sandbox refusals, the path, exec off: one line each
+    assert any("'python.exec' (sandbox_refused)" in msg for msg in refused)
+    assert any("'ui.screenshot' (path_denied)" in msg for msg in refused)
+
+    # a bug in an op is still logged as an error, with its traceback
+    def broken(params):
+        raise KeyError("oops")
+    monkeypatch.setitem(bridge.registry._OPS, "test.broken", broken)
+    logged.clear()
+    got = _answer(bridge, {"op": "test.broken", "params": {}})
+    assert got["error"]["kind"] == "KeyError" and "Traceback" in got["error"]["traceback"]
+    (level, message), = logged
+    assert level == "error" and "op failed" in message and "Traceback" in message
+
+
 def test_reload_is_scheduled_on_a_timer(bridge):
     timer = sys.modules["PySide6"].QtCore.QTimer
     timer.singleShot.reset_mock()

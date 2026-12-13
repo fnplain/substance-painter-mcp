@@ -49,10 +49,11 @@ def painter_set_fill(uid: int, channels_json: str | dict[str, Any] | None = None
         channels_json: per-channel content, e.g.
             {"BaseColor": "#7a5c3e", "Roughness": 0.65, "Metallic": 0,
              "Height": {"resource": "Grunge Map 003", "parameters": {"Balance": 0.4}},
-             "Normal": {"file": "C:/tex/plate_n.png", "color_space": "NormalXYZLeft"},
+             "Roughness": {"file": "C:/tex/plate_r.png", "color_space": "Data"},
              "Opacity": {"anchor": "Paint mask"}}
             Colours are sRGB as a colour picker shows them ('#rrggbb' or [r, g, b] 0..1); a
-            number is a grey value (roughness 0.65). Channel names accept Roughness /
+            number is a grey value (roughness 0.65). A bitmap's color_space is "sRGB"
+            (colour images) or "Data" (maps read as numbers). Channel names accept Roughness /
             SpecularRoughness, Metallic / BaseMetalness, Emissive / EmissionColor.
             By default the layer's active channels become exactly these channels, so a
             "roughness only" fill does not paint grey base colour over everything below.
@@ -95,6 +96,36 @@ def painter_set_fill(uid: int, channels_json: str | dict[str, Any] | None = None
     except ValueError as exc:
         return _err(exc)
     return _call("fill.set", params)
+
+
+@mcp.tool()
+def painter_scale_projections(uids_json: str | int | list[int], factor: float,
+                              modes_json: str | list[str] | None = None, scale_3d: bool = False,
+                              dry_run: bool = False) -> str:
+    """Multiply the tiling scale of every fill layer / fill effect under some nodes, as ONE
+    undo step: sub-layers, content and mask effects are searched too.
+
+    Use it to fit a smart material made on a mesh of another size: Painter sizes triplanar
+    and other 3D projections relative to the mesh's longest bounding-box side, so the
+    factor is this mesh's longest side / the source mesh's (0.5 = half as many repeats).
+    Fills set to a physical size (scale_mode not Factors) are skipped and listed.
+
+    Args:
+        uids_json: a node uid or a list of uids (e.g. the inserted smart material's group).
+        factor: multiplies uv_transformation.scale.
+        modes_json: projection modes to change, e.g. ["Triplanar", "Planar"]; default every
+            3D projection (UV and Fill projections do not follow the mesh size).
+        scale_3d: also multiply the 3D projection box scale (projection_3d.scale).
+        dry_run: report before / after per node without changing anything.
+    """
+    try:
+        uids = _json_arg(uids_json, "uids_json")
+        params: dict[str, Any] = {"uids": uids if isinstance(uids, list) else [uids],
+                                  "factor": factor, "scale_3d": scale_3d, "dry_run": dry_run}
+        _put(params, "modes", _json_or_word(modes_json, "modes_json") if modes_json else None)
+    except ValueError as exc:
+        return _err(exc)
+    return _call("projections.scale", params)
 
 
 @mcp.tool()
@@ -184,13 +215,72 @@ def painter_find_layers(name: str | None = None, type: str | None = None,  # noq
     return _call("layers.find", params, timeout=120)
 
 
+def mask_probe(call, uid: int, mask: dict[str, Any]) -> dict[str, Any]:
+    """Render a layer's mask (export.layer into a temp folder, deleted afterwards) and say
+    what it holds: coverage, and for a mask with no effects whether anything is painted."""
+    import shutil
+    import tempfile
+
+    from . import layerimage
+
+    tmp = tempfile.mkdtemp(prefix="substance_painter_mcp_probe_")
+    try:
+        got = call("export.layer", {"uid": uid, "part": "mask", "out_dir": tmp, "format": "png",
+                                    "bit_depth": "16"})
+        stats = layerimage.mask_report(got.get("files") or [])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    out: dict[str, Any] = {"coverage": stats.get("coverage"), "probe": stats,
+                           "probe_restored": (got.get("restore") or {}).get("restored")}
+    # what the temporary edits leave behind: the modified flag, the redo entries
+    side = [n for n in got.get("notes") or [] if not str(n).startswith("grey =")
+            and not str(n).startswith("inside group")]
+    if side:
+        out["probe_notes"] = side
+    if got.get("marked_modified"):
+        out["probe_marked_modified"] = True
+    bg = str(mask.get("background") or "").lower()
+    plain = 0.0 if bg == "black" else 1.0
+    differs = stats.get("texels", 0) > 0 and max(abs(stats["min"] - plain),
+                                                 abs(stats["max"] - plain)) > 0.5 / 255
+    if mask.get("paint_hint", "").startswith("no effects"):
+        # nothing but the background and strokes: anything else than the background is paint
+        out["painted"] = bool(differs)
+    else:
+        out["differs_from_background"] = bool(differs)
+    out["probe_note"] = ("pixels cannot tell Polygon Fill from brush strokes; both are painted "
+                         "texels stored on this mesh's UVs")
+    return out
+
+
 @mcp.tool()
-def painter_inspect_layer(uid: int, deep: bool = False) -> str:
+def painter_inspect_layer(uid: int, deep: bool = False, probe_mask: bool = False) -> str:
     """Everything about one layer or effect: opacity and blending per channel, mask and
     geometry mask, fill sources (colours as #hex, resources, anchors) with projection and
     symmetry, generator / filter parameters, levels / compare / colour-selection settings,
-    instances. deep: its effects and sub-layers too."""
-    return _call("layers.inspect", {"uid": uid, "deep": deep})
+    instances. deep: its effects and sub-layers too.
+
+    mask.may_hold_paint is a guess (the API cannot read mask pixels). probe_mask=true renders
+    the mask through a temporary probe (undone afterwards) and adds mask.coverage and, for a
+    mask with no effects, mask.painted: true / false. The probe is not a pure read: Painter
+    marks the project modified (closing then asks for save or discard; mask.probe_notes says
+    so) and the undone probe stays on Painter's redo side until the next edit."""
+    got, err = _call_raw("layers.inspect", {"uid": uid, "deep": deep})
+    if got is None:
+        return err
+    if probe_mask:
+        if not got.get("mask"):
+            got["probe_error"] = "the layer has no mask"
+        else:
+            try:
+                got["mask"].update(mask_probe(lambda op, p: _bridge.call(op, p, timeout=1800),
+                                                 uid, got["mask"]))
+            except BridgeError as exc:
+                got["probe_error"] = f"{exc.kind}: {exc}"
+            except ImportError as exc:
+                got["probe_error"] = f"probing needs numpy and Pillow (the 'surface' extra): {exc}"
+    return json.dumps(got, indent=2, default=str)
+
 
 
 # ---------------------------------------------------------------------------
@@ -394,7 +484,7 @@ def painter_project_file(action: str, path: str | None = None, texture_set: str 
                          mesh: str = "base", preserve_strokes: bool = True, import_cameras: bool = False,
                          metadata_json: str | dict | None = None, wait: bool = True,
                          auto_unwrap_json: str | bool | dict | None = None,
-                         usd_json: str | dict | None = None) -> str:
+                         usd_json: str | dict | None = None, close_current: str = "refuse") -> str:
     """Project file operations.
 
     action:
@@ -410,7 +500,26 @@ def painter_project_file(action: str, path: str | None = None, texture_set: str 
                      unless wait=false.
       metadata       notes stored inside the .spp: metadata_json {key: value} to set; returns
                      all keys (survives save / reopen, e.g. the texturing brief).
+      close          close the project. With unsaved changes it refuses unless
+                     close_current="save" (save to its .spp first) or "discard" (lose them).
     """
+    if action == "close":
+        if close_current not in ("refuse", "save", "discard"):
+            return _err(f"close_current is refuse, save or discard, not {close_current!r}")
+        # a plugin from before the close guard ignores save / discard and closes at once,
+        # losing unsaved changes; its project.info has no never_saved
+        info, err = _call_raw("project.info", {})
+        if info is None:
+            return err
+        if info.get("open") and "never_saved" not in info:
+            return json.dumps({
+                "error": "The Painter plugin is older than this server: its project.close closes "
+                         "at once, without checking for unsaved changes, saving or waiting for a "
+                         "bake. Nothing was closed. Update the plugin (copy painter_plugin into "
+                         "Painter's python/plugins folder and reload it), or close the project in "
+                         "Painter yourself.", "kind": "plugin_outdated"}, indent=2)
+        return _call("project.close", {"save": close_current == "save",
+                                       "discard": close_current == "discard"})
     if action == "metadata":
         try:
             md = _json_arg(metadata_json, "metadata_json")
@@ -461,6 +570,8 @@ def painter_assets(action: str, uid: int | None = None, name: str | None = None,
       shelves            list shelves (path, writable) and the project's outdated resources.
       update_outdated    replace outdated project resources with their newer shelf versions.
       save_smart_material  group ``uid`` -> shelf smart material, or a .spsm file at ``path``.
+                         The mesh's size is recorded with it, so painter_insert_smart_material
+                         can warn about (and match_scale) a mesh of another size.
       save_smart_mask    the mask of layer ``uid`` -> shelf smart mask, or .spmsk at ``path``.
       import_to_shelf    ``file_path`` into a writable shelf (``shelf``, default the user
                          shelf) with ``usage`` (TEXTURE, ALPHA, ENVIRONMENT, ...): kept for
@@ -493,15 +604,20 @@ def painter_texture_set_tools(action: str, texture_set: str | None = None,
                               resource: str | None = None, clear: bool = False,
                               name: str | None = None, description: str | None = None,
                               names_json: str | dict | None = None, export_dir: str | None = None,
-                              size: int | None = None) -> str:
+                              size: int | None = None, file_format: str | None = None,
+                              bit_depth: str | None = None) -> str:
     """Texture-set operations beyond painter_texture_sets / painter_set_resolution.
 
     action:
       active           get, or set (texture_set), the texture set shown and painted.
       mesh_maps        every mesh map per set (texture_set, or all): baked or not, enabled
                        for baking, linked sets, output size; "needs_bake" lists maps enabled
-                       but not baked. export_dir writes the baked maps (or map) there as PNG
-                       at size (default the bake size).
+                       but not baked. export_dir writes the baked maps (or map) there at
+                       size (default the bake size), file_format (png; exr, tiff...) and
+                       bit_depth (8, 16, 16f, 32f). Default: Position, WorldSpaceNormal and
+                       Height at the format's deepest depth (16 in png, 32f in exr or tiff),
+                       since 8 bit is too coarse to rebuild positions or normals; the rest at
+                       its lowest (8, or 16f in exr). Written depths are checked.
       mesh_map         use an external image as a baked map (map: AO, Curvature, Normal, ID,
                        Position, Thickness, WorldSpaceNormal, Height, Opacity, BentNormals) from
                        file_path or resource; clear=true unsets it. Generators then use it.
@@ -532,6 +648,8 @@ def painter_texture_set_tools(action: str, texture_set: str | None = None,
         if action == "mesh_maps":
             _put(params, "export_dir", export_dir)
             _put(params, "size", size)
+            _put(params, "format", file_format)
+            _put(params, "bit_depth", bit_depth)
             if map:
                 params["maps"] = [map]
             return _call("bake.maps", params, timeout=900 if export_dir else None)

@@ -125,9 +125,13 @@ Path tool takes about 40 s per metre. Native strokes stay the right tool for
 hand-painted, pressure-driven work; masks of line work should use
 `painter_line_mask`.
 
-Note: Painter's `Camera.orthographic_height` is in units of the scene's
-bounding radius, not world units. `painter_get_camera` reports `world_height`
-and `painter_set_camera` accepts it.
+Note: world units are Painter's scene units, the units the mesh was imported in:
+centimetres for an FBX mesh, so 100 x Blender's metres (a 2 m part spans 200). This
+holds for line widths and spacing, camera positions, and the `center` / `world_height`
+of `painter_capture_views` and `painter_set_camera`. `painter_get_camera` reports the
+mesh's bounding box (`mesh.bbox_min` / `bbox_max`) in the same units. Painter's
+`Camera.orthographic_height` is in units of the scene's bounding radius, not world
+units; `painter_get_camera` reports `world_height` and `painter_set_camera` accepts it.
 
 ## Finding materials: your library, free CC0 libraries, Adobe's store (private fork addition)
 
@@ -218,9 +222,10 @@ painter_export_mesh("C:/out/crate.glb", textures=True)  -> one file, textured in
 
 | Tool | What it does |
 | -- | -- |
-| `painter_export` | Exports every texture set (or some) with a profile, any Painter preset, or maps you list. Profiles are built from the channels each set really has: `pbr_metal_rough`, `pbr_spec_gloss` (from a spec-gloss set, or converted from metal-rough), `unreal`, `unity_urp`, `unity_hdrp`, `godot`, `gltf`, `document_channels`, `mesh_maps`. Size, format, bit depth (checked against the format), padding (infinite, passthrough, transparent, colour, diffusion), dilation, dithering, UDIM tiles, a subset of the preset's files, shader parameters. `dry_run` lists what Painter would write. Returns the files per set, missing or empty files, and channels a set lacks. |
+| `painter_export` | Exports every texture set (or some) with a profile, any Painter preset, or maps you list. Profiles are built from the channels each set really has: `pbr_metal_rough`, `pbr_spec_gloss` (from a spec-gloss set, or converted from metal-rough), `unreal`, `unity_urp`, `unity_hdrp`, `godot`, `gltf`, `document_channels`, `mesh_maps`. Size, format, bit depth (checked against the format), padding (infinite, passthrough, transparent, colour, diffusion), dilation, dithering, UDIM tiles, a subset of the preset's files, shader parameters. `dry_run` lists what Painter would write. Returns the files per set, missing or empty files, channels a set lacks, and a bit-depth check of every written PNG / TIFF / EXR header. |
 | `painter_export_presets` | `list` Painter's presets and the profiles; `show` one in the same form `maps_json` takes, so it can be copied and edited; `save` writes a real Painter `.spexp` onto your shelf (and optionally a file to share), only after Painter has read it back correctly in this session; `read` a `.spexp` file; `remove` a preset saved here (moved to the data folder, not deleted); `calibrate` (opt-in, see below). |
 | `painter_export_mesh` | Mesh export to FBX, OBJ, glTF, GLB, USD, DAE or PLY: base, triangulated or tessellated (with the shader's displacement). With `textures` (glTF / GLB), each texture set is exported in the glTF layout and wired into the matching material; `.glb` packs mesh and textures into one file. Lists every file written. |
+| `painter_export_layer` | One layer as images. `part="mask"`: the mask as Painter computes it (background, effects, painted strokes), carried through a grey linear channel so nothing is colour-encoded; grey = mask, alpha = UV islands; png 16 by default; coverage, painted fraction, min and max. `part="content"`: the layer's own channels with straight alpha, rendered over black and white with everything else hidden and matted in linear space. The probes (anchor point, fills, hidden layers) are undone afterwards and the result confirms the stacks match the start. Painter still marks the project modified (`marked_modified`), and the undone probes stay on its redo side until the next edit: `painter_undo` redo stops before them, Painter's own Redo would bring them back. Refused inside a batch. |
 | `painter_create_project` | Project settings at creation: normal map format, tangent space (per vertex / per fragment), UDIM workflow, resolution, unit scale, cameras, auto-unwrap (seams, islands, packing, margin, orientation, UV tile count or texel density), USD and glTF import options, mesh maps to import, export and save folders. |
 | `painter_project_file` | `reload_mesh` takes the same auto-unwrap and USD options. |
 | `painter_jobs` | `kind="export"` and `kind="export_mesh"` run these in the background. |
@@ -325,7 +330,7 @@ operation was invalid", so it's the right first thing to try when something fail
 | `SP_MCP_BRIDGE_PORT` | `60043` | Bridge port |
 | `SP_MCP_BRIDGE_TIMEOUT` | `600` | Client socket timeout, seconds. A call that times out is not sent again (Painter may still be running it) |
 | `SP_MCP_STACK_WATCH` | `1` | Set in **Painter's** environment: `0` turns off the before / after check that reports layers and effects a call removed without targeting them (`unexpected_removals`) |
-| `PAINTER_MCP_PROFILE` | `full` | Tool set the model sees: `core` (29 tools), `texturing` (76) or `full` (98). Smaller sets cost less context on every request; other ops stay reachable through `painter_call` |
+| `PAINTER_MCP_PROFILE` | `full` | Tool set the model sees: `core` (29 tools), `texturing` (78) or `full` (100). Smaller sets cost less context on every request; other ops stay reachable through `painter_call` |
 | `PAINTER_MCP_EXEC` | `restricted` | What `painter_exec` (and `python.exec` through `painter_call` / `painter_batch`) may run: `restricted` (sandbox), `full` (any Python) or `off` (refused; `painter_exec` is not offered). See [Safety settings](#safety-settings) |
 | `PAINTER_MCP_READ_ROOTS` | | Folders (os.pathsep-separated) that file arguments may be read from. Unset: any folder outside the always-refused places |
 | `PAINTER_MCP_WRITE_ROOTS` | | Folders (os.pathsep-separated) that file arguments may be written to. Unset: any folder outside the always-refused places |
@@ -350,13 +355,21 @@ localhost: whoever reaches it can drive Painter.
   `async_utils`, `baking`, `colormanagement`, `display`, `event`, `export`, `layerstack`,
   `logging`, `project`, `properties`, `resource`, `source`, `textureset`) and import
   `math`, `cmath`, `json`, `re`, `colorsys`, `itertools`, `functools`, `collections`,
-  `statistics`, `random`, `datetime`, `fractions` and `decimal`. Not allowed: any other
-  import, `open` and other file access, `eval` / `exec`, `type`, `getattr`, classes,
-  generators, `async`, `match`, names or attributes starting with `_`, `str.format` (use
-  f-strings), `substance_painter.js` and `substance_painter.ui`, and Painter calls that open,
+  `statistics`, `random`, `datetime`, `fractions`, `decimal` and `dataclasses` (only
+  `replace` and `is_dataclass`). Not allowed: any other import, `open` and other file
+  access, `eval` / `exec`, `type` (use `isinstance`, or `type_name(obj)` for the class name
+  as a string), `setattr`, classes, generators, `async`, `match`, names or attributes
+  starting with `_`, `str.format` (use f-strings), `substance_painter.js` and
+  `substance_painter.ui`, and Painter calls that open,
   write or import a file chosen by the caller (`project.open` / `save_as` / `close`,
   `export.export_project_textures` / `export_mesh`, `resource.import_*`, shelves, smart
-  material export). Those have tools that check the path. Assign to `result` to return a
+  material export). Those have tools that check the path. `getattr` allows the same names
+  as `obj.name`. Attribute stores may set properties an object's class defines and the
+  declared fields of Painter's parameter dataclasses (projection, symmetry, effect and
+  geometry-mask parameters), to plain data only: numbers, strings, `None`, Painter enums and
+  parameter objects, or lists and tuples of those. Edit projection parameters with
+  `pr = node.get_projection_parameters()`, `pr.uv_transformation.scale = [2.0, 2.0]`, then
+  `node.set_projection_parameters(pr)`. Assign to `result` to return a
   value; `print` output comes back as `output`. A run stops after `timeout` seconds
   (default 30, at most 120).
 * `full`: any Python, as before.
@@ -446,12 +459,13 @@ build does not have (Painter 12.2.0)"), instead of a bare Python error.
 | Tool | Purpose |
 | -- | -- |
 | `painter_status` | Reachability and version check |
-| `painter_project_info` / `painter_create_project` / `painter_open_project` / `painter_save_project` | Project lifecycle; creation takes Painter's settings (normal format, tangent space, UDIM, auto-unwrap, USD / glTF options) |
+| `painter_project_info` / `painter_create_project` / `painter_open_project` / `painter_save_project` | Project lifecycle; creation takes Painter's settings (normal format, tangent space, UDIM, auto-unwrap, USD / glTF options). A project never saved reports `file_path: null` (`never_saved`), and one made from a template names the template separately, so its .spt is never taken for the project's file; saving it needs a `file_path`. With a project already open, create and open refuse unless `close_current` is `save` (to its own .spp) or `discard` |
 | `painter_search_resources` | Find smart materials, generators, masks, export presets |
 | `painter_get_baking_parameters` / `painter_set_baking_parameters` | Inspect and set bake settings, including high-poly path and cage distance |
 | `painter_bake` / `painter_baking_status` | Bake mesh maps (async, with optional wait); status of the bake and the bake queue, cancel |
 | `painter_layer_tree` | Read the layer stack; every node has a `uid` |
-| `painter_insert_smart_material` | Instantiate a shelf smart material |
+| `painter_insert_smart_material` | Instantiate a shelf smart material; warns about painted / polygon-fill content tied to the mesh it was made on and about a mesh-size mismatch of its triplanar fills (`match_scale` compensates) |
+| `painter_scale_projections` | Multiply the tiling of every triplanar / 3D-projected fill under some nodes in one undo step, with before / after per fill (fit a smart material to a mesh of another size) |
 | `painter_insert_layer` / `painter_insert_generator` / `painter_add_mask` | Build stacks (fill set up in the same step, instance layers) |
 | `painter_set_fill_source` / `painter_import_resource` | Assign a bitmap or flat colour to a fill layer's channel |
 | `painter_delete_layer` | Delete layers or effects |
@@ -462,7 +476,7 @@ build does not have (Painter 12.2.0)"), instead of a bare Python error.
 | `painter_export` | Export every texture set with a profile (metal-rough, spec-gloss, engines), any Painter preset or your own maps; size, format, bit depth, padding, dilation, UDIM tiles; files checked |
 | `painter_export_presets` | List and show export presets; save your own as a Painter `.spexp` on the shelf, verified with Painter's reader |
 | `painter_export_mesh` | Mesh export to FBX, OBJ, glTF / GLB (textures wired in), USD, DAE or PLY |
-| `painter_batch` | Several ops in one round trip, one undo step, one texture recompute; all or nothing, with a dry run that reports what would change |
+| `painter_batch` | Several ops in one round trip, one undo step, one texture recompute; all or nothing, with a dry run that reports what would change. A param string `"$<i>.<path>"` is replaced by part of call `i`'s result: `"$0.uid"`, or deeper with list indexes, `"$0.inserted.0.uid"` |
 | `painter_bake_preflight` | Catch bake settings and UV problems that waste a bake |
 | `painter_texture_sets` / `painter_set_channel` / `painter_set_resolution` | Inspect texture sets; add, change or remove a channel and set the resolution on one set, several or all (`"*"`), resolution also by scale; a dry run names the layers a channel removal would empty |
 | `painter_channels` | Which channels layers use and which none does (with their memory); hide, show or solo channels of layers (the blending they had is remembered); switch the viewport to one channel or one baked map and back to the material |
@@ -480,7 +494,7 @@ build does not have (Painter 12.2.0)"), instead of a bare Python error.
 | `painter_viewport_settings` | Painter's Display Settings by the labels it shows: environment exposure, rotation, blur, opacity, shadows, camera, every post effect and its sliders, TAA, SSS; switch the renderer to Iray or back and set its samples and time. Effects are switched on before their sliders; values Painter clamps are reported |
 | `painter_symmetry` | Paint-tool symmetry: on / off, mirror or radial, axis, plane offset, radial count and angle span, flip U / V, display options (plane, intersection, ...); for a fill layer its own symmetry through the API. Without settings, reads them |
 | `painter_selection` | What is selected (texture set, layers and effects, content / mask / geometry mask / properties, active tool, painting symmetry) or select them |
-| `painter_project_file` | Backup copy, template, mesh export, mesh reload (with auto-unwrap and USD options), notes stored in the .spp |
+| `painter_project_file` | Backup copy, template, mesh export, mesh reload (with auto-unwrap and USD options), notes stored in the .spp, close (refuses with unsaved changes unless `close_current` is `save` or `discard`; the `project.close` op likewise takes `save` / `discard`, and nothing closes while Painter is baking, exporting or loading) |
 | `painter_assets` | Shelves, outdated resources, save smart materials / masks, import to a shelf |
 | `painter_texture_set_tools` | Active texture set, baked mesh maps per set (and what still needs a bake, written out as images on request), UDIM tiles with names and per-tile resolution, external mesh maps, rename a texture set |
 | `painter_bake_sets` | Bake several texture sets in a row, only some maps (e.g. just AO) and at a size for this bake, each set's settings put back afterwards; link or unlink baking settings across sets |

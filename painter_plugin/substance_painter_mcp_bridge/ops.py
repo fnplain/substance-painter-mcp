@@ -7,9 +7,11 @@ holding a Python object.
 
 from __future__ import annotations
 
+import os
 import re
 import tempfile
 import time
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +28,7 @@ import substance_painter.ui as spui
 
 from . import marshal
 from . import exportcfg, projectsettings, review, scope, stackwatch  # noqa: F401  (stackwatch: installs the watch)
-from .registry import OpError, dispatch, op, op_names, require
+from .registry import OpError, _missing_painter_api, dispatch, op, op_names, require
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -334,18 +336,60 @@ def app_info(params: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+#: The template the bridge last created a project from. Painter reports a project created
+#: from a template as being at the template's path (and read only) until it is saved somewhere,
+#: so the template path must never be taken for the project's own file. Cleared on open, close
+#: and save_as.
+_session: dict[str, Any] = {"template": None}
+
+
+def _same_file(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def _project_file() -> tuple[str | None, str | None]:
+    """(the .spp the open project is saved as, the template it was made from while unsaved).
+
+    The saved path is None for a project that has never been saved: Painter reports either no
+    path or, for a project made from a template, the template's .spt (projects are .spp).
+    """
+    path = _try(project.file_path)
+    path = str(path) if path else None
+    template = _session["template"]
+    if path and (path.lower().endswith(".spt") or (template and _same_file(path, template))):
+        return None, template or path
+    return path, (template if path is None else None)
+
+
+def saved_project_path() -> str | None:
+    """The open project's .spp, or None when it has never been saved."""
+    return _project_file()[0] if _try(project.is_open) else None
+
+
+def _needs_saving() -> bool:
+    """Unsaved changes; an unreadable answer counts as yes, so nothing is closed unsaved."""
+    dirty = _try(project.needs_saving)
+    return True if dirty is None else bool(dirty)
+
+
 @op("project.info")
 def project_info(params: dict[str, Any]) -> dict[str, Any]:
+    """The open project. file_path is the .spp it is saved as: null (never_saved) for a project
+    not saved yet, whose template is reported separately and whose name is null until saved."""
     if not project.is_open():
         return {"open": False}
 
+    saved, template = _project_file()
     info: dict[str, Any] = {
         "open": True,
-        "file_path": marshal.value(_try(project.file_path)),
-        "name": marshal.value(_try(project.name)),
+        "file_path": saved,
+        "never_saved": saved is None,
+        "name": marshal.value(_try(project.name)) if saved or not template else None,
         "mesh_path": marshal.value(_try(project.last_imported_mesh_path)),
         "needs_saving": marshal.value(_try(project.needs_saving)),
     }
+    if template:
+        info["template"] = template
     info["texture_sets"] = [
         {
             "name": _tsname(ts),
@@ -386,21 +430,101 @@ def project_status(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _busy_reason() -> str | None:
+    """What keeps the open project from being closed now, if anything."""
+    from .projectops import _reload
+    from .setops import queue_busy
+
+    if _bake_state["running"] or queue_busy():
+        return "a bake is running"
+    if _reload["running"]:
+        return "a mesh reload is running"
+    if _try(project.is_busy):
+        return "Painter is busy (baking, exporting, saving or loading)"
+    from .eventops import pending_jobs
+
+    jobs = pending_jobs()
+    if jobs:
+        # a queued layer edit or export would otherwise run on the next project
+        return (f"background job(s) are queued or running: {', '.join(jobs[:5])}"
+                f"{' and more' if len(jobs) > 5 else ''} (painter_jobs: wait for them, or "
+                "cancel the queued ones)")
+    return None
+
+
+def _close_project(save: bool = False, discard: bool = False) -> dict[str, Any]:
+    """Close the open project without ever losing unsaved changes by accident: with changes
+    it refuses unless ``save`` (save to its own .spp first) or ``discard``."""
+    if save and discard:
+        raise OpError("Pass save or discard, not both.", kind="bad_params")
+    busy = _busy_reason()
+    if busy:
+        raise OpError(f"Cannot close the project while {busy}. Wait for it to finish "
+                      "(painter_wait_idle) and try again.", kind="busy")
+    dirty = _needs_saving()
+    saved, _template = _project_file()
+    if dirty and not (save or discard):
+        raise OpError("The project has unsaved changes. Save it first (painter_save_project), or "
+                      "close with save=true to save it to its file or discard=true to lose the "
+                      "changes.", kind="unsaved_changes")
+    if dirty and save:
+        if saved is None:
+            raise OpError("The project has never been saved, so there is no file to save it to. "
+                          "Save it with painter_save_project(file_path=\"...spp\") first, or "
+                          "close it with discard to lose the changes.", kind="no_save_path")
+        project.save()
+        if _needs_saving():
+            raise OpError("Saving did not finish, so the project was left open.",
+                          kind="save_failed")
+    native.invalidate_mesh()
+    project.close()
+    _session["template"] = None
+    return {"file_path": saved, "saved": bool(dirty and save),
+            "discarded_changes": bool(dirty and discard)}
+
+
+_CLOSE_CURRENT = ("refuse", "save", "discard")
+
+
+def _make_room(close_current: Any) -> dict[str, Any] | None:
+    """Close the open project before project.create / project.open, as ``close_current``
+    says: refuse (default), save (save to its own .spp, then close) or discard."""
+    mode = str(close_current or "refuse").strip().lower()
+    if mode not in _CLOSE_CURRENT:
+        raise OpError(f"close_current is one of {', '.join(_CLOSE_CURRENT)}, not "
+                      f"{close_current!r}.", kind="bad_params")
+    if not project.is_open():
+        return None
+    if mode == "refuse":
+        saved, _template = _project_file()
+        what = saved or "a project that has never been saved"
+        changes = ", with unsaved changes" if _needs_saving() else ""
+        raise OpError(f"A project is already open ({what}{changes}). Pass close_current=\"save\" "
+                      "to save it and close it first, or close_current=\"discard\" to close it "
+                      "without saving.", kind="project_already_open")
+    return _close_project(save=mode == "save", discard=mode == "discard")
+
+
+def _require_file(path: Any, label: str) -> str:
+    if not Path(str(path)).is_file():
+        raise OpError(f"{label} not found: {path}", kind="bad_params")
+    return str(path)
+
+
 @op("project.create")
 def project_create(params: dict[str, Any]) -> dict[str, Any]:
     """Create a project from a mesh. Settings (all optional): normal_map_format (OpenGL |
     DirectX), tangent_space_mode (PerVertex | PerFragment), project_workflow (Default | UVTile
     for UDIMs | TextureSetPerUVTile), default_texture_resolution, import_cameras,
     mesh_unit_scale, default_save_path, export_path, auto_unwrap (true or options), usd /
-    gltf import options, mesh_map_file_paths, template_file_path."""
+    gltf import options, mesh_map_file_paths, template_file_path. close_current: what to do
+    with a project that is already open (refuse | save | discard; default refuse)."""
     native.invalidate_mesh()
-    if project.is_open():
-        raise OpError(
-            "A project is already open. Close it first or pass a different op.",
-            kind="project_already_open",
-        )
-
-    mesh = require(params, "mesh_file_path")
+    # everything is checked before an open project is closed to make room
+    mesh = _require_file(require(params, "mesh_file_path"), "Mesh file")
+    template = params.get("template_file_path")
+    if template:
+        template = os.path.abspath(_require_file(template, "Template file"))
     try:
         settings, applied, notes = projectsettings.create_settings(
             project, mesh,
@@ -423,47 +547,71 @@ def project_create(params: dict[str, Any]) -> dict[str, Any]:
     if missing:
         raise OpError(f"Mesh map files not found: {missing}", kind="bad_params")
 
+    closed = _make_room(params.get("close_current"))
     project.create(
         mesh_file_path=mesh,
         mesh_map_file_paths=maps,
-        template_file_path=params.get("template_file_path"),
+        template_file_path=template,
         settings=settings,
     )
+    _session["template"] = template or None
     out = project_info({})
     out["settings"] = applied
     if notes:
         out["notes"] = notes
+    if closed:
+        out["closed_previous"] = closed
     return out
 
 
 @op("project.open")
 def project_open(params: dict[str, Any]) -> dict[str, Any]:
+    """Open a .spp. close_current: what to do with a project that is already open (refuse |
+    save | discard; default refuse)."""
     native.invalidate_mesh()
-    if project.is_open():
-        raise OpError("A project is already open.", kind="project_already_open")
-    project.open(require(params, "file_path"))
-    return project_info({})
+    path = _require_file(require(params, "file_path"), "Project file")
+    closed = _make_room(params.get("close_current"))
+    project.open(path)
+    _session["template"] = None
+    out = project_info({})
+    if closed:
+        out["closed_previous"] = closed
+    return out
 
 
 @op("project.save")
 def project_save(params: dict[str, Any]) -> dict[str, Any]:
+    """Save to the project's own .spp, or to file_path (a .spp; mode Full | Incremental). A
+    project that has never been saved (e.g. made from a template) needs file_path."""
     _require_project()
     path = params.get("file_path")
     if path:
+        if str(path).lower().endswith(".spt"):
+            raise OpError("Projects are saved as .spp. To write a template use "
+                          "painter_project_file (action save_template).", kind="bad_params")
         # ProjectSaveMode is Full | Incremental - there is no "Overwrite".
         mode = params.get("mode", "Full")
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         project.save_as(path, _enum_member(project.ProjectSaveMode, mode, "save mode"))
+        _session["template"] = None
     else:
+        saved, template = _project_file()
+        if saved is None:
+            made = f" (it was made from the template {template})" if template else ""
+            raise OpError(f"This project has never been saved{made}, so it has no file of its own "
+                          "to save to. Pass file_path, a .spp to save it as.", kind="no_save_path")
         project.save()
-    return {"saved": True, "file_path": marshal.value(_try(project.file_path))}
+    saved, _template = _project_file()
+    return {"saved": True, "file_path": saved or (os.path.abspath(path) if path else None)}
 
 
 @op("project.close")
 def project_close(params: dict[str, Any]) -> dict[str, Any]:
+    """Close the project. With unsaved changes it refuses unless save (save to its own .spp
+    first; a project never saved must be saved with a file_path first) or discard."""
     _require_project()
-    project.close()
-    return {"open": False}
+    out = _close_project(save=bool(params.get("save")), discard=bool(params.get("discard")))
+    return {"open": False, **out}
 
 
 # ---------------------------------------------------------------------------
@@ -714,7 +862,25 @@ def layers_tree(params: dict[str, Any]) -> dict[str, Any]:
     stack = _stack(params.get("texture_set"), params.get("stack_name"))
     deep = bool(params.get("deep", True))
     roots = layerstack.get_root_layer_nodes(stack)
-    return {"layers": [marshal.node(n, deep=deep) for n in roots]}
+    from .stackops import MASK_PAINT_NOTE, any_may_hold_paint, mask_out, mask_paint
+
+    def masks(node: Any, d: dict[str, Any]) -> None:
+        """Each layer's mask: background, enabled, and whether it may hold paint."""
+        if d.get("has_mask"):
+            d["mask"] = {**(mask_out(node) or {}), **(mask_paint(node) or {})}
+        if isinstance(node, layerstack.GroupLayerNode):
+            for child, cd in zip(_try(node.sub_layers) or [], d.get("sub_layers") or []):
+                masks(child, cd)
+
+    layers = []
+    for n in roots:
+        d = marshal.node(n, deep=deep)
+        masks(n, d)
+        layers.append(d)
+    out: dict[str, Any] = {"layers": layers}
+    if any_may_hold_paint(layers):
+        out["mask_note"] = MASK_PAINT_NOTE
+    return out
 
 
 @op("layers.get")
@@ -757,19 +923,6 @@ def layers_insert_group(params: dict[str, Any]) -> dict[str, Any]:
     if params.get("name"):
         node.set_name(params["name"])
     return marshal.node(node)
-
-
-@op("layers.insert_smart_material")
-def layers_insert_smart_material(params: dict[str, Any]) -> dict[str, Any]:
-    """Instantiate a shelf smart material — the core reason this bridge exists."""
-    _require_project()
-    params.setdefault("material_usage", "smart_material")
-    rid = _resource_from_params(params, "material")
-    position = _insert_position(params)
-    node = layerstack.insert_smart_material(position, rid)
-    if params.get("name"):
-        node.set_name(params["name"])
-    return marshal.node(node, deep=True)
 
 
 @op("layers.insert_smart_mask")
@@ -1251,8 +1404,13 @@ def _run_export(config: dict[str, Any]) -> tuple[str, str, list[str]]:
 def export_maps(params: dict[str, Any]) -> dict[str, Any]:
     """Read back what Painter really computed: document channels ("basecolor", "roughness"..),
     baked mesh maps ("mesh:ambient_occlusion", "mesh:curvature", "mesh:position"..) and
-    converted maps ("virtual:Normal_OpenGL") as small PNGs, for the server's surface engine."""
+    converted maps ("virtual:Normal_OpenGL") as small PNGs, for the server's surface engine.
+    ``format`` / ``bit_depth``: for every map (default png; height, position and world-space
+    normals at the format's deepest depth, the rest at its first). Each written file's depth
+    is read back from its header and checked."""
     import time
+
+    from . import imagehead
 
     _require_project()
     t0 = time.time()
@@ -1262,19 +1420,22 @@ def export_maps(params: dict[str, Any]) -> dict[str, Any]:
     out_dir = params.get("out_dir") or str(Path(tempfile.gettempdir()) / "substance_painter_mcp_readback")
     Path(out_dir).mkdir(parents=True, exist_ok=True)
     info = _texture_set_info(params.get("texture_sets"))
+    fmt, bits = params.get("format"), params.get("bit_depth")
     try:
-        config, expected, skipped = exportcfg.readback_config(info, maps, size, out_dir)
+        config, expected, skipped = exportcfg.readback_config(info, maps, size, out_dir, fmt, bits)
     except ValueError as exc:
         raise OpError(str(exc), kind="bad_params") from exc
     if not expected:
         return {"maps": [], "skipped": skipped, "texture_sets": info, "out_dir": out_dir}
+    asked = {m["fileName"].split(".")[0]: m["parameters"]["bitDepth"]
+             for p in config["exportPresets"] for m in p["maps"]}
     status, message, paths = _run_export(config)
     failed: list[dict[str, Any]] = []
     if "success" not in status.lower():
         # one bad map name fails everything: retry map by map and report which ones failed
         paths = []
         for spec in maps:
-            cfg1, exp1, _ = exportcfg.readback_config(info, [spec], size, out_dir)
+            cfg1, exp1, _ = exportcfg.readback_config(info, [spec], size, out_dir, fmt, bits)
             if not exp1:
                 continue
             st1, msg1, p1 = _run_export(cfg1)
@@ -1282,9 +1443,25 @@ def export_maps(params: dict[str, Any]) -> dict[str, Any]:
                 paths += p1
             else:
                 failed.append({"map": spec, "status": st1, "message": msg1})
-    return {"maps": exportcfg.match_files(paths, expected), "skipped": skipped, "failed": failed,
-            "status": status, "message": message, "size": size, "out_dir": out_dir,
-            "texture_sets": info, "seconds": round(time.time() - t0, 2)}
+    matched = exportcfg.match_files(paths, expected)
+    files = [(path, asked.get(f"$textureSet__{e['tag']}")) for e in matched
+             for path in e["files"].values()]
+    depths = imagehead.check(files)
+    out = {"maps": matched, "skipped": skipped, "failed": failed,
+           "status": status, "message": message, "size": size, "out_dir": out_dir,
+           "texture_sets": info, "seconds": round(time.time() - t0, 2),
+           "bit_depth_check": {k: depths[k] for k in ("checked", "mismatches")}}
+    warnings = list(depths.get("warnings") or [])
+    coarse = sorted({e["map"] for e in matched for path in e["files"].values()
+                     if exportcfg.parse_spec(e["map"])[1] in ("position", "world_space_normals")
+                     and (imagehead.read(path) or {}).get("bit_depth") == "8"})
+    if coarse:
+        warnings.append(f"{', '.join(coarse)} written at 8 bit: 256 steps across the bounding box "
+                        "or the normal range, too coarse to rebuild positions or normals; use "
+                        "bit_depth 16 or format exr")
+    if warnings:
+        out["warnings"] = warnings
+    return out
 
 
 @op("export.profile")
@@ -1354,11 +1531,14 @@ def _undo_to(index: int, stack: Any = None, own: Any = None) -> bool:
 def bridge_batch(params: dict[str, Any]) -> dict[str, Any]:
     """Run several ops in one round trip, as one undo step with one texture recompute.
     ``calls``: [{"op", "params"}]; a string "$<i>.<field>" in params is replaced by a field
-    of an earlier call's result (e.g. "$0.uid").
+    of an earlier call's result (e.g. "$0.uid", or "$0.inserted.0.uid" deeper in; see
+    ``exportcfg.substitute``).
 
     All or nothing: if a call fails, the calls before it are undone (``rollback``: false keeps
     them). ``dry_run``: run everything, report the results and what changed in the layer
-    stacks, then undo it all. ``diff``: report what changed without undoing."""
+    stacks, then undo it all. ``diff``: report what changed without undoing. After a rollback
+    the results are left out (their uids name nodes that were undone): ``undone_calls`` lists
+    the ops that ran."""
     calls = require(params, "calls")
     dry = bool(params.get("dry_run"))
     rollback = bool(params.get("rollback", True))
@@ -1376,7 +1556,8 @@ def bridge_batch(params: dict[str, Any]) -> dict[str, Any]:
 
     # every call runs under this connection's session, whatever happens around it
     session = policy.current_session()
-    with scope.modification(params.get("name", "Claude: batch"), params.get("scoped", True)) as one:
+    with scope.batch(), \
+            scope.modification(params.get("name", "Claude: batch"), params.get("scoped", True)) as one:
         for i, call in enumerate(calls):
             try:
                 name = call["op"]
@@ -1398,6 +1579,12 @@ def bridge_batch(params: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {"results": results, "single_undo_step": bool(one)}
     if before is not None:
         out["changes"] = review.diff(before, review.flatten(_all_trees()))
+    # the calls' warnings, where they are seen (a deep result can run to thousands of lines)
+    lifted = [f"call {i} ({calls[i].get('op')}): {w}" for i, r in enumerate(results)
+              if isinstance(r, dict) and isinstance(r.get("warnings"), list)
+              for w in r["warnings"] if isinstance(w, str)]
+    if lifted:
+        out["warnings"] = lifted
     if failure:
         out.update(failure)
     if dry or (failure and rollback and results):
@@ -1417,6 +1604,14 @@ def bridge_batch(params: dict[str, Any]) -> dict[str, Any]:
                                "still applied; undo in Painter")
         elif dry:
             out["hint"] = "nothing was kept: uids of nodes created in a dry run are no longer valid"
+        else:
+            # the results name nodes that no longer exist: never hand back their uids
+            out["undone_calls"] = [c.get("op") if isinstance(c, dict) else None for c in calls[:len(results)]]
+            del out["results"]
+            out.pop("changes", None)
+            out.pop("warnings", None)
+            out["hint"] = ("all or nothing: the calls before the failing one were undone, so nothing "
+                           "was kept and no node was created")
     elif failure and results:
         out["hint"] = "earlier calls were kept (rollback off); history.undo reverts them"
     return out
@@ -1649,17 +1844,31 @@ def _undo_stack() -> Any:
     return None
 
 
+def _temporary_entry(text: str) -> bool:
+    """Whether a history entry is one of export.layer's temporary edits (probe and matte
+    fills, the anchor, hidden layers), which it undid itself: redoing one would bring them
+    back into the stack."""
+    from .exportops import TEMP_LABEL
+
+    return TEMP_LABEL in str(text or "")
+
+
 def _history(which: str, params: dict[str, Any]) -> dict[str, Any]:
     _require_project()
     steps = max(1, min(int(params.get("steps", 1)), 50))
     done = 0
     names = []
     stack = _undo_stack()
+    blocked = None
     for _ in range(steps):
         if stack is not None:
             if not (stack.canUndo() if which == "undo" else stack.canRedo()):
                 break
-            names.append(str(stack.undoText() if which == "undo" else stack.redoText()))
+            text = str(stack.undoText() if which == "undo" else stack.redoText())
+            if which == "redo" and _temporary_entry(text):
+                blocked = text
+                break
+            names.append(text)
             stack.undo() if which == "undo" else stack.redo()
             done += 1
             continue
@@ -1670,15 +1879,25 @@ def _history(which: str, params: dict[str, Any]) -> dict[str, Any]:
             name = str(act.text()).replace("&", "").strip()
         except RuntimeError:
             break
+        if which == "redo" and _temporary_entry(name):
+            blocked = name
+            break
         try:
             act.trigger()
         except RuntimeError:
             pass  # the action is rebuilt while the step is applied
         names.append(name)
         done += 1
-    return {which: done, "requested": steps, "steps": names,
-            "via": "undo_stack" if stack is not None else "menu_action",
-            "note": "" if done == steps else f"nothing more to {which}"}
+    out = {which: done, "requested": steps, "steps": names,
+           "via": "undo_stack" if stack is not None else "menu_action",
+           "note": "" if done == steps else f"nothing more to {which}"}
+    if blocked is not None:
+        out["note"] = (f"stopped before {blocked!r}: it is a temporary edit painter_export_layer / "
+                       "probe_mask made and undid (probe or matte fills, an anchor, hidden layers); "
+                       "redoing it would put them back into the stack. Nothing further was redone. "
+                       "Any new edit drops it from the history")
+        out["refused"] = blocked
+    return out
 
 
 @op("history.list")
@@ -1703,6 +1922,8 @@ def history_undo(params: dict[str, Any]) -> dict[str, Any]:
 
 @op("history.redo")
 def history_redo(params: dict[str, Any]) -> dict[str, Any]:
+    """Redo the next ``steps`` undone entries. Stops before an entry export.layer made and
+    undid itself (its temporary probes would come back): ``refused`` names it."""
     return _history("redo", params)
 
 
@@ -1789,8 +2010,20 @@ def python_exec(params: dict[str, Any]) -> dict[str, Any]:
     mode = policy.effective().exec_mode
     if mode == "off":
         raise OpError("python.exec is turned off for this connection.", kind="exec_disabled")
-    if mode == "restricted":
-        return _python_exec_restricted(code, params.get("timeout", 30))
+    try:
+        if mode == "restricted":
+            return _python_exec_restricted(code, params.get("timeout", 30))
+        return _python_exec_full(code)
+    except OpError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - the caller's code failed, not the bridge
+        if isinstance(exc, (AttributeError, ImportError)) and _missing_painter_api(exc):
+            raise  # dispatch reports it as kind "unsupported"
+        raise OpError(str(exc), kind=type(exc).__name__,
+                      traceback=traceback.format_exc()) from exc
+
+
+def _python_exec_full(code: str) -> dict[str, Any]:
     scope: dict[str, Any] = {
         "substance_painter": __import__("substance_painter"),
         "project": project,
@@ -2086,6 +2319,7 @@ def surface_scene(params: dict[str, Any]) -> dict[str, Any]:
 # importing them registers their ops
 from . import displayops, eventops, exportops, projectops, stackops, storeops, wearops  # noqa: E402,F401
 from . import setops  # noqa: E402,F401  (channels, bake queue, texture sets)
+from . import smartmat  # noqa: E402,F401  (smart materials on another mesh, projection scale)
 
 try:  # smoke tests, capabilities report: optional, and never allowed to stop the bridge loading
     from . import selftest  # noqa: F401
@@ -2098,7 +2332,7 @@ try:
     _known: dict = {}
     _sources = [__file__, stackops.__file__, projectops.__file__, wearops.__file__,
                 storeops.__file__, eventops.__file__, displayops.__file__, exportops.__file__,
-                setops.__file__]
+                setops.__file__, smartmat.__file__]
     if selftest is not None:
         _sources.append(selftest.__file__)
     for _mod in _sources:

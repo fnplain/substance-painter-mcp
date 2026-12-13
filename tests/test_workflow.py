@@ -235,6 +235,18 @@ def test_read_only_classification():
     assert W.outside_history({"op": "project.save"})
 
 
+def test_layer_exports_and_mask_probes_are_not_plain_reads():
+    """painter_export_layer writes files; probe_mask makes temporary edits, writes files and
+    marks the project modified: a trial run skips both, and a probe is recorded."""
+    assert "writes image files" in W.outside_history({"tool": "painter_export_layer"})
+    assert W.outside_history({"op": "export.layer"})
+    assert W.is_read_only("painter_inspect_layer", {"uid": 3})
+    assert not W.outside_history({"tool": "painter_inspect_layer"}, {"uid": 3})
+    probe = {"uid": 3, "probe_mask": True}
+    assert not W.is_read_only("painter_inspect_layer", probe)
+    assert "temporary edits" in W.outside_history({"tool": "painter_inspect_layer"}, probe)
+
+
 def test_outcome_reads_every_result_shape():
     assert W.Outcome('{"uid": 3}').parsed == {"uid": 3}
     o = W.Outcome(['{"error": "bad"}', object()])

@@ -229,12 +229,15 @@ def _run(job_id: int) -> None:
     if job["state"] != "queued":
         return
     job["state"], job["started"] = "running", time.time()
+    outer, st["current_job"] = st.get("current_job"), job_id
     try:
         result = _dispatch_as(job.get("_session"), job["op"], job["_params"])
     except Exception as exc:  # noqa: BLE001 - the job reports the error instead
         job.update(state="failed", ended=time.time(),
                    error=str(exc), error_kind=getattr(exc, "kind", type(exc).__name__))
         return
+    finally:
+        st["current_job"] = outer
     if job["kind"] == "bake":
         job["result"] = result  # the bake runs on: finished by the bake events
         if not result.get("pending") and result.get("current") is None:
@@ -259,6 +262,16 @@ def _on_event_jobs(type_name: str, evt: Any) -> None:
             job.update(state="cancelled", ended=time.time())
         elif not q.get("pending") and len(job["ended_sets"]) >= job.get("sets", 1):
             job.update(state="done", ended=time.time())
+
+
+def pending_jobs() -> list[str]:
+    """The jobs that are queued or running, as "job 3 (export.maps, queued)", leaving out the
+    job whose op is asking (a job may close the project itself)."""
+    st = _state()
+    me = st.get("current_job")
+    return [f"job {j['id']} ({j['op']}, {j['state']})"
+            for j in sorted(st["jobs"].values(), key=lambda j: j["id"])
+            if j["state"] in ("queued", "running") and j["id"] != me]
 
 
 @op("jobs.start")

@@ -9,6 +9,10 @@ from __future__ import annotations
 import contextlib
 
 _depth = 0
+#: bridge.batch calls running now: counted apart from ``_depth``, which only grows when a
+#: ScopedModification opens (a batch with ``scoped`` false, or on a Painter without the
+#: class, opens none)
+_batch = 0
 
 
 @contextlib.contextmanager
@@ -33,3 +37,19 @@ def modification(name: str, enabled: bool = True):
             yield True
     finally:
         _depth -= 1
+
+
+@contextlib.contextmanager
+def batch():
+    """Marks a bridge.batch as running, scoped or not (see ``in_batch``)."""
+    global _batch
+    _batch += 1
+    try:
+        yield
+    finally:
+        _batch -= 1
+
+
+def in_batch() -> bool:
+    """Whether the current op runs inside bridge.batch or an open modification scope."""
+    return bool(_batch or _depth)

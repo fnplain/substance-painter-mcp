@@ -453,6 +453,8 @@ def build() -> dict[str, types.ModuleType]:
             return self.cs
 
         def set_color_space(self, cs):
+            if cs not in ("sRGB", "Data"):  # Painter 12.2, legacy colour management
+                raise ValueError(f"Invalid colorspace '{cs}'")
             self.cs = cs
 
     class SourceReference:
@@ -1015,6 +1017,45 @@ def build() -> dict[str, types.ModuleType]:
 
     ls.insert_smart_mask = insert_smart_mask
 
+    def insert_smart_material(pos, rid):
+        """A group like a smart material made on another mesh: a polygon-fill group mask (no
+        effects), triplanar fills (one in a mask, one in physical size), a UV fill, a planar
+        fill, a paint layer, a paint effect in a mask and a generator."""
+        g = _place(GroupLayerNode, pos)
+        g._name = rid.name
+        g.add_mask(ls.MaskBackground.Black)
+        inside = InsertPosition.inside_node
+
+        def fill(name, mode, scale, scale_mode="Factors"):
+            n = _place(FillLayerNode, inside(g, ls.NodeStack.Substack))
+            n._name = name
+            if mode is not None:
+                cls = {"Triplanar": TriplanarProjectionParams, "Planar": PlanarProjectionParams,
+                       "UV": UVProjectionParams}[mode]
+                n.set_projection_parameters(cls(uv_transformation=UVTransformationParams(
+                    scale_mode=getattr(ls.ScaleMode, scale_mode), scale=list(scale), rotation=0.0,
+                    offset=[0.0, 0.0])))
+            return n
+
+        fill("Physical", "Triplanar", [1.0, 1.0], "MaterialPhysicalSize")
+        edges = fill("Edges", None, None)
+        edges.add_mask(ls.MaskBackground.White)
+        _place(PaintEffectNode, inside(edges, ls.NodeStack.Mask))._name = "Touch-up"
+        _place(PaintLayerNode, inside(g, ls.NodeStack.Substack))._name = "Decals"
+        fill("Stencil", "Planar", [2.0, 2.0])
+        fill("Scratches", "UV", [3.0, 3.0])
+        dirt = fill("Dirt", "Triplanar", [6.0, 6.0])
+        dirt.add_mask(ls.MaskBackground.Black)
+        mask_fill = _place(FillEffectNode, inside(dirt, ls.NodeStack.Mask))
+        mask_fill.set_projection_parameters(TriplanarProjectionParams(uv_transformation=UVTransformationParams(
+            scale_mode=ls.ScaleMode.Factors, scale=[4.0, 4.0], rotation=0.0, offset=[0.0, 0.0])))
+        gen = _place(GeneratorEffectNode, inside(dirt, ls.NodeStack.Mask))
+        gen._src = SourceSubstance(rs.ResourceID("starter_assets", "Metal Edge Wear"))
+        fill("Base metal", "Triplanar", [12.92, 12.92])
+        return g
+
+    ls.insert_smart_material = insert_smart_material
+
     def instantiate(pos, layer):
         n = _place(InstanceLayerNode, pos)
         n.source = layer
@@ -1104,6 +1145,18 @@ def build() -> dict[str, types.ModuleType]:
             self.d[k] = v
 
     pj.Metadata = Metadata
+
+    @dataclasses.dataclass
+    class BoundingBox:
+        dimensions: list
+        center: list
+        radius: float
+
+    def get_scene_bounding_box():  # live 12.2: dimensions, center, radius (no min / max)
+        dims = STATE["scene_dimensions"]
+        return BoundingBox(list(dims), [0.0, 0.0, 0.0], 0.5 * sum(d * d for d in dims) ** 0.5)
+
+    pj.get_scene_bounding_box = get_scene_bounding_box
     pj.save_as_copy = lambda path, mode=None: Path(path).write_text("spp")
 
     def _recorded(name, result=None):
@@ -1346,7 +1399,7 @@ def reset(sets=None) -> dict[str, Any]:
     rs = mods["substance_painter.resource"]
     STATE.update({"nodes": {}, "log": [], "history": [], "scope_depth": 0, "selected": [], "display": {},
                   "bake": {}, "bakes": [], "bake_refuse": set(), "tile_names": {}, "tile_descriptions": {},
-                  "ui_mode": "Edition",
+                  "ui_mode": "Edition", "scene_dimensions": [19.73, 103.08, 120.87],
                   "project_resources": [], "undo": None, "needs_saving": False,
                   "substance_params": {"Metal Edge Wear": {"Level": (0.5, "Wear Level"),
                                                            "Seed": (3, "Random Seed"),

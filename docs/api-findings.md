@@ -281,6 +281,10 @@ export step rather than needing a separate assembly pass. Maps are named
 positional argument is the colour space, not alpha, so passing RGBA silently sets a
 bogus colour space.
 
+A bitmap source's `set_color_space(name)` takes Painter's names: on 12.2 (legacy colour
+management) `sRGB` and `Data` work and `Raw` is refused with `Invalid colorspace 'Raw'`.
+`fill.set` tries the name as given, then its alias (`Raw`, `linear`, `Non-Color` -> `Data`).
+
 ### Export presets are not shelf resources
 
 `resource.search("u:export")` returns nothing. The built-in presets come from
@@ -298,6 +302,14 @@ is_in_edition_state() and not is_busy()` **and** texture sets actually existing.
 The bridge cannot block waiting for this — the load runs on the same Qt event loop that
 serves bridge requests, so blocking would deadlock. Hence `project.status` for the client
 to poll; the MCP tools do this automatically.
+
+### A project made from a template reports the template as its file
+
+On 12.2, after `project.create(..., template_file_path=".../Roblox (SurfaceAppearance).spt")`,
+`project.file_path()` returns the template's path and `project.name()` its name, and the
+title bar says "(Read only)" until the project is saved somewhere. Projects are .spp, so the
+bridge treats a .spt path (or the template it created from) as "never saved": `file_path`
+null, the template reported separately, and a save without a new path refused.
 
 ### Opacity and blending need an explicit channel outside mask stacks
 
@@ -463,6 +475,10 @@ the rest is deterministic and scriptable.
 * Export bit depth: the global `exportParameters` entry overrides every map's own
   parameters. With `bitDepth: "8"` there, a height map asked for at 16 bit was written at 8.
   The read-back and profile configs no longer put `bitDepth` in the global entry.
+  The same holds for `fileFormat` and `dithering`: the global entry now carries each only
+  when every map shares it. Exports read every written PNG / TIFF / EXR header back and warn
+  when the depth differs from what was asked. Note that Pillow opens a 16-bit RGB(A) PNG as
+  8-bit "RGB" / "RGBA", so "PIL mode RGB" does not show that a file is 8 bit.
 * 16-bit mask PNGs keep their precision: a 16-bit gradient mask on a height fill, exported
   at 16 bit, follows the ideal ramp with an error of 8/65535, against 36/65535 (the 8-bit
   step) for the same mask at 8 bit. No colour-space curve is applied to either.
@@ -542,6 +558,25 @@ the rest is deterministic and scriptable.
   ("Enable symmetry"). Its axis settings sit in a popup (`symmetry_settings` button) with no API.
   Exposure, environment rotation and the renderer settings are only in the Display Settings
   panel; neither Python nor JavaScript exposes them.
+
+## Smart materials on another mesh (Painter 12.2, a rifle smart material on a receiver)
+
+* Painter normalises triplanar fill space and the baked Position map by the mesh's **longest
+  bounding-box side**. `project.get_scene_bounding_box()` returns
+  `BoundingBox(dimensions=[19.73, 103.08, 120.87], center=[...], radius=60.43)` (no min / max).
+  A material made on a 329.6 cm mesh came out 2.73x denser on the 120.9 cm one; multiplying
+  every triplanar fill's `uv_transformation.scale` by 120.87 / 329.58 = 0.36674 restored it.
+  Generators that read the Position map follow the size too and cannot be compensated this way.
+* Projection parameters are dataclasses (`TriplanarProjectionParams(filtering_mode,
+  shape_crop_mode, hardness, uv_transformation=UVTransformationParams(scale_mode=Factors,
+  scale=[12.92, 12.92], rotation, offset), projection_3d=Projection3DParams(offset, rotation,
+  scale))`); `get_projection_parameters()` returns a copy, so a change needs
+  `set_projection_parameters()`. The restricted exec sandbox can edit their fields (to plain
+  data) and set them back; `projections.scale` (painter_scale_projections) remains the tool
+  for scaling every fill under some nodes in one undo step.
+* A `.spsm` carries no source-mesh information. Painted strokes and polygon-fill selections
+  (all 8 group masks of that material) are stored per face / UV of the source mesh and land on
+  unrelated faces of another mesh.
 
 ## Confirmed live on Painter 12.2 (MCP Pro matching tools, two batches on the F.3 scratch copy)
 

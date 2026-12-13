@@ -1017,3 +1017,330 @@ def test_a_checked_method_loop_still_runs_fast_enough():
     out = run("node = layerstack.get_root()\ntotal = 0\nfor i in range(200000):\n"
               "    total += len(node.get_name())\nresult = total", timeout=60)
     assert out["result"] == 800000
+
+
+# ---------------------------------------------------------------------------
+# Painter value objects (projection parameters ...), getattr, type_name, dataclasses
+# ---------------------------------------------------------------------------
+
+
+_REGISTERED: dict[str, object] = {}
+
+
+def _register(name, module):
+    """Put a fake module into sys.modules until the test ends (see _unregister)."""
+    _REGISTERED.setdefault(name, sys.modules.get(name, _REGISTERED))
+    sys.modules[name] = module
+
+
+@pytest.fixture(autouse=True)
+def _unregister():
+    yield
+    for name, old in _REGISTERED.items():
+        if old is _REGISTERED:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = old
+    _REGISTERED.clear()
+
+
+def make_value_root():
+    """make_root plus layerstack dataclasses shaped like Painter 12.2's projection
+    parameters, a node that stores them, and look-alikes that must stay read-only."""
+    root, calls = make_root()
+    ls = root.layerstack
+    here = "substance_painter.layerstack"
+
+    class ScaleMode(enum.Enum):
+        Factors = 0
+        Absolute = 1
+
+    @dataclasses.dataclass
+    class UVTransformationParams:
+        scale_mode: ScaleMode = ScaleMode.Factors
+        scale: list = dataclasses.field(default_factory=lambda: [1.0, 1.0])
+        rotation: float = 0.0
+        offset: list = dataclasses.field(default_factory=lambda: [0.0, 0.0])
+
+    @dataclasses.dataclass
+    class TriplanarProjectionParams:
+        hardness: float = 0.5
+        uv_transformation: UVTransformationParams = dataclasses.field(
+            default_factory=UVTransformationParams)
+        limit: typing.ClassVar[int] = 3
+
+    @dataclasses.dataclass(frozen=True)
+    class UVTile:
+        u: int = 0
+        v: int = 0
+
+    @dataclasses.dataclass
+    class WithMethod:
+        rotation: float = 0.0
+
+    WithMethod.rotation = lambda self: 0.0   # a method defined over a field
+
+    @dataclasses.dataclass
+    class BridgeValue:                       # the bridge's own package is not Painter's
+        size: int = 1
+
+    @dataclasses.dataclass
+    class Foreign:                           # a standard-library dataclass
+        size: int = 1
+
+    for klass in (ScaleMode, UVTransformationParams, TriplanarProjectionParams, UVTile,
+                  WithMethod):
+        klass.__module__, klass.__qualname__ = here, klass.__name__
+    BridgeValue.__module__ = "substance_painter_mcp_bridge.ops"
+    Foreign.__module__ = "collections"
+
+    class FillNode:
+        def __init__(self):
+            self.stored = TriplanarProjectionParams()
+
+        def get_projection_parameters(self):
+            return copy.deepcopy(self.stored)
+
+        def set_projection_parameters(self, params):
+            self.stored = copy.deepcopy(params)
+    FillNode.__module__ = here
+
+    node = FillNode()
+    # like Painter's: the classes are what their modules hold (a field store checks that)
+    _register("substance_painter", root)
+    _register(here, ls)
+    ls.ScaleMode, ls.UVTransformationParams = ScaleMode, UVTransformationParams
+    ls.TriplanarProjectionParams, ls.UVTile, ls.WithMethod = (
+        TriplanarProjectionParams, UVTile, WithMethod)
+    ls.get_fill = lambda: node
+    ls.get_bridge_value = lambda: BridgeValue()
+    ls.get_foreign = lambda: Foreign()
+    ls.get_holder = lambda: types.SimpleNamespace(mod=os, size=2)
+    return root, node, calls
+
+
+def run_values(code):
+    root, node, _ = make_value_root()
+    return S.run(code, S.painter_api(root), timeout=5), node
+
+
+def test_projection_parameters_can_be_edited_and_set_back():
+    code = """
+node = layerstack.get_fill()
+pr = node.get_projection_parameters()
+pr.uv_transformation.scale = [12.92, 12.92]
+pr.uv_transformation.rotation = 90.0
+pr.uv_transformation.rotation += 15
+pr.uv_transformation.scale_mode = layerstack.ScaleMode.Absolute
+pr.uv_transformation.offset = (0.25, 0.5)
+pr.hardness = 0.25
+node.set_projection_parameters(pr)
+other = layerstack.TriplanarProjectionParams()
+other.uv_transformation = layerstack.UVTransformationParams(rotation=5.0)
+result = (other.uv_transformation.rotation, node.get_projection_parameters().hardness)
+"""
+    out, node = run_values(code)
+    assert out["result"] == (5.0, 0.25)
+    uv = node.stored.uv_transformation
+    assert uv.scale == [12.92, 12.92] and uv.rotation == 105.0 and uv.offset == (0.25, 0.5)
+    assert uv.scale_mode.name == "Absolute"
+
+
+@pytest.mark.parametrize("code, why", [
+    ("pr.brand_new = 1", "has no property 'brand_new'"),
+    ("pr.limit = 4", "not a settable property"),                        # a ClassVar
+    ("pr.hardness = print", "not data"),
+    ("pr.hardness = len", "not data"),
+    ("pr.hardness = lambda: 0", "not data"),
+    ("pr.hardness = layerstack.UVTransformationParams", "not data"),    # a class
+    ("pr.hardness = layerstack.get_fill", "not data"),
+    ("pr.hardness = layerstack.get_fill().get_projection_parameters", "not data"),
+    ("pr.uv_transformation.scale = [1.0, len]", "not data"),
+    ("pr.uv_transformation.scale = [[[[[1.0]]]]]", "too deeply nested"),
+    ("pr.hardness = {'a': 1}", "cannot be stored"),
+    ("pr.hardness = range(3)", "cannot be stored"),
+    ("pr.hardness = project", "not data|cannot be stored"),             # a module facade
+    ("import fractions\npr.hardness = fractions.Fraction(1, 2)", "cannot be stored"),
+    ("pr.hardness += 0.1j", "cannot be stored"),
+    ("layerstack.UVTransformationParams.rotation = 5.0", "classes and modules"),
+    ("layerstack.TriplanarProjectionParams.hardness = 1.0", "classes and modules"),
+    ("layerstack.UVTile(1, 2).u = 3", "frozen.*dataclasses.replace"),
+    ("layerstack.WithMethod().rotation = 2.0", "methods and class attributes"),
+    ("layerstack.get_bridge_value().size = 2", "not a settable property of"),
+    ("layerstack.get_foreign().size = 2", "not a settable property of"),
+    ("layerstack.get_holder().size = 3", "has no property 'size'"),
+])
+def test_value_object_stores_stay_narrow(code, why):
+    root, node, calls = make_value_root()
+    api = S.painter_api(root)
+    before = copy.deepcopy(node.stored)
+    with pytest.raises(S.RefusedName, match=why):
+        S.run("pr = layerstack.get_fill().get_projection_parameters()\n" + code + "\n"
+              "layerstack.get_fill().set_projection_parameters(pr)", api, timeout=5)
+    assert node.stored == before
+    assert root.layerstack.UVTransformationParams.rotation == 0.0
+    assert root.layerstack.TriplanarProjectionParams.hardness == 0.5
+
+
+@pytest.mark.parametrize("code", [
+    # a class claiming Painter's module is not Painter's: it is not what the module holds
+    "import collections\nNT = collections.namedtuple('P', 'a', module='substance_painter.layerstack')\n"
+    "pr.hardness = NT(len)",
+    "import collections\nNT = collections.namedtuple('UVTile', 'a', module='substance_painter.layerstack')\n"
+    "pr.hardness = NT(len)",
+    "class P:\n    __module__ = 'substance_painter.layerstack'\npr.hardness = P()",
+    "import collections\nNT = collections.namedtuple('P', 'a', module='substance_painter.layerstack')\n"
+    "from dataclasses import replace\npr = replace(pr, hardness=NT(len))",
+])
+def test_a_class_claiming_painters_module_is_not_data(code):
+    root, node, _ = make_value_root()
+    before = copy.deepcopy(node.stored)
+    with pytest.raises(REFUSED + (S.RefusedName,)):
+        S.run("pr = layerstack.get_fill().get_projection_parameters()\n" + code + "\n"
+              "layerstack.get_fill().set_projection_parameters(pr)", S.painter_api(root), timeout=5)
+    assert node.stored == before
+
+
+def test_painter_classes_are_found_where_their_module_holds_them():
+    root, _, _ = make_value_root()
+    ls = root.layerstack
+    assert S._from_painter(ls.UVTransformationParams) and S._from_painter(ls.ScaleMode)
+    fake = collections.namedtuple("UVTransformationParams", "a", module="substance_painter.layerstack")
+    assert not S._from_painter(fake)
+    # a compiled submodule that sys.modules does not list is reached from its package
+    sub = types.ModuleType("substance_painter.hidden")
+    sub.Thing = type("Thing", (), {"__module__": "substance_painter.hidden"})
+    root.hidden = sub
+    assert S._from_painter(sub.Thing)
+    Nested = type("Inner", (), {"__module__": "substance_painter.hidden", "__qualname__": "Thing.Inner"})
+    assert not S._from_painter(Nested)
+    sub.Thing.Inner = Nested
+    assert S._from_painter(Nested)
+
+
+@pytest.mark.parametrize("code", [
+    "lst = [1.0, 1.0]\npr.uv_transformation.scale = lst\nlst.append(print)",
+    "lst = [1.0]\npr.uv_transformation.scale = [lst, 2.0]\nlst.append(print)",
+    "lst = [1.0, 1.0]\nfrom dataclasses import replace\n"
+    "pr.uv_transformation = replace(pr.uv_transformation, scale=lst)\nlst.append(print)",
+])
+def test_a_stored_list_is_a_copy_the_code_does_not_hold(code):
+    root, node, _ = make_value_root()
+    S.run("pr = layerstack.get_fill().get_projection_parameters()\n" + code + "\n"
+          "layerstack.get_fill().set_projection_parameters(pr)", S.painter_api(root), timeout=5)
+    scale = node.stored.uv_transformation.scale
+
+    def plain(v):
+        return all(plain(x) for x in v) if isinstance(v, (list, tuple)) else isinstance(v, float)
+    assert plain(scale) and scale, scale
+
+
+def test_an_augmented_store_does_not_extend_the_field_in_place():
+    root, node, _ = make_value_root()
+    with pytest.raises(S.RefusedName, match="not data"):
+        S.run("pr = layerstack.get_fill().get_projection_parameters()\n"
+              "uv = pr.uv_transformation\nkept = uv.scale\n"
+              "try:\n    uv.scale += [print]\nfinally:\n"
+              "    layerstack.get_fill().set_projection_parameters(pr)", S.painter_api(root), timeout=5)
+    assert node.stored.uv_transformation.scale == [1.0, 1.0]
+    out, node = run_values("pr = layerstack.get_fill().get_projection_parameters()\n"
+                           "pr.uv_transformation.scale += [3.0]\n"
+                           "layerstack.get_fill().set_projection_parameters(pr)\n"
+                           "result = pr.uv_transformation.scale")
+    assert out["result"] == [1.0, 1.0, 3.0] == node.stored.uv_transformation.scale
+
+
+def test_private_fields_and_names_are_refused_up_front():
+    for code in ("pr._x = 1", "pr.__dict__ = {}", "pr.uv_transformation.__class__ = int"):
+        assert S.check("pr = 1\n" + code), code
+
+
+def test_getattr_allows_what_obj_name_allows():
+    out, _ = run_values("""
+pr = layerstack.get_fill().get_projection_parameters()
+names = [n for n in dir(pr.uv_transformation) if not n.startswith('_')]
+result = (getattr(pr, 'hardness'), getattr(pr, 'nope', 7), getattr(project, 'name')(),
+          {n: getattr(pr.uv_transformation, n) for n in ('rotation', 'scale')},
+          getattr(1, '__class__', None), getattr('x', 'format', 'no'), hasattr(pr, 'hardness'),
+          'rotation' in names)
+""")
+    assert out["result"] == (0.5, 7, "Demo", {"rotation": 0.0, "scale": [1.0, 1.0]}, None,
+                             "no", True, True)
+
+
+@pytest.mark.parametrize("code, error, why", [
+    ("getattr(1, '__class__')", S.RefusedName, "private"),
+    ("getattr(1, '\\uff3f\\uff3fclass\\uff3f\\uff3f')", S.RefusedName, "private"),
+    ("getattr('x', 'format')('{0.__class__}', 1)", S.RefusedName, "format"),
+    ("getattr(x for x in []).gi_frame", S.SandboxError, "attribute 'gi_frame'"),
+    ("getattr((x for x in []), 'gi_frame')", S.RefusedName, "frames"),
+    ("getattr(project, 'os')", AttributeError, "it is a module"),
+    ("getattr(project, 'save_as')('x.spp')", S.RefusedName, "painter_save_project"),
+    ("getattr(layerstack.get_holder(), 'mod')", S.SandboxError, "module 'os'"),
+    ("getattr(project, 1)", TypeError, "must be a str"),
+    ("getattr(project, 'name', 1, 2)", TypeError, "at most 3"),
+])
+def test_getattr_refuses_what_obj_name_refuses(code, error, why):
+    root, _, calls = make_value_root()
+    with pytest.raises(error, match=why):
+        S.run("result = " + code, S.painter_api(root), timeout=5)
+    assert calls["save_as"] == []
+
+
+def test_type_stays_out_and_type_name_gives_a_string():
+    (problem,) = S.check("result = type(1)")
+    assert "isinstance" in problem and "type_name" in problem
+    out, _ = run_values("pr = layerstack.get_fill().get_projection_parameters()\n"
+                        "result = [type_name(1), type_name(pr), type_name(project), "
+                        "type_name(layerstack.UVTransformationParams)]")
+    assert out["result"] == ["int", "substance_painter.layerstack.TriplanarProjectionParams",
+                             "module", "type"]
+    assert all(isinstance(name, str) for name in out["result"])
+
+
+def test_dataclasses_offers_replace_for_painter_values_only():
+    out, node = run_values("""
+import dataclasses
+from dataclasses import replace
+pr = layerstack.get_fill().get_projection_parameters()
+uv = replace(pr.uv_transformation, rotation=45.0, scale=[2.0, 2.0])
+tile = dataclasses.replace(layerstack.UVTile(1, 2), v=3)
+layerstack.get_fill().set_projection_parameters(dataclasses.replace(pr, uv_transformation=uv))
+result = (dir(dataclasses), dataclasses.is_dataclass(pr), uv.rotation,
+          pr.uv_transformation.rotation, (tile.u, tile.v))
+""")
+    assert out["result"] == (["is_dataclass", "replace"], True, 45.0, 0.0, (1, 3))
+    assert node.stored.uv_transformation.scale == [2.0, 2.0]
+    for name in ("dataclass", "make_dataclass", "fields", "field", "asdict"):
+        (problem,) = S.check(f"from dataclasses import {name}")
+        assert "not available in restricted mode" in problem, name
+        with pytest.raises(S.RefusedName):
+            run(f"import dataclasses\nresult = dataclasses.{name}")
+
+
+@pytest.mark.parametrize("code, why", [
+    ("replace(pr, hardness=print)", "not data"),
+    ("replace(pr, hardness=layerstack.UVTransformationParams)", "not data"),
+    ("replace(pr, limit=4)", "no field 'limit'"),
+    ("replace(pr, **{'__class__': int})", "no field '__class__'"),
+    ("replace(layerstack.UVTransformationParams)", "takes a Painter value object"),
+    ("replace(layerstack.get_bridge_value(), size=2)", "takes a Painter value object"),
+    ("replace(layerstack.get_foreign(), size=2)", "takes a Painter value object"),
+    ("replace(layerstack.get_holder(), size=2)", "takes a Painter value object"),
+])
+def test_dataclasses_replace_refuses_what_a_store_refuses(code, why):
+    root, _, _ = make_value_root()
+    with pytest.raises(TypeError, match=why):
+        S.run("from dataclasses import replace\n"
+              "pr = layerstack.get_fill().get_projection_parameters()\nresult = " + code,
+              S.painter_api(root), timeout=5)
+
+
+def test_the_real_getattr_and_type_stay_refused_as_values():
+    root, _, _ = make_value_root()
+    names = S._Session(S.painter_api(root), 5.0, 100).namespace()
+    assert names["__builtins__"]["getattr"] is not builtins.getattr
+    assert "type" not in names["__builtins__"]
+    for value in (builtins.getattr, type, dataclasses.make_dataclass, dataclasses.dataclass):
+        with pytest.raises(S.SandboxError):
+            S._check(value)
