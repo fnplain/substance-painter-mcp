@@ -217,19 +217,24 @@ def painter_find_layers(name: str | None = None, type: str | None = None,  # noq
 
 def mask_probe(call, uid: int, mask: dict[str, Any]) -> dict[str, Any]:
     """Render a layer's mask (export.layer into a temp folder, deleted afterwards) and say
-    what it holds: coverage, and for a mask with no effects whether anything is painted."""
+    what it holds: coverage, and for a mask with no effects whether anything is painted.
+    The values are decoded with the reference exports (the channel carrying the mask may
+    encode it); without a working calibration nothing is claimed about paint."""
     import shutil
     import tempfile
 
     from . import layerimage
+    from .tools_export import _drop_temp
 
     tmp = tempfile.mkdtemp(prefix="substance_painter_mcp_probe_")
+    got: dict[str, Any] = {}
     try:
         got = call("export.layer", {"uid": uid, "part": "mask", "out_dir": tmp, "format": "png",
                                     "bit_depth": "16"})
-        stats = layerimage.mask_report(got.get("files") or [])
+        stats = layerimage.mask_report(got.get("files") or [], got.get("calibration"))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+        _drop_temp(got.get("calibration"))
     out: dict[str, Any] = {"coverage": stats.get("coverage"), "probe": stats,
                            "probe_restored": (got.get("restore") or {}).get("restored")}
     # what the temporary edits leave behind: the modified flag, the redo entries
@@ -239,17 +244,25 @@ def mask_probe(call, uid: int, mask: dict[str, Any]) -> dict[str, Any]:
         out["probe_notes"] = side
     if got.get("marked_modified"):
         out["probe_marked_modified"] = True
-    bg = str(mask.get("background") or "").lower()
-    plain = 0.0 if bg == "black" else 1.0
-    differs = stats.get("texels", 0) > 0 and max(abs(stats["min"] - plain),
-                                                 abs(stats["max"] - plain)) > 0.5 / 255
-    if mask.get("paint_hint", "").startswith("no effects"):
-        # nothing but the background and strokes: anything else than the background is paint
-        out["painted"] = bool(differs)
-    else:
-        out["differs_from_background"] = bool(differs)
     out["probe_note"] = ("pixels cannot tell Polygon Fill from brush strokes; both are painted "
                          "texels stored on this mesh's UVs")
+    if not stats.get("calibrated") or not stats.get("texels"):
+        why = got.get("calibration_error") or stats.get("warning") or "no texels were read"
+        out["painted"] = None
+        out["probe_warning"] = (f"the mask's values could not be measured reliably ({why}); "
+                                "nothing is claimed about paint")
+        return out
+    bg = str(mask.get("background") or "").lower()
+    plain = 0.0 if bg == "black" else 1.0
+    differs = max(abs(stats["min"] - plain), abs(stats["max"] - plain)) > stats["step"]
+    key = "painted" if str(mask.get("paint_hint", "")).startswith("no effects") \
+        else "differs_from_background"
+    # nothing but the background and strokes: anything else than the background is paint
+    out[key] = bool(differs)
+    if differs and stats.get("uniform"):
+        out["uniform"] = True
+        out["uniform_note"] = (f"every texel of the mask is {stats['min']}, not the {bg or 'mask'} "
+                               "background: the whole mask was filled (or the background changed)")
     return out
 
 
@@ -262,7 +275,9 @@ def painter_inspect_layer(uid: int, deep: bool = False, probe_mask: bool = False
 
     mask.may_hold_paint is a guess (the API cannot read mask pixels). probe_mask=true renders
     the mask through a temporary probe (undone afterwards) and adds mask.coverage and, for a
-    mask with no effects, mask.painted: true / false. The probe is not a pure read: Painter
+    mask with no effects, mask.painted: true / false (null when the probe's channel could not
+    be measured against a known black and white mask; mask.uniform when every texel holds the
+    same non-background value). The probe is not a pure read: Painter
     marks the project modified (closing then asks for save or discard; mask.probe_notes says
     so) and the undone probe stays on Painter's redo side until the next edit."""
     got, err = _call_raw("layers.inspect", {"uid": uid, "deep": deep})

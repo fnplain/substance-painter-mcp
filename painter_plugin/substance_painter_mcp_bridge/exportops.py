@@ -1256,15 +1256,17 @@ def _temporary(stack: Any, out: dict[str, Any]):
 
 
 def _probe_channel(stack: Any) -> Any:
-    """The stack's grey channel with the most precision (float first, height on a tie): it
-    carries a mask's values into the export without any colour encoding."""
+    """The stack's grey channel with the most precision (float first; on a tie, not height):
+    it carries a mask's values into the export without any colour encoding. Height is signed
+    and written with 0 at mid-grey, and new fills blend it with LinearDodge, so another channel
+    of the same precision is preferred; the encoding is measured either way (references)."""
     best = None
     for ct, ch in (_try(stack.all_channels) or {}).items():
         if _try(ch.is_color) is not False:
             continue
         fmt = str(marshal.value(_try(ch.format)) or "")
         rank = (int(_try(ch.bit_depth) or 8), fmt.upper().endswith("F"),
-                exportcfg.doc_map_name(getattr(ct, "name", str(ct))) == "height")
+                exportcfg.doc_map_name(getattr(ct, "name", str(ct))) != "height")
         if best is None or rank > best[0]:
             best = (rank, ct)
     return best[1] if best else None
@@ -1319,6 +1321,35 @@ def _layer_export(ts: str, files: list[exportcfg.FileSpec], out_dir: str,
     return got
 
 
+#: size of the uniform reference exports (any size reads the same uniform value)
+REF_SIZE = 256
+
+
+def _mask_references(anchor: Any, probe: str, base: str, ts: str, cal_dir: str,
+                     tmp: _Temporary) -> dict[str, list[str]]:
+    """Export the probe path fed a known mask: a fill effect right under the anchor, uniform
+    black (0), then white (1). Returns {"black": [files], "white": [files]} (16-bit PNG,
+    grey + UV-island alpha), from which the server reads how the channel encodes a mask."""
+    from . import stackops
+
+    refs: dict[str, list[str]] = {}
+    with scope.modification(TEMP_LABEL):
+        ref = layerstack.insert_fill(layerstack.InsertPosition.below_node(anchor))
+        tmp.created.append(ref)
+        ref.set_name("mcp_probe_reference")
+        _try(lambda: ref.set_blending_mode(layerstack.BlendingMode.Normal))
+        _try(lambda: ref.set_opacity(1.0))
+    for shade, value in (("black", 0.0), ("white", 1.0)):
+        with scope.modification(TEMP_LABEL):
+            ref.set_source(None, stackops.make_color(value, srgb=False))
+        files = [exportcfg.FileSpec(f"{base}_ref_{shade}", [("L", [("doc", probe)], None),
+                                                             ("A", [("default", "white")], None)],
+                                    {"fileFormat": "png", "bitDepth": "16"}, explicit=True)]
+        got = _layer_export(ts, files, cal_dir, REF_SIZE, "png", "16")
+        refs[shade] = got["files"].get(ts) or []
+    return refs
+
+
 def _layer_stem(text: Any) -> str:
     """A layer name made safe for a file name (and free of Painter's $ tokens)."""
     return re.sub(r"[^A-Za-z0-9_-]+", "_", str(text or "layer")).strip("_")[:60] or "layer"
@@ -1330,8 +1361,11 @@ def export_layer(params: dict[str, Any]) -> dict[str, Any]:
 
     ``part`` "mask": an anchor point goes on top of the layer's mask stack and a fill at the top
     of the stack takes it as its source in a grey linear channel (the most precise one the set
-    has), so the mask is written as it is, with no colour encoding: one grey + alpha file per
-    texture set (UDIM: per tile), ``format`` / ``bit_depth`` (default png 16). ``part``
+    has), so the mask is written with no colour (sRGB) encoding: one grey + alpha file per
+    texture set (UDIM: per tile), ``format`` / ``bit_depth`` (default png 16). A channel may
+    encode what it carries (Height writes 0 as 0.5), so the same path is also exported fed a
+    uniform black and a uniform white mask (``calibration``: 16-bit PNGs in a temp folder the
+    server reads, decodes the mask with and deletes). ``part``
     "content": every other layer is hidden and a fill under the layer is set to black, then
     white, for ``channels`` (default the layer's active channels); both renders are written as
     8-bit PNG (the server mattes them). Alpha in every file marks the UV islands (transparent
@@ -1391,6 +1425,9 @@ def export_layer(params: dict[str, Any]) -> dict[str, Any]:
         files = [exportcfg.FileSpec(f"{base}_mask", [("L", [("doc", probe)], None),
                                                       ("A", [("default", "white")], None)],
                                     {"fileFormat": fmt, "bitDepth": bits}, explicit=True)]
+        cal_dir = os.path.join(tempfile.gettempdir(), "substance_painter_mcp_layers",
+                               f"{base}_ref_{uuid.uuid4().hex[:8]}")
+        refs: dict[str, list[str]] = {}
         with _temporary(stack, out) as tmp:
             with scope.modification(TEMP_LABEL):
                 anchor = layerstack.insert_anchor_point_effect(
@@ -1406,8 +1443,17 @@ def export_layer(params: dict[str, Any]) -> dict[str, Any]:
                 _try(lambda: fill.set_blending_mode(layerstack.BlendingMode.Normal, probe_ct))
                 _try(lambda: fill.set_opacity(1.0, probe_ct))
             got = _layer_export(ts, files, out_dir, size, fmt, bits)
+            # The channel may encode what it carries (Height is signed: a mask of 0 is written
+            # as 0.5). Measure it: the same anchor, fill and channel fed a uniform black, then
+            # white mask (a fill effect right under the anchor), exported small.
+            try:
+                refs = _mask_references(anchor, probe, base, ts, cal_dir, tmp)
+            except Exception as exc:  # noqa: BLE001 - the mask itself was written: report
+                out["calibration_error"] = str(exc) or type(exc).__name__
         out.update({"files": got["files"].get(ts) or [], "format": fmt, "bit_depth": bits,
                     "carried_by": probe, "mask": mask})
+        if refs:
+            out["calibration"] = {**refs, "dir": cal_dir}
         if got.get("warnings"):
             out["warnings"] = got["warnings"]
         notes.append("grey = the mask (the result of its whole effect stack), alpha = UV islands")

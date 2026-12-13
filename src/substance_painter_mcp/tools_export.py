@@ -233,6 +233,54 @@ def _numpy_note(exc: Exception) -> str:
     return (f"statistics and matting need numpy and Pillow (the 'surface' extra): {exc}")
 
 
+def _drop_temp(cal: dict[str, Any] | None) -> None:
+    """Delete the bridge's reference exports (only ever its own temp folder for them)."""
+    import shutil
+
+    d = (cal or {}).get("dir")
+    if d and os.path.basename(os.path.dirname(d)) == _RENDERS:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def decode_mask_files(got: dict[str, Any], cal: dict[str, Any] | None, layerimage) -> None:
+    """Statistics of an exported mask, decoded with the reference exports, and the mask files
+    rewritten with the decoded values when the channel encoded them (PNG; other formats are
+    described in ``file_encoding``)."""
+    files = got.get("files") or []
+    readable = str(got.get("format")) not in ("exr", "hdr", "pfm")
+    try:
+        measured = layerimage.calibrate(cal.get("black") or [], cal.get("white") or []) if cal else None
+    except Exception as exc:  # noqa: BLE001 - unreadable references: say so, decode nothing
+        measured = {"ok": False, "problem": f"could not read the reference exports: {exc}"}
+    if got.get("calibration_error"):
+        got.setdefault("warnings", []).append(
+            f"the reference exports failed ({got['calibration_error']}): the mask values could "
+            "not be checked against the channel's encoding")
+    if not readable:
+        got["stats_note"] = f"no statistics for {got['format']} files (Pillow cannot read them)"
+    else:
+        try:
+            got["stats"] = layerimage.mask_report(files, cal)
+        except Exception as exc:  # noqa: BLE001 - the files are still there
+            got["stats_error"] = f"could not read the mask file: {exc}"
+    if not measured or not measured.get("ok") or measured.get("identity"):
+        return
+    enc = {"black": measured["black"], "white": measured["white"]}
+    done = []
+    if readable:
+        try:
+            done = layerimage.decode_files(files, measured)
+        except Exception as exc:  # noqa: BLE001
+            got["decode_error"] = f"could not rewrite the mask files: {exc}"
+    if done and len(done) == len(files):
+        got["decoded"] = {**enc, "note": f"{got.get('carried_by')} wrote the mask as "
+                          "black + mask x (white - black); the files were rewritten with the mask "
+                          "values (0 = black, 1 = white)"}
+    else:
+        got["file_encoding"] = {**enc, "note": "the files hold black + mask x (white - black) as "
+                                "written by the channel: mask = (value - black) / (white - black)"}
+
+
 def export_layer(call, uid: int, part: str = "mask", channels: list[str] | None = None,
                  out_dir: str | None = None, size: int | None = None,
                  file_format: str | None = None, bit_depth: str | None = None,
@@ -255,13 +303,11 @@ def export_layer(call, uid: int, part: str = "mask", channels: list[str] | None 
         got["note"] = _numpy_note(exc)
         return got
     if got.get("part") == "mask":
-        if str(got.get("format")) in ("exr", "hdr", "pfm"):
-            got["stats_note"] = f"no statistics for {got['format']} files (Pillow cannot read them)"
-        else:
-            try:
-                got["stats"] = layerimage.mask_report(got.get("files") or [])
-            except Exception as exc:  # noqa: BLE001 - the files are still there
-                got["stats_error"] = f"could not read the mask file: {exc}"
+        cal = got.pop("calibration", None)
+        try:
+            decode_mask_files(got, cal, layerimage)
+        finally:
+            _drop_temp(cal)
         return got
     render_dir = got.pop("render_dir", None)
     try:
@@ -289,7 +335,10 @@ def painter_export_layer(uid: int, part: str = "mask", channels_json: str | list
     part "mask": the mask as Painter computes it (background, effects and painted strokes):
       grey = mask value, alpha = UV islands; one file per texture set / UDIM tile.
       file_format / bit_depth: default png 16. stats: coverage (mean value over the UV
-      islands), painted_fraction (share above 0.5), min, max.
+      islands), painted_fraction (share above 0.5), min, max, uniform. The channel carrying
+      the mask may encode it (Height writes 0 as 0.5): a uniform black and white mask are
+      exported the same way to measure that, stats are decoded (stats.encoding) and PNG files
+      rewritten with the mask values (decoded).
     part "content": the layer's channels (channels_json, default its active channels) as
       8-bit PNGs with straight alpha (RGBA for colour channels, sRGB; grey + alpha
       otherwise), rendered over black and over white with every other layer hidden and

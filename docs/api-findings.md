@@ -486,6 +486,13 @@ the rest is deterministic and scriptable.
   7 % (fuselage) and 14 % (wings) of texels. Painter's `mg_world_space_normals` reads that
   map, so `facing` masks are painted by the engine when a read-back finds this.
 
+* A mask carried into an export through the Height channel (anchor point in the mask, a fill
+  at the top of the stack taking it as its Height source) came back as 0.5 everywhere for a
+  freshly reset, empty black mask (12.2): Height is written signed, with 0 at mid-grey.
+  `export.layer` therefore exports the same path fed a uniform black and a uniform white mask
+  (a fill effect under the anchor) and decodes with the measured values; the exact mapping
+  (expected 0 -> 0.5, 1 -> 1.0) is still to be read from those references on a live run.
+
 ## Researched from the 12.x documentation, not yet confirmed in a running Painter
 
 * The virtual map name `Glossiness`, and `meshMap` names `thickness`,

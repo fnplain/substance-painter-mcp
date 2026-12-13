@@ -5,6 +5,7 @@ exactly), and the server's statistics."""
 from __future__ import annotations
 
 import io
+import sys
 
 import fake_export as FE
 import fake_painter as F
@@ -62,7 +63,9 @@ def test_mask_stats_count_only_uv_islands():
     islands = np.zeros((4, 4), bool)
     islands[0] = True
     s = L.mask_stats(v, islands)
-    assert s == {"coverage": 0.5, "painted_fraction": 0.5, "min": 0.0, "max": 1.0, "texels": 4}
+    assert s == {"coverage": 0.5, "painted_fraction": 0.5, "min": 0.0, "max": 1.0, "uniform": False,
+                 "texels": 4}
+    assert L.mask_stats(np.full((4, 4), 0.3))["uniform"] is True
     assert L.mask_stats(v)["coverage"] == 0.125
 
 
@@ -77,6 +80,10 @@ def P(tmp_path, monkeypatch):
 
     hist = F.install_undo()
     monkeypatch.setattr(ops, "_undo_stack", lambda: hist)
+    import tempfile                                     # renders and references go here
+
+    (tmp_path / "tmp").mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))
 
     class Api:
         state = S
@@ -124,10 +131,8 @@ def _render(P, seen):
         island[:, :4] = True
         a8 = np.where(island, 255, 0).astype(np.uint8)
         dests = {c["destChannel"] for c in m["channels"]}
-        if probe is not None:                       # the mask: painted in the top half
-            v = np.zeros((h, w), np.uint8)
-            v[:4, :4] = P.state.get("mask_value", 255)
-            return _png(np.dstack([v, a8]), "LA")
+        if probe is not None:
+            return _probe_png(P, m, params, island)
         cover = np.zeros((h, w))
         cover[:4, :4] = ALPHA
         if "L" in dests:                            # roughness 0.25 under the layer
@@ -137,6 +142,59 @@ def _render(P, seen):
         rgb = np.round(L.linear_to_srgb(lin) * 255).astype(np.uint8)
         return _png(np.dstack([rgb, a8]), "RGBA")
     return render
+
+
+def _png_la16(grey: np.ndarray, alpha: np.ndarray) -> bytes:
+    """A 16-bit grey + alpha PNG written by hand (Pillow cannot write one), rows Sub-filtered
+    like many encoders do."""
+    import struct
+    import zlib
+
+    g = np.round(np.clip(grey, 0, 1) * 65535).astype(">u2")
+    a = np.round(np.clip(alpha, 0, 1) * 65535).astype(">u2")
+    rows = []
+    for y in range(g.shape[0]):
+        line = np.frombuffer(np.dstack([g[y:y + 1], a[y:y + 1]]).astype(">u2").tobytes(), np.uint8)
+        sub = (line.astype(int) - np.r_[np.zeros(4, int), line[:-4]]) % 256
+        rows.append(b"\x01" + sub.astype(np.uint8).tobytes())
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", g.shape[1], g.shape[0], 16, 4, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"".join(rows))) + chunk(b"IEND", b""))
+
+
+def _mask_value(P):
+    """What the probe's anchor sees: a uniform fill effect right under it (in Normal at full
+    opacity) wins; otherwise the layer's own mask, painted in the top half with
+    state["mask_value"] (0..255) over its black background. state["anchor_sees"](ref) replaces
+    it (ref: the reference effect's value, or None)."""
+    anchor = next(n for n in F.STATE["nodes"].values() if str(n.get_name()).startswith("mcp_probe_"))
+    stack = anchor.container
+    below = stack[stack.index(anchor) + 1] if stack.index(anchor) + 1 < len(stack) else None
+    ref = None
+    if below is not None and type(below).__name__ == "FillEffectNode" and below.is_visible():
+        ref = next(iter(below.sources.values())).get_color().value_raw[0]
+    if P.state.get("anchor_sees"):
+        return P.state["anchor_sees"](ref)
+    if ref is not None:
+        return np.full((8, 8), ref)
+    v = np.zeros((8, 8))
+    v[:4, :4] = P.state.get("mask_value", 255) / 255
+    return v
+
+
+def _probe_png(P, m, params, island):
+    """The probe file as Painter 12.2 writes it: Height is signed, so a mask m carried by it is
+    written as (m + 1) / 2 (an empty black mask reads 0.5); other channels as is."""
+    v = _mask_value(P)
+    if m["channels"][0]["srcMapName"] == "height" and P.state.get("signed_height", True):
+        v = (v + 1) / 2
+    alpha = island.astype(float)
+    if str(params.get("bitDepth")) == "16":
+        return _png_la16(v, alpha)
+    return _png(np.dstack([np.round(v * 255).astype(np.uint8), (alpha * 255).astype(np.uint8)]), "LA")
 
 
 def _stack(P):
@@ -159,13 +217,19 @@ def test_mask_export_carries_the_mask_through_a_linear_channel_and_puts_everythi
     assert [p.rsplit("/", 1)[-1] for p in out["files"]] == [f"Top_{top}_mask.png"]
     # while Painter exported: a probe fill fed by an anchor, Height only, no padding
     assert seen[0]["probe_source"] == "SourceReference"
-    cfg = P.state["exports"][-1]
+    cfg = P.state["exports"][0]
     m = cfg["exportPresets"][0]["maps"][0]
     assert [(c["destChannel"], c["srcMapType"], c["srcMapName"]) for c in m["channels"]] == [
         ("L", "documentMap", "height"), ("A", "defaultMap", "white")]
     glob = cfg["exportParameters"][0]["parameters"]
     assert (glob["paddingAlgorithm"], glob["dilationDistance"], glob["bitDepth"]) == ("transparent", 0, "16")
     assert [e["rootPath"] for e in cfg["exportList"]] == ["Body"]
+    # then the same path fed a uniform black and white mask, small, for the server to calibrate
+    refs = P.state["exports"][1:]
+    assert len(refs) == 2 and all(r["exportParameters"][0]["parameters"]["sizeLog2"] == 8 for r in refs)
+    assert [r["exportPresets"][0]["maps"][0]["channels"][0]["srcMapName"] for r in refs] == ["height"] * 2
+    assert [p.rsplit("/", 1)[-1] for p in out["calibration"]["black"]] == [f"Top_{top}_ref_black.png"]
+    assert out["calibration"]["dir"].rsplit("/", 2)[-2] == "substance_painter_mcp_layers"
 
 
 def test_content_export_isolates_the_layer_and_the_server_mattes_it(P):
@@ -274,6 +338,133 @@ def test_probe_mask_says_whether_a_bare_mask_is_painted(P, value, painted):
     assert got["coverage"] == (0.5 if painted else 0.0)     # top half of the island
     assert "Polygon Fill" in got["probe_note"] and F.fingerprint() == before
     assert [n for n in got["probe_notes"] if "Ctrl+Y" in n]      # the probe is not a pure read
+
+
+def test_an_empty_black_mask_reads_zero_through_the_signed_height_channel(P):
+    """Seen on Painter 12.2: a freshly reset, empty black mask came back as coverage 0.5,
+    min = max = 0.5, painted: true. Height writes a mask of 0 as mid-grey; the reference
+    exports measure that and the values are decoded."""
+    from substance_painter_mcp import tools_pro
+
+    under, top = _stack(P)
+    P.state["render"] = _render(P, [])
+    P.state["mask_value"] = 0
+    mask = P.call("layers.inspect", uid=top)["mask"]
+    got = tools_pro.mask_probe(lambda op, p: P.call(op, **p), top, mask)
+    st = got["probe"]
+    assert (got["coverage"], st["min"], st["max"], got["painted"]) == (0.0, 0.0, 0.0, False)
+    assert st["calibrated"] is True and st["uniform"] is True
+    assert st["encoding"] == {"black": pytest.approx(0.5, abs=1e-4), "white": 1.0, "identity": False}
+    assert "uniform" not in got                         # uniform, but as the background
+
+
+def test_a_uniformly_filled_mask_is_painted_and_says_uniform(P):
+    """painted: true with min = max only when the whole mask really holds something else than
+    the background, and then it says so."""
+    from substance_painter_mcp import tools_pro
+
+    under, top = _stack(P)
+    P.state["render"] = _render(P, [])
+    P.state["anchor_sees"] = lambda ref: np.full((8, 8), 0.6 if ref is None else ref)
+    mask = P.call("layers.inspect", uid=top)["mask"]
+    got = tools_pro.mask_probe(lambda op, p: P.call(op, **p), top, mask)
+    assert got["painted"] is True and got["uniform"] is True and "0.6" in got["uniform_note"]
+    assert got["probe"]["min"] == got["probe"]["max"] == 0.6
+
+
+def test_a_probe_that_carries_nothing_claims_nothing(P):
+    """The anchor reference not reaching the channel (black and white references written
+    alike), a leak under the probe (references not uniform), or an older bridge without
+    references: painted is unknown, never a guess from raw values."""
+    from substance_painter_mcp import tools_pro
+
+    under, top = _stack(P)
+    P.state["render"] = _render(P, [])
+    P.state["mask_value"] = 0
+    mask = P.call("layers.inspect", uid=top)["mask"]
+    cases = {"did not carry": lambda ref: np.zeros((8, 8)),
+             "not written uniformly": lambda ref: np.linspace(0, 1, 64).reshape(8, 8)}
+    for why, sees in cases.items():
+        P.state["anchor_sees"] = sees
+        got = tools_pro.mask_probe(lambda op, p: P.call(op, **p), top, mask)
+        assert got["painted"] is None and why in got["probe_warning"], got
+    P.state.pop("anchor_sees")
+
+    def old_bridge(op, p):
+        out = P.call(op, **p)
+        out.pop("calibration")
+        return out
+
+    got = tools_pro.mask_probe(old_bridge, top, mask)
+    assert got["painted"] is None and "no reference exports" in got["probe_warning"]
+
+
+def test_failed_references_still_put_everything_back(P, monkeypatch):
+    from substance_painter_mcp import tools_pro
+    from substance_painter_mcp_bridge import exportops
+
+    under, top = _stack(P)
+    P.state["render"] = _render(P, [])
+    before = F.fingerprint()
+
+    def refuse(anchor, *a):
+        exportops.layerstack.insert_fill(exportops.layerstack.InsertPosition.below_node(anchor))
+        raise RuntimeError("fill effects refuse colours here")
+
+    monkeypatch.setattr(exportops, "_mask_references", refuse)
+    mask = P.call("layers.inspect", uid=top)["mask"]
+    got = tools_pro.mask_probe(lambda op, p: P.call(op, **p), top, mask)
+    assert got["painted"] is None and "refuse colours" in got["probe_warning"]
+    assert got["probe_restored"] is True and F.fingerprint() == before
+
+
+@pytest.mark.parametrize("signed", [True, False])
+def test_exported_mask_files_hold_the_mask_values(P, signed):
+    """painter_export_layer(part="mask"): the files are rewritten with the decoded mask when
+    the channel encoded it (16 bit kept), left alone when it wrote the mask as is; the
+    reference exports are deleted."""
+    import os
+
+    from substance_painter_mcp import tools_export
+
+    under, top = _stack(P)
+    P.state["render"] = _render(P, [])
+    P.state["signed_height"] = signed
+    out = tools_export.export_layer(lambda op, p: P.call(op, **p), top, "mask", out_dir=str(P.tmp / "m"))
+    v, a = L.read_grey(out["files"][0])
+    expect = np.zeros((8, 8))
+    expect[:4, :4] = 1.0
+    assert np.abs(v[:, :4] - expect[:, :4]).max() < 1e-4 and (a[:, :4] == 1).all() and (a[:, 4:] == 0).all()
+    assert L._bits(out["files"][0]) == 16
+    assert ("decoded" in out) is signed and "file_encoding" not in out
+    if signed:
+        assert (out["decoded"]["black"], out["decoded"]["white"]) == (pytest.approx(0.5, abs=1e-4), 1.0)
+    assert out["stats"]["coverage"] == 0.5 and out["stats"]["encoding"]["identity"] is (not signed)
+    assert "calibration" not in out
+    assert not [d for d in os.listdir(P.tmp / "tmp" / "substance_painter_mcp_layers") if "_ref_" in d]
+
+
+def test_16_bit_grey_alpha_png_is_read_at_full_precision(tmp_path):
+    rng = np.random.default_rng(5)
+    g, a = rng.integers(0, 65536, (9, 13)) / 65535, rng.integers(0, 65536, (9, 13)) / 65535
+    path = tmp_path / "m.png"
+    path.write_bytes(_png_la16(g, a))
+    v, al = L.read_grey(str(path))
+    assert np.abs(v - g).max() < 1e-9 and np.abs(al - a).max() < 1e-9
+    L._write_la16(str(tmp_path / "w.png"), g, a)
+    v2, a2 = L.read_grey(str(tmp_path / "w.png"))
+    assert np.abs(v2 - g).max() < 1e-9 and np.abs(a2 - a).max() < 1e-9
+
+
+def test_probe_channel_prefers_a_precise_channel_that_is_not_height(P):
+    from substance_painter_mcp_bridge import exportops
+
+    stack = F.STATE["sets"][0].stack
+    ts = sys.modules["substance_painter.textureset"]
+    assert exportops._probe_channel(stack).name == "Height"
+    stack.channels[ts.ChannelType.User0] = type(stack.channels[ts.ChannelType.Height])(
+        ts.ChannelType.User0, ts.ChannelFormat.L16F)
+    assert exportops._probe_channel(stack).name == "User0"
 
 
 def test_export_layer_is_in_the_texturing_profile_and_its_folder_is_checked(P):
