@@ -737,7 +737,7 @@ def warnings(session: Session, result: dict) -> list[str]:
     stacked UVs (they would show mirrored on every copy)."""
     out = []
     for L in result["layers"]:
-        out += L.get("warnings", [])          # layers that paint nothing, and why
+        out += L.get("warnings", [])          # terms (or whole layers) that paint nothing, and why
         for ts_name, h in (L.get("stacked_uvs") or {}).items():
             out.append(f"'{L['name']}' ({ts_name}): {h['texels']} texels of it lie on the hidden copy of stacked UV "
                        f"islands ({', '.join(h['hidden_parts'])} around {h['hidden_center']}); those texels also show "
