@@ -1076,16 +1076,45 @@ def painter_get_brush() -> str:
     return _call("paint.get_brush")
 
 
+def _check_lookup_points(points: Any, space: str) -> None:
+    """Refuse lookup points of the wrong shape before asking Painter (the plugin checks too):
+    a 4th number used to pass silently as stroke pressure."""
+    sp = str(space).lower()
+    if sp not in ("uv", "world"):
+        raise ValueError(f"space must be 'uv' or 'world', got {space!r}")
+    dims, key = (2, "uv") if sp == "uv" else (3, "position")
+    shape = "[u, v]" if dims == 2 else "[x, y, z]"
+
+    def num(c: Any) -> bool:
+        return isinstance(c, (int, float)) and not isinstance(c, bool)
+
+    if not isinstance(points, list) or not points:
+        raise ValueError(f"points_json must be a non-empty list of {sp} points, each {shape}")
+    if all(num(c) for c in points):
+        raise ValueError(f"points_json is a list of points: wrap a single point as [{shape}]")
+    for i, raw in enumerate(points):
+        coords = raw.get(key) if isinstance(raw, dict) else raw
+        if not isinstance(coords, list) or len(coords) != dims or not all(num(c) for c in coords):
+            got = f"{len(coords)} values" if isinstance(coords, list) else repr(raw)[:60]
+            raise ValueError(f"point {i}: a {sp} point is exactly {dims} numbers {shape} "
+                             f"(or {{\"{key}\": {shape}}}); got {got}")
+
+
 @mcp.tool()
 def painter_surface_lookup(points_json: str | list[Any], space: str = "uv", refresh_mesh: bool = False) -> str:
     """Map UV or world points to surface positions and normals (no painting).
 
-    Useful to check that UV coordinates land on an island before painting, or to
-    get world positions for painter_set_camera. refresh_mesh re-reads the mesh
-    after it was reloaded.
+    points_json: a list of points. space="uv": [u, v] each (0..1, active texture set);
+    space="world": [x, y, z] each, in scene units (cm for FBX), e.g. [[1.5, 20, -3]].
+    Exactly 2 or 3 numbers per point ({"uv": [..]} / {"position": [..]} also work); anything
+    else is refused. World points return the nearest surface point and its "distance";
+    a "warning" lists points that lie off the mesh. A UV point off every island gives null.
+    Useful to check that UV coordinates land on an island before painting, or to get world
+    positions for painter_set_camera. refresh_mesh re-reads the mesh after it was reloaded.
     """
     try:
         points = _json_arg(points_json, "points_json")
+        _check_lookup_points(points, space)
     except ValueError as exc:
         return json.dumps({"error": str(exc)})
     return _call(

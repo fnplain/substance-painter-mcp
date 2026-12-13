@@ -223,3 +223,32 @@ def test_bridge_reports_which_sets_have_baked_maps(P):
     assert P.dispatch("surface.mesh", {"refresh": True})["baked_mesh_maps"] == {"m4a1_300": []}
     F.STATE["sets"][0].set_mesh_map_resource(ts.MeshMapUsage.Curvature, "curv")
     assert P.dispatch("surface.mesh", {})["baked_mesh_maps"] == {"m4a1_300": ["curvature"]}
+
+
+def test_surface_lookup_takes_exact_points_and_says_when_they_are_off_the_mesh(P):
+    """4-number world points passed silently (the 4th was read as stroke pressure), and a
+    point off the mesh came back as a surface position with nothing saying it was far away."""
+    from substance_painter_mcp.server import _check_lookup_points
+
+    from substance_painter_mcp_bridge.registry import OpError
+
+    got = P.dispatch("paint.surface_lookup", {"points": [[1, 0.5, 2], {"position": [15, -0.25, 0]}, [5, 40, 5]],
+                                              "space": "world", "refresh": True})
+    a, b, c = got["points"]
+    assert a["position"] == [1, 0, 2] and a["distance"] == 0.5
+    assert b["position"] == [15, 0, 0] and b["distance"] == 0.25
+    assert c["distance"] == 40 and "points [2] lie off the mesh" in got["warning"]
+    uv = P.dispatch("paint.surface_lookup", {"points": [[0.25, 0.25], [0.5, 0.5]], "space": "uv"})["points"]
+    assert uv[0]["position"] == [0, 0, 0] and uv[1] is None
+    for bad, space, why in (([[1, 0, 2, 1]], "world", "point 0: a world point is exactly 3 numbers"),
+                            ([[0.2, 0.3, 1.0]], "uv", "exactly 2 numbers"),
+                            ([1, 0, 2], "world", "wrap a single point"),
+                            ([[1, "0", 2]], "world", "exactly 3 numbers"),
+                            ([], "world", "non-empty list"),
+                            ([[0.2, 0.3]], "screen", "space must be")):
+        with pytest.raises(OpError, match=why):
+            P.dispatch("paint.surface_lookup", {"points": bad, "space": space})
+        with pytest.raises(ValueError, match=why):
+            _check_lookup_points(bad, space)
+    _check_lookup_points([[1, 2, 3], {"position": [0, 0, 0]}], "world")
+    _check_lookup_points([[0.1, 0.2]], "UV")

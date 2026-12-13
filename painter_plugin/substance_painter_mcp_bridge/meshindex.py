@@ -233,33 +233,32 @@ class MeshIndex:
         return SurfacePoint(pos, self._normal_at(t, w), (u, v), t)
 
     def nearest_surface(self, p: Vec3, max_rings: int | None = None) -> SurfacePoint | None:
-        """Closest point on the mesh to ``p`` (searches outward through grid rings)."""
+        """Closest point on the mesh to ``p`` (searches outward through grid rings).
+
+        The search stops once no cell outside the rings searched can hold anything closer.
+        That bound used to be ``ring * cell + distance to the bounding box``, which overstates
+        it for a point outside the box (the two distances combine in quadrature, not by
+        adding), so points off the mesh stopped at the first triangle near the clamped cell:
+        different far points came back as the same, not the nearest, surface point."""
         hi = self._cell_of(self.bbox_max)
-        cx, cy, cz = (min(max(c, 0), h) for c, h in zip(self._cell_of(p), hi))
+        c = tuple(min(max(v, 0), h) for v, h in zip(self._cell_of(p), hi))
         if max_rings is None:
             max_rings = max(hi) + 1
         best: tuple[float, int, Vec3, tuple[float, float, float]] | None = None
         seen: set[int] = set()
         for ring in range(max_rings + 1):
-            for x in range(cx - ring, cx + ring + 1):
-                for y in range(cy - ring, cy + ring + 1):
-                    for z in range(cz - ring, cz + ring + 1):
-                        if max(abs(x - cx), abs(y - cy), abs(z - cz)) != ring:
-                            continue
-                        for t in self._grid3.get((x, y, z), ()):
-                            if t in seen:
-                                continue
-                            seen.add(t)
-                            a, b, c = (self.positions[i] for i in self.tris[t][0])
-                            q, w = _closest_on_triangle(p, a, b, c)
-                            d = _dot(_sub(q, p), _sub(q, p))
-                            if best is None or d < best[0]:
-                                best = (d, t, q, w)
-            # once something is found, one more ring guarantees correctness
-            if best is not None:
-                outside = distance(p, self._clamp_to_bbox(p))
-                if math.sqrt(best[0]) <= ring * self._cell + outside:
-                    break
+            for cell in self._shell(c, ring, hi):
+                for t in self._grid3.get(cell, ()):
+                    if t in seen:
+                        continue
+                    seen.add(t)
+                    a, b, cc = (self.positions[i] for i in self.tris[t][0])
+                    q, w = _closest_on_triangle(p, a, b, cc)
+                    d = _dot(_sub(q, p), _sub(q, p))
+                    if best is None or d < best[0]:
+                        best = (d, t, q, w)
+            if best is not None and math.sqrt(best[0]) <= self._unseen_bound(p, c, ring, hi):
+                break
         if best is None:
             return None
         _, t, q, w = best
@@ -271,6 +270,38 @@ class MeshIndex:
                 sum(self.uvs[ti[k]][1] * w[k] for k in range(3)),
             )
         return SurfacePoint(q, self._normal_at(t, w), uv, t)
+
+    @staticmethod
+    def _shell(c, ring: int, hi):
+        """Grid cells at Chebyshev distance ``ring`` from cell ``c``, inside the grid."""
+        rng = [range(max(c[k] - ring, 0), min(c[k] + ring, hi[k]) + 1) for k in range(3)]
+        for x in rng[0]:
+            for y in rng[1]:
+                if ring == 0 or abs(x - c[0]) == ring or abs(y - c[1]) == ring:
+                    for z in rng[2]:
+                        yield (x, y, z)
+                else:
+                    for z in (c[2] - ring, c[2] + ring):
+                        if 0 <= z <= hi[2]:
+                            yield (x, y, z)
+
+    def _unseen_bound(self, p: Vec3, c, ring: int, hi) -> float:
+        """Lower bound of the distance from ``p`` to any grid cell further than ``ring`` from
+        cell ``c``: the nearest of the (up to six) slabs of the grid beyond the searched cube."""
+        m, s = self.bbox_min, self._cell
+        best = math.inf
+        for k in range(3):
+            for lo_k, hi_k in ((0, c[k] - ring - 1), (c[k] + ring + 1, hi[k])):
+                if lo_k > hi_k:
+                    continue
+                d2 = 0.0
+                for j in range(3):
+                    a, b = (lo_k, hi_k) if j == k else (0, hi[j])
+                    lo, up = m[j] + a * s, m[j] + (b + 1) * s
+                    g = lo - p[j] if p[j] < lo else (p[j] - up if p[j] > up else 0.0)
+                    d2 += g * g
+                best = min(best, math.sqrt(d2))
+        return best
 
     def _clamp_to_bbox(self, p: Vec3) -> Vec3:
         return tuple(min(max(p[k], self.bbox_min[k]), self.bbox_max[k]) for k in range(3))

@@ -1217,7 +1217,6 @@ def _nearest(idx: MeshIndex, p: Vec3, accept: Callable[[int], bool] | None = Non
     grid = idx._grid3
     positions = idx.positions
     tris = idx.tris
-    outside = _dist(p, idx._clamp_to_bbox(p))
     for ring in range(max_rings + 1):
         for x in range(cx - ring, cx + ring + 1):
             ex = x == cx - ring or x == cx + ring
@@ -1236,7 +1235,8 @@ def _nearest(idx: MeshIndex, p: Vec3, accept: Callable[[int], bool] | None = Non
                         dd = (q[0] - p[0]) ** 2 + (q[1] - p[1]) ** 2 + (q[2] - p[2]) ** 2
                         if best is None or dd < best[0]:
                             best = (dd, t, q, w)
-        if best is not None and math.sqrt(best[0]) <= ring * idx._cell + outside:
+        # ring * cell + distance to the box overstated the bound off the mesh (see nearest_surface)
+        if best is not None and math.sqrt(best[0]) <= idx._unseen_bound(p, (cx, cy, cz), ring, hi):
             break
     if best is None:
         return None
