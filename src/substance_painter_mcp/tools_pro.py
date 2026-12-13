@@ -493,15 +493,19 @@ def painter_texture_set_tools(action: str, texture_set: str | None = None,
                               resource: str | None = None, clear: bool = False,
                               name: str | None = None, description: str | None = None,
                               names_json: str | dict | None = None, export_dir: str | None = None,
-                              size: int | None = None) -> str:
+                              size: int | None = None, file_format: str | None = None,
+                              bit_depth: str | None = None) -> str:
     """Texture-set operations beyond painter_texture_sets / painter_set_resolution.
 
     action:
       active           get, or set (texture_set), the texture set shown and painted.
       mesh_maps        every mesh map per set (texture_set, or all): baked or not, enabled
                        for baking, linked sets, output size; "needs_bake" lists maps enabled
-                       but not baked. export_dir writes the baked maps (or map) there as PNG
-                       at size (default the bake size).
+                       but not baked. export_dir writes the baked maps (or map) there at
+                       size (default the bake size), file_format (png; exr, tiff...) and
+                       bit_depth (8, 16, 16f, 32f). Default: Position, WorldSpaceNormal and
+                       Height at 16 bit (32f in exr), since 8 bit is too coarse to rebuild
+                       positions or normals; the rest at 8. Written depths are checked.
       mesh_map         use an external image as a baked map (map: AO, Curvature, Normal, ID,
                        Position, Thickness, WorldSpaceNormal, Height, Opacity, BentNormals) from
                        file_path or resource; clear=true unsets it. Generators then use it.
@@ -532,6 +536,8 @@ def painter_texture_set_tools(action: str, texture_set: str | None = None,
         if action == "mesh_maps":
             _put(params, "export_dir", export_dir)
             _put(params, "size", size)
+            _put(params, "format", file_format)
+            _put(params, "bit_depth", bit_depth)
             if map:
                 params["maps"] = [map]
             return _call("bake.maps", params, timeout=900 if export_dir else None)

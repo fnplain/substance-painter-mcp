@@ -558,3 +558,35 @@ def test_reading_a_word_5_file_does_not_guess_channel_names(P):
     assert out["word"] == 5 and "another scheme" in out["note"]
     orm = next(m for m in out["maps"] if m["path"] == "$textureSet_ORM")
     assert [c["source"] for c in orm["channels"]] == ["ambient_occlusion", None, None]
+
+
+# ---------------------------------------------------------------------------------------------
+# baked mesh maps written to a folder (painter_texture_set_tools action="mesh_maps")
+# ---------------------------------------------------------------------------------------------
+def test_mesh_maps_export_keeps_positions_and_normals_precise(P):
+    import fake_painter as F
+    import substance_painter.resource as rs
+    import substance_painter.textureset as ts
+
+    body = next(t for t in F.STATE["sets"] if t.name() == "Body")
+    for usage in ("Position", "WorldSpaceNormal", "AO"):
+        body.set_mesh_map_resource(getattr(ts.MeshMapUsage, usage), rs.ResourceID("project0", usage))
+
+    def depths(cfg):
+        return {m["fileName"]: m["parameters"]["bitDepth"] for m in cfg["exportPresets"][0]["maps"]}
+
+    out = P.call("bake.maps", texture_set="Body", export_dir=str(P.tmp / "m"))["export"]
+    cfg = P.state["exports"][-1]
+    assert depths(cfg) == {"$textureSet__mesh-ambient-occlusion": "8", "$textureSet__mesh-position": "16",
+                           "$textureSet__mesh-world-space-normals": "16"}
+    assert out["bit_depth_check"] == {"checked": 3, "mismatches": []} and "warnings" not in out
+    out = P.call("bake.maps", texture_set="Body", export_dir=str(P.tmp / "e"), format="exr")["export"]
+    cfg = P.state["exports"][-1]
+    assert set(depths(cfg).values()) == {"16f", "32f"} and depths(cfg)["$textureSet__mesh-position"] == "32f"
+    assert cfg["exportParameters"][0]["parameters"]["fileFormat"] == "exr"
+    assert all(p.endswith(".exr") for e in out["maps"] for p in e["files"].values())
+    out = P.call("bake.maps", texture_set="Body", export_dir=str(P.tmp / "c"), bit_depth="8",
+                 maps=["Position"])["export"]
+    assert "mesh:position written at 8 bit" in out["warnings"][0]
+    with pytest.raises(P.OpError, match="png cannot be written at 32f"):
+        P.call("bake.maps", texture_set="Body", export_dir=str(P.tmp / "x"), bit_depth="32f")
