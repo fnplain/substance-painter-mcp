@@ -200,6 +200,12 @@ def mesh_info(params: dict[str, Any]) -> dict[str, Any]:
     for s in ts.all_texture_sets():
         res[_tsname(s)] = s.get_resolution().width
     out = {"obj": path, "texture_sets": res, "material_map": dict(getattr(idx, "material_map", {}) or {})}
+    try:        # which sets have baked maps (detail the low-poly lacks: see painter_surface_view)
+        from .ops import _texture_set_info
+
+        out["baked_mesh_maps"] = {n: list(i.get("mesh_maps") or []) for n, i in _texture_set_info().items()}
+    except Exception:  # noqa: BLE001 - optional: the engine then simply does not know
+        pass
     unmapped = getattr(idx, "unmapped_materials", None)
     if unmapped:
         out["unmapped_materials"] = dict(unmapped)

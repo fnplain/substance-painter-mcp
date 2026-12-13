@@ -214,3 +214,12 @@ def test_readback_that_matches_nothing_fails_loudly(obj, tmp_path):
     assert "painter_surface_load(refresh=true)" in detail["reasons"]["m4a1_300"]
     with pytest.raises(RuntimeError, match="exported no files"):
         s.readback([])
+
+
+def test_bridge_reports_which_sets_have_baked_maps(P):
+    """clay views hide detail that only the bake has: the engine needs to know there is a bake
+    to say where that detail can be seen."""
+    ts = sys.modules["substance_painter.textureset"]
+    assert P.dispatch("surface.mesh", {"refresh": True})["baked_mesh_maps"] == {"m4a1_300": []}
+    F.STATE["sets"][0].set_mesh_map_resource(ts.MeshMapUsage.Curvature, "curv")
+    assert P.dispatch("surface.mesh", {})["baked_mesh_maps"] == {"m4a1_300": ["curvature"]}

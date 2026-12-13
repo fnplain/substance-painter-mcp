@@ -69,13 +69,16 @@ class Session:
     # -- geometry ---------------------------------------------------------------
     def load(self, obj: str, resolutions: dict[str, int] | None = None, pad: int = 6,
              material_map: dict[str, str] | None = None,
-             unmapped_materials: dict[str, str] | None = None) -> dict:
+             unmapped_materials: dict[str, str] | None = None,
+             baked_mesh_maps: dict[str, list[str]] | None = None) -> dict:
         """Build the atlases. ``resolutions`` is keyed by Painter texture-set name;
         ``material_map`` renames the OBJ's materials to those names first (the OBJ keeps the
         material a mesh was imported with, e.g. "DefaultMaterial", whatever the set is called
         now), so every later name the engine uses is one Painter knows."""
         mt = os.path.getmtime(obj)
         t = time.time()
+        # texture set -> baked mesh maps Painter has (None: the plugin did not say)
+        self.baked_mesh_maps = baked_mesh_maps
         if self.mesh is None or obj != self.obj or mt != self.obj_mtime:
             self.mesh = load_obj(obj)
             self.obj, self.obj_mtime = obj, mt
@@ -154,8 +157,36 @@ class Session:
         self.views[vid] = (cam, gb)
         path = os.path.join(tempfile.gettempdir(), "substance_painter_mcp_surface", f"view_{vid}.jpg")
         R.save(img, path)
-        return {"view_id": vid, "image": path, "camera": cam.describe(),
-                "how_to_point": "give pixel coordinates [x, y] measured on this image (top-left origin)"}
+        out = {"view_id": vid, "image": path, "camera": cam.describe(),
+               "how_to_point": "give pixel coordinates [x, y] measured on this image (top-left origin)"}
+        hint = self._baked_detail_hint() if mode in ("clay", "parts") else None
+        if hint:
+            out["baked_detail"] = hint
+        return out
+
+    #: baked maps that carry detail the low-poly mesh does not have
+    _DETAIL_MAPS = ("curvature", "normal_base", "ambient_occlusion", "height")
+
+    def _baked_detail_hint(self) -> str | None:
+        """clay / parts views render the low-poly mesh only: detail that exists only in the
+        baked maps (pockets, holes, parting lines) is invisible, so text placed from them can
+        cross a pocket. Point at the view that shows it, when the project has such a bake."""
+        lead = ("this view shows the low-poly mesh only: pockets, holes and parting lines that exist only "
+                "in the baked maps are invisible here. ")
+        if "mesh:curvature" in self.painter:
+            return lead + ('Check placements on painter_surface_view(mode="painter", '
+                           'channel="mesh:curvature") before painting text or decals.')
+        baked = getattr(self, "baked_mesh_maps", None) or {}
+        sets = sorted(ts for ts, maps in baked.items() if set(maps or ()) & set(self._DETAIL_MAPS))
+        if not sets:
+            return None
+        if any("curvature" in (baked.get(ts) or ()) for ts in sets):
+            how = ('painter_surface_readback(maps_json=["mesh:curvature"]), then painter_surface_view('
+                   'mode="painter", channel="mesh:curvature")')
+        else:
+            how = ("bake curvature (painter_bake), then painter_surface_readback(maps_json=[\"mesh:curvature\"]) "
+                   "and painter_surface_view(mode=\"painter\", channel=\"mesh:curvature\")")
+        return lead + f"{', '.join(sets)} {'has' if len(sets) == 1 else 'have'} baked maps; to see that detail: {how}."
 
     # -- what Painter really shows ---------------------------------------------
     def readback(self, maps: list[dict]) -> dict:

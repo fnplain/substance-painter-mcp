@@ -341,3 +341,24 @@ def test_layers_carry_a_mask_effect_name_that_says_what_they_hold(tmp_path):
     assert b["effect_name"] == "union of disc at [5.0, 0.0, 5.0], text 'XZ123' (bitmap)"
     assert describe_mask({"invert": {"decal": {"image": "/x/logo.png"}}}) == "invert of decal logo.png"
     assert describe_mask({"levels": [{"noise": {"scale": 3}}, 0.4, 0.6]}) == "levels of noise"
+
+
+def test_clay_views_point_to_the_baked_detail_they_cannot_show(tmp_path):
+    """Text placed from clay views crossed pockets that exist only in the baked normal map:
+    clay / parts views now say so, and where the detail can be seen, when there is a bake."""
+    p = tmp_path / "m.obj"
+    p.write_text(quads_obj())
+    s = Session()
+    s.load(str(p), {"M": 128})
+    assert "baked_detail" not in s.view("top", "clay", px=200)          # nothing baked: no hint
+    s.load(str(p), {"M": 128}, baked_mesh_maps={"M": ["curvature", "normal_base"]})
+    hint = s.view("top", "clay", px=200)["baked_detail"]
+    assert "low-poly" in hint and 'maps_json=["mesh:curvature"]' in hint and "M has baked maps" in hint
+    assert "baked_detail" in s.view("top", "parts", px=200)
+    s.load(str(p), {"M": 128}, baked_mesh_maps={"M": ["normal_base"]})
+    assert "bake curvature" in s.view("top", "clay", px=200)["baked_detail"]
+    s.painter["mesh:curvature"] = {"M": np.zeros((8, 8), np.float32)}  # read back already
+    hint = s.view("top", "clay", px=200)["baked_detail"]
+    assert 'channel="mesh:curvature"' in hint and "readback" not in hint
+    s.painter["basecolor"] = {"M": np.zeros((8, 8, 3), np.float32)}
+    assert "baked_detail" not in s.view("top", "painter", px=200)

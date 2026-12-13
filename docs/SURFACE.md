@@ -65,6 +65,14 @@ actual maps, exported at a small size (1024 by default) through an in-memory exp
 
 * `painter_surface_view(mode="painter")` renders the real base colour on the labelled views;
   `channel="roughness"`, `"mesh:curvature"` and so on show any other map that was read back.
+* `clay` and `parts` views render the low-poly mesh only. Pockets, holes and parting lines
+  that exist only in the baked normal map do not show there, so text placed from a clay view
+  can cross a pocket. Read back `"mesh:curvature"` and place text and decals on
+  `painter_surface_view(mode="painter", channel="mesh:curvature")`. A clay or parts view
+  says so in `baked_detail` whenever the project has baked maps (`painter_surface_load` asks
+  Painter which sets have them). Shading clay with the baked normal map instead was left
+  out: Painter's normal map is tangent-space and the engine has no tangent frames to decode
+  it.
 * `compare` (returned by the read-back whenever a paint document exists) lists, per texture
   set, the share of texels where Painter differs from the plan, where they are (parts, world
   position), and the document layers that mostly do not show as planned. Only texels the

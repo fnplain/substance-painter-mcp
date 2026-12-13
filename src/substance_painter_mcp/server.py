@@ -1484,7 +1484,8 @@ def painter_surface_load(refresh: bool = False) -> str:
     try:
         return json.dumps(_surface().load(info["obj"], info.get("texture_sets"),
                                           material_map=info.get("material_map"),
-                                          unmapped_materials=info.get("unmapped_materials")), indent=2)
+                                          unmapped_materials=info.get("unmapped_materials"),
+                                          baked_mesh_maps=info.get("baked_mesh_maps")), indent=2)
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"error": str(exc)})
 
@@ -1511,7 +1512,10 @@ def painter_surface_view(view: str = "top", mode: str = "parts", fit_json: str |
         mode: parts (colour per part), clay, painted (preview of the last
             painter_surface_paint document), painter (what Painter really shows, after
             painter_surface_readback) or difference (white where Painter's base colour
-            differs from the preview).
+            differs from the preview). parts and clay show only the low-poly mesh: pockets,
+            holes and parting lines that exist only in the baked normal map are invisible.
+            Before placing text or decals, read back "mesh:curvature" and look with
+            mode="painter", channel="mesh:curvature" (the result's "baked_detail" says so).
         channel: for mode painter: any map that was read back ("basecolor", "roughness",
             "mesh:curvature", ...). Maps other than basecolor are shown unlit.
         fit_json: zoom: a part name, list of part names, or [[x,y,z lo], [x,y,z hi]] box.
