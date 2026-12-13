@@ -74,7 +74,9 @@ def painter_status() -> str:
 
     Call this first if anything else fails — it distinguishes "Painter isn't
     running" from "the operation was invalid". Also reports the safety settings (exec mode,
-    allowed folders) and whether the Painter plugin enforces them.
+    allowed folders) and whether the Painter plugin enforces them, and recent_warnings:
+    Painter's own warnings and errors since the project began opening (read from Painter's
+    log file; each message once with its count, the newest 20).
     """
     text = _call("app.info", timeout=10)
     try:
@@ -130,7 +132,9 @@ def painter_project_info() -> str:
     """Report the open project: its .spp, mesh, texture sets and resolutions.
 
     file_path is null (never_saved: true) until the project is saved; a project made from a
-    template then reports the template separately and has no name yet.
+    template then reports the template separately and has no name yet. recent_warnings:
+    Painter's own warnings and errors since the project began opening, e.g. a mesh polygon
+    it could not triangulate (see painter_status).
     """
     return _call("project.info")
 
