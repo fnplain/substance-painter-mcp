@@ -36,9 +36,14 @@ painter_workflow_run(workflow="rusty trim", vars_json={"texture_set": "Wings"})
 
 What goes into a recording:
 
-* Only calls that change something. Looks (`painter_layer_tree`, `painter_screenshot`, ...)
-  are left out unless the recording was started with `include_reads=true`. Failed calls are
-  left out. Running or editing workflows is never recorded; a workflow run inside a
+* Only calls that change something. Looks (`painter_layer_tree`, `painter_screenshot`,
+  `painter_capture_views`, `painter_wait_idle`, ...), dry runs (`dry_run=true`,
+  `painter_surface_paint` with `apply=false`) and self-checks (`painter_run_smoke_tests`,
+  `painter_verify_undo`, `painter_inspect_layer` with `probe_mask`) are left out unless the
+  recording was started with `include_reads=true`; a view that a kept call draws on
+  (`painter_capture_views` before `painter_draw`) is kept, so the replay has it. Failed
+  calls are left out: an error, an `apply_error` or `"ok": false` in the answer counts.
+  Running or editing workflows is never recorded; a workflow run inside a
   recording is recorded as the steps it ran, and a run that was rolled back leaves nothing.
 * Calls from the MCP client and from `painter-cli` both count: the recording lives on disk
   (in the workflow folder), so it also survives a server restart.
@@ -51,8 +56,9 @@ What goes into a recording:
   a `start` becomes `${s3.id}`. `painter_events(action="wait")` keeps its types and match
   but drops `since`, since event numbers belong to one Painter session.
 
-**Without a recording.** The server keeps a journal of the last 200 changing calls (in the
-workflow folder, `.journal.jsonl`). `painter_workflow_record(action="status")` lists them
+**Without a recording.** The server keeps a journal of the last 200 changing calls (and of
+the views captured, for the calls that draw on them) in the workflow folder,
+`.journal.jsonl`. `painter_workflow_record(action="status")` lists the changing calls
 numbered back from the newest, and `action="save_recent", name=..., last=N` saves the last
 N as a workflow. `PAINTER_MCP_JOURNAL=0` turns the journal off; a recording still works.
 

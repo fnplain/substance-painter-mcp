@@ -165,9 +165,11 @@ def painter_workflow_record(action: str = "status", name: str | None = None, des
     """RECORD what is done in Painter as a named, replayable WORKFLOW (a JSON file).
 
     action:
-      start        begin recording ``name``: every call that changes something is kept (looks
-                   such as layer_tree or screenshot are not, unless include_reads). Kept on disk,
-                   so it survives a server restart and also takes painter-cli calls.
+      start        begin recording ``name``: every call that changes something is kept. Looks
+                   (layer_tree, screenshot, capture_views, wait_idle, apply=false / dry_run
+                   calls, self-tests) are not, unless include_reads, except a view a kept call
+                   draws on. Kept on disk, so it survives a server restart and also takes
+                   painter-cli calls.
       stop         save the recording as workflow ``name`` (default: the name given at start).
       status       the recording so far, and the last calls made (also when not recording),
                    numbered back from the newest.
@@ -178,7 +180,8 @@ def painter_workflow_record(action: str = "status", name: str | None = None, des
       variables (default: the recorded value), so a replay can target something else.
     Layers made inside the workflow are referred to by step (${s1.uid}); layers that existed
     before by path (${layer:Body/Rust}), so the workflow also works in other projects with
-    the same layer names. Failed calls are left out. Replay with painter_workflow_run.
+    the same layer names. Failed calls are left out (an error, "apply_error" or "ok": false in
+    the answer counts). Replay with painter_workflow_run.
     """
     try:
         variables = _json_arg(variables_json, "variables_json") or {}
@@ -194,9 +197,10 @@ def painter_workflow_record(action: str = "status", name: str | None = None, des
             cur = RECORDER.active()
             out: dict[str, Any] = {"recording": None}
             if cur is not None:
+                reads = cur.get("include_reads")
                 out = {"recording": cur.get("name"), "started": cur.get("started"),
-                       "calls": [_summary(r) for r in RECORDER.steps()]}
-            recent = RECORDER.recent()[-15:]
+                       "calls": [_summary(r) for r in RECORDER.steps() if reads or not r.get("look")]}
+            recent = [r for r in RECORDER.recent() if not r.get("look")][-15:]
             out["recent_calls"] = [{"n": len(recent) - i, **_summary(r)} for i, r in enumerate(recent)]
             if not RECORDER.journal_on():
                 out["journal"] = "off (PAINTER_MCP_JOURNAL=0)"
@@ -212,7 +216,7 @@ def painter_workflow_record(action: str = "status", name: str | None = None, des
                 return _err("nothing is being recorded (painter_workflow_record action=start)")
             wf_name = name or cur.get("name")
             wf, notes = W.build(RECORDER.steps(), wf_name, description or cur.get("description", ""),
-                                variables, _layer_index())
+                                variables, _layer_index(), include_reads=bool(cur.get("include_reads")))
         elif action == "save_recent":
             if not name:
                 return _err("save_recent needs a name")
@@ -220,8 +224,8 @@ def painter_workflow_record(action: str = "status", name: str | None = None, des
             if last is not None:
                 if int(last) < 1:
                     return _err("last counts calls back from the newest (1 or more), as in status")
-                recs = recs[-int(last):]
-            if not any(r.get("ok") for r in recs):
+                recs = W.last_calls(recs, int(last))
+            if not any(r.get("ok") and not r.get("look") for r in recs):
                 return _err("no changing call succeeded" + (" in that range" if last else " yet"))
             wf_name = name
             wf, notes = W.build(recs, name, description or "", variables, _layer_index())

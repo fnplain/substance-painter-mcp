@@ -132,6 +132,11 @@ of `painter_capture_views` and `painter_set_camera`. `painter_get_camera` report
 mesh's bounding box (`mesh.bbox_min` / `bbox_max`) in the same units. Painter's
 `Camera.orthographic_height` is in units of the scene's bounding radius, not world
 units; `painter_get_camera` reports `world_height` and `painter_set_camera` accepts it.
+In `painter_capture_views`, `world_height` / `world_width` name the area to show whole:
+Painter's viewport can be portrait (e.g. 840 x 1281), where the width is the limiting side,
+so the view zooms out until the width fits too. Each view reports `visible_world`, and
+`camera_adjusted` when Painter applied the camera differently (pitch limited, zoom
+clamped); the view then follows what Painter shows, so picks still match the image.
 
 ## Finding materials: your library, free CC0 libraries, Adobe's store (private fork addition)
 
@@ -336,6 +341,7 @@ operation was invalid", so it's the right first thing to try when something fail
 | `PAINTER_MCP_WRITE_ROOTS` | | Folders (os.pathsep-separated) that file arguments may be written to. Unset: any folder outside the always-refused places |
 | `SP_MCP_BRIDGE_EXEC` | `full` | Set in **Painter's** environment: the plugin's floor for every client, tightened further by each MCP server's own settings |
 | `SP_MCP_BRIDGE_READ_ROOTS` / `SP_MCP_BRIDGE_WRITE_ROOTS` | | Set in **Painter's** environment: folder floors for every client |
+| `SP_MCP_BRIDGE_PAINTER_LOG` | | Set in **Painter's** environment: Painter's `log.txt`, when it is not in Painter's user folder (`Documents/Adobe/Adobe Substance 3D Painter`, or `~/Library/Application Support/...` on macOS). The plugin only reads it, for `recent_warnings` |
 | `SP_MCP_ASSET_DIR` | `~/.substance-painter-mcp/assets` | Download cache for asset tools |
 | `SP_MCP_LIBRARY_DIRS` | | Extra folders (os.pathsep-separated) searched as your own library |
 | `SP_MCP_PAINTER_LIBRARY` | `<Documents>/Adobe/Adobe Substance 3D Painter/assets` | Painter's user library, if it is somewhere else |
@@ -458,7 +464,7 @@ build does not have (Painter 12.2.0)"), instead of a bare Python error.
 
 | Tool | Purpose |
 | -- | -- |
-| `painter_status` | Reachability and version check |
+| `painter_status` | Reachability and version check, and `recent_warnings`: Painter's own warnings and errors since the project began opening (read-only, from Painter's `log.txt`; deduplicated, newest 20), also in `painter_project_info` and the answer of create / open |
 | `painter_project_info` / `painter_create_project` / `painter_open_project` / `painter_save_project` | Project lifecycle; creation takes Painter's settings (normal format, tangent space, UDIM, auto-unwrap, USD / glTF options). A project never saved reports `file_path: null` (`never_saved`), and one made from a template names the template separately, so its .spt is never taken for the project's file; saving it needs a `file_path`. With a project already open, create and open refuse unless `close_current` is `save` (to its own .spp) or `discard` |
 | `painter_search_resources` | Find smart materials, generators, masks, export presets |
 | `painter_get_baking_parameters` / `painter_set_baking_parameters` | Inspect and set bake settings, including high-poly path and cage distance |

@@ -450,3 +450,62 @@ def test_new_tools_are_in_the_profiles():
            "painter_selection"}
     assert new <= names
     assert new <= set(profiles.TEXTURING) and "painter_selection" in profiles.CORE
+
+
+# ---------------------------------------------------------------------------
+# screenshots
+# ---------------------------------------------------------------------------
+
+
+def test_screenshot_makes_its_folder_and_says_why_a_write_failed(monkeypatch, tmp_path):
+    """A screenshot into a folder that does not exist made it, instead of failing with a bare
+    "Could not write screenshot"; a write that still fails says why."""
+    import contextlib
+    import os
+    from unittest import mock
+
+    F.install()
+    from substance_painter_mcp_bridge import capture, ops, registry
+
+    saved = []
+
+    def save(path, fmt):
+        if Path(path).is_dir():
+            return False
+        Path(path).write_bytes(b"png")
+        saved.append(path)
+        return True
+
+    pixmap = mock.MagicMock()
+    pixmap.save.side_effect = save
+    pixmap.width.return_value, pixmap.height.return_value = 800, 600
+    monkeypatch.setattr(ops.spui, "get_main_window", lambda: object(), raising=False)
+    monkeypatch.setattr(capture, "behind", lambda *a, **k: contextlib.nullcontext())
+    monkeypatch.setattr(capture, "window_image", lambda w: object())
+    monkeypatch.setattr(capture, "looks_blank", lambda img: False)
+    import PySide6.QtGui as QtGui
+    monkeypatch.setattr(QtGui.QPixmap, "fromImage", lambda img: pixmap)
+
+    target = tmp_path / "shots" / "new" / "a.png"
+    got = registry.dispatch("ui.screenshot", {"file_path": str(target), "max_width": 0})
+    assert got["file_path"] == str(target) and target.is_file() and saved == [str(target)]
+
+    folder = tmp_path / "is_a_folder.png"
+    folder.mkdir()
+    with pytest.raises(registry.OpError, match="that path is a folder") as info:
+        registry.dispatch("ui.screenshot", {"file_path": str(folder), "max_width": 0})
+    assert info.value.kind == "screenshot_failed"
+
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    with pytest.raises(registry.OpError, match="Could not create the folder") as info:
+        registry.dispatch("ui.screenshot", {"file_path": str(blocker / "sub" / "a.png"), "max_width": 0})
+    assert info.value.kind == "screenshot_failed"
+    if os.name != "nt" and os.geteuid() != 0:
+        locked = tmp_path / "locked"
+        locked.mkdir()
+        locked.chmod(0o500)
+        try:
+            assert "no permission" in ops._why_unwritable(str(locked / "a.png"))
+        finally:
+            locked.chmod(0o700)

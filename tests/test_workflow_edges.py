@@ -340,3 +340,119 @@ def test_cli_bad_input_is_an_error_not_a_traceback(painter, capsys, tmp_path):  
 def test_cli_workflow_commands_answer_json(painter, capsys, argv):  # noqa: F811
     assert cli.main(argv) == 0
     assert isinstance(_out(capsys), dict)
+
+
+# ---------------------------------------------------------------------------
+# what a recording keeps: looks, dry runs and calls that failed without raising
+# ---------------------------------------------------------------------------
+
+
+def test_every_registered_tool_is_classified():
+    """Each tool is a read, a check, an edit, a workflow tool or decided by its arguments, so a
+    new tool cannot silently end up recorded (or left out) by the default."""
+    from substance_painter_mcp import tools_workflow as T
+
+    groups = {"read": W.READ_ONLY_TOOLS, "check": W.CHECK_TOOLS, "edit": W.EDIT_TOOLS,
+              "workflow": W.WORKFLOW_TOOLS, "by arguments": W.ARG_TOOLS}
+    names = set(T.tool_names())
+    for tool in sorted(names):
+        homes = [g for g, members in groups.items() if tool in members]
+        assert len(homes) == 1, f"{tool}: classified as {homes or 'nothing'} (workflow.py)"
+    listed = set().union(*groups.values())
+    assert listed <= names, f"not registered: {sorted(listed - names)}"
+    assert set(W.OUTSIDE_HISTORY) <= names
+    assert not set(W.OUTSIDE_HISTORY) & W.READ_ONLY_TOOLS       # a read has no lasting effect
+    for tool in W.READ_ONLY_TOOLS:
+        assert W.is_read_only(tool, {}) and W.is_look(tool, {}) and not W.outside_history({"tool": tool})
+    for tool in W.CHECK_TOOLS:
+        assert W.is_look(tool, {}) and not W.is_read_only(tool, {}) and W.outside_history({"tool": tool})
+    for tool in W.EDIT_TOOLS:
+        assert not W.is_look(tool, {}), tool
+        assert W.is_look(tool, {"dry_run": True}), tool
+
+
+def test_looks_dry_runs_and_soft_failures_are_classified():
+    look = W.is_look
+    for tool in ("painter_capture_views", "painter_wait_idle", "painter_screenshot", "painter_inspect_layer",
+                 "painter_surface_view", "painter_surface_lookup", "painter_surface_pick",
+                 "painter_surface_readback", "painter_capabilities", "painter_probe_api"):
+        assert look(tool, {}), tool
+    assert look("painter_inspect_layer", {"uid": 3, "probe_mask": True})          # a check, not an edit
+    assert not W.is_read_only("painter_inspect_layer", {"uid": 3, "probe_mask": True})
+    assert look("painter_run_smoke_tests", {}) and look("painter_verify_undo", {})
+    assert look("painter_surface_paint", {"document_json": {}, "apply": False})
+    assert not look("painter_surface_paint", {"document_json": {}})
+    assert look("painter_line_mask", {"sources_json": [], "dry_run": True})
+    assert look("painter_jobs", {"action": "start", "kind": "export", "params_json": '{"dry_run": true}'})
+    assert not look("painter_jobs", {"action": "start", "kind": "export", "params_json": "{}"})
+
+    applied = W.Outcome([json.dumps({"layers": [], "apply_error": {"error": "no project"}}), object()])
+    assert not applied.ok and "no project" in applied.error
+    rec = W.make_record("tool", "painter_surface_paint", {"document_json": {}}, applied)
+    assert not rec["ok"] and "applying failed" in rec["error"]
+    soft = W.Outcome(json.dumps({"ok": False, "problems": ["texture set busy"]}))
+    assert not W.make_record("tool", "painter_set_layer", {"uid": 1}, soft)["ok"]
+    assert W.make_record("tool", "painter_validate", {}, soft)["ok"]        # a look found problems: done
+    assert W.reported_failure("op", "layers.set", {}, soft.parsed) == "texture set busy"
+    assert W.reported_failure("op", "project.validate", {}, soft.parsed) is None
+
+
+def _record(rec, kind, name, args, answer=None, error=None):
+    pre = rec.before(kind, name, args)
+    rec.after(kind, name, args, None if error else json.dumps(answer), pre, error=error)
+
+
+def test_a_recording_keeps_only_the_edits_and_the_views_they_draw_on(monkeypatch, tmp_path):
+    monkeypatch.setenv("PAINTER_MCP_WORKFLOWS", str(tmp_path / "wf"))
+    rec = W.Recorder()                    # no op_call: no layer paths, uids stay numbers
+    rec.start("r")
+    _record(rec, "tool", "painter_capture_views", {"views_json": ["front"]},
+            {"views": [{"view_id": "v1", "parts": [{"uid": 5}]}]})
+    _record(rec, "tool", "painter_capture_views", {"views_json": ["top"]}, {"views": [{"view_id": "v2"}]})
+    _record(rec, "tool", "painter_inspect_layer", {"uid": 5, "probe_mask": True}, {"uid": 5, "mask": {}})
+    _record(rec, "tool", "painter_wait_idle", {}, {"idle": True})
+    _record(rec, "tool", "painter_surface_paint", {"document_json": {"layers": []}, "apply": False},
+            {"layers": []})
+    _record(rec, "tool", "painter_surface_paint", {"document_json": {"layers": []}},
+            {"layers": [], "apply_error": {"error": "Painter is busy"}})
+    _record(rec, "tool", "painter_draw", {"view_id": "v1", "shapes_json": []}, {"uid": 40})
+    _record(rec, "tool", "painter_set_layer", {"uid": 40, "opacity": 0.5}, {"uid": 40})
+    _record(rec, "tool", "painter_screenshot", {}, error="boom")
+    wf, notes = W.build(rec.steps(), "r")
+    assert [s["tool"] for s in wf["steps"]] == ["painter_capture_views", "painter_draw", "painter_set_layer"]
+    assert wf["steps"][1]["args"]["view_id"] == "${s1.views.0.view_id}"
+    assert wf["steps"][2]["args"]["uid"] == "${s2.uid}"
+    assert notes["left_out_failed_calls"] == 1                        # the surface_paint whose apply failed
+    assert "fixed_uids" not in notes        # uid 5 read by the view was not taken as made by it
+    assert [r["tool"] for r in rec.steps()].count("painter_wait_idle") == 0   # never stored
+    # the journal ("save what we just did") uses the same filter; status numbers edits only
+    recent = rec.recent()
+    assert [r.get("tool") for r in recent if not r.get("look")] == [
+        "painter_surface_paint", "painter_draw", "painter_set_layer"]
+    wf2, _ = W.build(W.last_calls(recent, 2), "two")
+    assert [s["tool"] for s in wf2["steps"]] == ["painter_capture_views", "painter_draw", "painter_set_layer"]
+    wf1, _ = W.build(W.last_calls(recent, 1), "one")
+    assert [s["tool"] for s in wf1["steps"]] == ["painter_set_layer"]
+
+
+def test_a_recording_with_reads_keeps_them(monkeypatch, tmp_path):
+    monkeypatch.setenv("PAINTER_MCP_WORKFLOWS", str(tmp_path / "wf"))
+    rec = W.Recorder()
+    rec.start("r", include_reads=True)
+    _record(rec, "tool", "painter_layer_tree", {}, {"layers": []})
+    _record(rec, "tool", "painter_wait_idle", {}, {"idle": True})
+    _record(rec, "tool", "painter_insert_layer", {"name": "A"}, {"uid": 3})
+    wf, _ = W.build(rec.steps(), "r", include_reads=True)
+    assert [s["tool"] for s in wf["steps"]] == ["painter_layer_tree", "painter_wait_idle", "painter_insert_layer"]
+    assert [r["tool"] for r in rec.recent()] == ["painter_insert_layer"]
+
+
+def test_a_replayed_paint_whose_apply_failed_stops_the_run(painter, monkeypatch):  # noqa: F811
+    P = painter
+    from substance_painter_mcp import tools_workflow as T
+
+    tool = T.find_tool("painter_surface_paint")
+    monkeypatch.setattr(tool, "fn", lambda **kw: [json.dumps({"layers": [], "apply_error": {"error": "busy"}})])
+    out = P.tool("painter_workflow_run", workflow={"steps": [
+        {"tool": "painter_surface_paint", "args": {"document_json": {"layers": []}, "preview_view": None}}]})
+    assert not out["ok"] and "busy" in out["error"]

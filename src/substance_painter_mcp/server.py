@@ -135,7 +135,9 @@ def painter_status() -> str:
 
     Call this first if anything else fails — it distinguishes "Painter isn't
     running" from "the operation was invalid". Also reports the safety settings (exec mode,
-    allowed folders) and whether the Painter plugin enforces them.
+    allowed folders) and whether the Painter plugin enforces them, and recent_warnings:
+    Painter's own warnings and errors since the project began opening (read from Painter's
+    log file; each message once with its count, the newest 20).
     """
     text = _call("app.info", timeout=10)
     try:
@@ -191,7 +193,9 @@ def painter_project_info() -> str:
     """Report the open project: its .spp, mesh, texture sets and resolutions.
 
     file_path is null (never_saved: true) until the project is saved; a project made from a
-    template then reports the template separately and has no name yet.
+    template then reports the template separately and has no name yet. recent_warnings:
+    Painter's own warnings and errors since the project began opening, e.g. a mesh polygon
+    it could not triangulate (see painter_status).
     """
     return _call("project.info")
 
@@ -1366,11 +1370,15 @@ def painter_capture_views(
             (screen right = -X), "top" looks down -Y (screen right = +X, front at the
             bottom), "bottom" looks up +Y. painter_surface_view uses the same views.
             Object form: {"name": "right", "id": "nose_side", "dir": [x,y,z]
-            (towards the camera), "center": [x,y,z], "world_height": 400
-            (zoom: visible height), "parts": ["Fuselage"],
+            (towards the camera), "center": [x,y,z], "world_height": 400,
+            "world_width": 600 (zoom: the area to show, whole; a side not given equals
+            the other, and the image's aspect decides which side is exact: Painter's
+            viewport may be portrait), "parts": ["Fuselage"],
             "hide": ["Landing Gear*"], "source": "viewport"|"mesh", "size": 1000}.
-            Default: front_right, right, top, front.
-            center and world_height are in Painter's scene units, the units the mesh
+            Default: front_right, right, top, front. Each view reports visible_world
+            (the width, height and centre it shows) and visible_parts (share of the
+            image per part, from the mesh seen by the same camera).
+            center and world sizes are in Painter's scene units, the units the mesh
             was imported in: centimetres for FBX, so 100 x Blender's metres (a 2 m wide
             wing is 200 across). painter_get_camera gives the mesh's bbox_min / bbox_max.
         source: "viewport" = Painter's real render (textures, current layers);
