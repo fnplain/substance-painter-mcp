@@ -713,3 +713,24 @@ def test_every_empty_term_of_a_mask_is_named(tmp_path):
         assert any("parts [Barrel]" in x and "no part is named ['Barrel']" in x for x in w)
         assert not any("AUTO" in x for x in w)
     assert sum("'Markings'" in x for x in warnings(types.SimpleNamespace(atlases=at), res)) == 4
+
+# -- read-back at another size than the atlas: 2048 crashed (index 1066 out of bounds for 1024),
+# -- and a smaller export looked the atlas up in the wrong texels and hid seam breaks ----------
+@pytest.mark.parametrize("size", [128, 512])
+def test_seam_check_reads_images_of_any_size(tmp_path, size):
+    from PIL import Image
+
+    mesh, at = _quads(tmp_path)
+    res = _compile(mesh, at, {"halfspace": {"origin": [0, 0, 0], "normal": [1, 0, 0]}}, tmp_path)
+    smooth = F.read_mask(res["layers"][0]["masks"]["M"])
+    broken = np.full((256, 256), 0.2, np.float32)
+    broken[:, 128:] = 0.8                       # each UV island its own value: a break on the seam
+
+    def at_size(img):
+        return np.asarray(Image.fromarray(np.asarray(img, np.float32)).resize((size, size), Image.BILINEAR),
+                          np.float32)
+
+    r = V.seams(mesh, {"M": at_size(smooth)}, threshold=0.2, atlases=at)
+    assert r["painted_seam_edges"] == 1 and r["breaks"] == 0 and r["unresolved_seam_edges"] == 0
+    r = V.seams(mesh, {"M": at_size(broken)}, threshold=0.2, atlases=at)
+    assert r["breaks"] == 1 and r["unresolved_seam_edges"] == 0

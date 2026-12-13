@@ -20,17 +20,21 @@ def apply(params: dict[str, Any]) -> dict[str, Any]:
     with scope.modification(params.get("undo_name", "Claude: paint layers"), params.get("scoped", True)) as one:
         for layer in params.get("layers", []):
             uids = layer.get("layer_uids") or {}
-            entry = {"name": layer["name"], "texture_sets": {}}
+            entry: dict[str, Any] = {"name": layer["name"], "texture_sets": {}}
             keep = set(layer.get("unchanged") or ())
             for ts_name, png in (layer.get("masks") or {}).items():
-                if uids.get(ts_name) is None or _existing(uids.get(ts_name)) is None:
-                    # the server forgot (restarted) or the uid is stale: reuse the layer of the
-                    # same name instead of stacking a second copy of it
-                    found = _by_name(ts_name, layer["name"])
-                    if found is not None:
-                        uids = {**uids, ts_name: found}
-                node = _existing(uids.get(ts_name)) if ts_name in keep else None
-                if node is not None:
+                # the uid the server holds can be stale: the layer was moved (re-created under a
+                # new uid), undone, deleted, or the server restarted and holds none
+                node, how = find_layer(ts_name, layer["name"], uids.get(ts_name))
+                if how in ("moved", "by_name") and uids.get(ts_name) is not None:
+                    entry.setdefault("relinked", {})[ts_name] = {"from": uids.get(ts_name), "to": node.uid()}
+                elif how in ("gone", "ambiguous"):
+                    entry.setdefault("recreated", {})[ts_name] = (
+                        f"layer {uids.get(ts_name)} no longer exists: a new layer was made"
+                        if how == "gone" else
+                        "several layers made by this tool have this name; a new one was made "
+                        "(delete or rename the extra ones)")
+                if node is not None and ts_name in keep:
                     # the mask image did not change: no re-import (each import stays in the .spp)
                     if layer.get("fill_changed") and layer.get("fill"):
                         panels._apply_fill(node, layer.get("fill"))
@@ -38,36 +42,135 @@ def apply(params: dict[str, Any]) -> dict[str, Any]:
                     entry["texture_sets"][ts_name] = node.uid()
                     entry.setdefault("mask_image_kept", []).append(ts_name)
                     continue
+                uid = node.uid() if node is not None else None
                 tile = _udim_key(ts_name)
                 eff_name = layer.get("effect_name")
                 if tile is None:
                     target = _legacy_tile_set(ts_name) or ts_name
-                    r = panels._install_mask(target, png, layer["name"], uids.get(ts_name), layer.get("fill"),
+                    r = panels._install_mask(target, png, layer["name"], uid, layer.get("fill"),
                                              effect_name=eff_name)
                 else:
-                    r = _install_tile(tile, png, layer["name"], uids.get(ts_name), layer.get("fill"), eff_name)
+                    r = _install_tile(tile, png, layer["name"], uid, layer.get("fill"), eff_name)
                 entry["texture_sets"][ts_name] = r.get("layer_uid")
             out.append(entry)
     return {"layers": out, "seconds": round(time.time() - t0, 2), "single_undo_step": bool(one)}
 
 
+def find_layer(ts_key: str, name: str, uid=None):
+    """(node, how) of the layer this tool made for ``name`` in a texture set (or UDIM tile).
+    how: "uid" (``uid`` is still that layer), "moved" (a move re-created it under a new uid),
+    "by_name" (found by its name and mask), "gone" (``uid`` names no layer and none was found),
+    "ambiguous" (several candidates), "none" (no uid given and none found)."""
+    node = _existing(uid)
+    if node is not None:
+        return node, "uid"
+    if uid is not None:
+        from . import stackwatch
+
+        new = stackwatch.moved_to(uid)
+        node = _existing(new) if new is not None else None
+        if node is not None:
+            return node, "moved"
+    hits = _by_name(ts_key, name)
+    if len(hits) == 1:
+        return hits[0], "by_name"
+    if hits:
+        return None, "ambiguous"
+    return None, "none" if uid is None else "gone"
+
+
+def find(params: dict[str, Any]) -> dict[str, Any]:
+    """Which of the layers this tool painted are still in Painter. ``layers``: [{"name",
+    "layer_uids": {texture set: uid}, "texture_sets": [...]}]. Per layer: "found" {texture set:
+    uid} (following moves), "missing" [texture sets with no such layer], "ambiguous" [texture
+    sets with several]. Without texture sets, every texture set is searched (UDIM tile layers
+    included) and "found" lists where the layer is."""
+    import substance_painter.textureset as ts
+
+    from .ops import _tsname
+
+    out = []
+    for layer in params.get("layers") or []:
+        name, uids = str(layer["name"]), layer.get("layer_uids") or {}
+        keys = list(layer.get("texture_sets") or uids)
+        entry: dict[str, Any] = {"name": name, "found": {}, "missing": [], "ambiguous": []}
+        if keys:
+            for key in keys:
+                node, how = find_layer(key, name, uids.get(key))
+                if node is not None:
+                    entry["found"][key] = node.uid()
+                else:
+                    entry["ambiguous" if how == "ambiguous" else "missing"].append(key)
+        else:
+            for s in ts.all_texture_sets():
+                hits = _anywhere(_tsname(s), name)
+                if hits:
+                    entry["found"][_tsname(s)] = hits[0].uid() if len(hits) == 1 else [h.uid() for h in hits]
+        out.append(entry)
+    return {"layers": out}
+
+
+def _anywhere(ts_name: str, name: str) -> list:
+    """Layers this tool made for ``name`` in a texture set: the layer itself, or its UDIM tile
+    layers ("<name> 1002")."""
+    import re
+
+    import substance_painter.layerstack as ls
+    import substance_painter.textureset as ts
+
+    tiled = re.compile(re.escape(name) + r" \d{4}")
+    try:
+        todo = list(ls.get_root_layer_nodes(ts.TextureSet.from_name(ts_name).get_stack()))
+    except Exception:  # noqa: BLE001
+        return []
+    hits = []
+    while todo:
+        n = todo.pop()
+        try:
+            if n.get_type() == ls.NodeType.GroupLayer:
+                todo += list(n.sub_layers())
+            elif (n.get_name() == name or tiled.fullmatch(n.get_name() or "")) and _ours(n):
+                hits.append(n)
+        except Exception:  # noqa: BLE001
+            continue
+    return hits
+
+
+def _ours(n) -> bool:
+    """A fill layer this tool made: its mask holds one of its bitmap effects (see _our_effect)."""
+    import substance_painter.layerstack as ls
+
+    try:
+        return (n.get_type() == ls.NodeType.FillLayer and n.has_mask()
+                and any(_our_effect(e.get_name()) for e in n.mask_effects()))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _existing(uid):
-    """The layer node with this uid, or None if it no longer exists (deleted by hand)."""
+    """The layer node with this uid, or None if it no longer exists. Painter can hand back a
+    node for a uid whose layer was deleted, moved or undone, which then fails on every use
+    with "This node is not valid": such a node counts as gone."""
     import substance_painter.layerstack as ls
 
     if uid is None:
         return None
     try:
         node = ls.get_node_by_uid(int(uid))
+        if isinstance(node, list):
+            node = node[0] if node else None
+        if node is None or int(node.uid()) != int(uid):
+            return None
+        node.get_name()
+        node.get_type()
     except Exception:  # noqa: BLE001
         return None
-    if isinstance(node, list):
-        node = node[0] if node else None
     return node
 
 
-def _by_name(ts_key: str, name: str):
-    """uid of the fill layer this tool made for ``name`` in that texture set (or UDIM tile)."""
+def _by_name(ts_key: str, name: str) -> list:
+    """The fill layers this tool made for ``name`` in that texture set (or UDIM tile), anywhere
+    in its stack (a layer moved into a group is still found)."""
     import substance_painter.layerstack as ls
     import substance_painter.textureset as ts
 
@@ -75,22 +178,25 @@ def _by_name(ts_key: str, name: str):
     ts_name = tile[0] if tile else (_legacy_tile_set(ts_key) or ts_key)
     want = f"{name} {tile[3]}" if tile else name
     try:
-        roots = ls.get_root_layer_nodes(ts.TextureSet.from_name(ts_name).get_stack())
+        todo = [(n, None) for n in ls.get_root_layer_nodes(ts.TextureSet.from_name(ts_name).get_stack())]
     except Exception:  # noqa: BLE001
-        return None
-    pool = list(roots)
-    if tile:
-        groups = [n for n in roots if n.get_name() == name and n.get_type() == ls.NodeType.GroupLayer]
-        pool = [c for g in groups for c in g.sub_layers()]
-    def ours(n):        # only a layer this tool made: its mask holds our bitmap effect
-        try:
-            return any(_our_effect(e.get_name()) for e in n.mask_effects())
-        except Exception:  # noqa: BLE001
-            return False
+        return []
 
-    hits = [n for n in pool if n.get_name() == want and n.get_type() == ls.NodeType.FillLayer
-            and n.has_mask() and ours(n)]
-    return hits[0].uid() if len(hits) == 1 else None
+    hits = []
+    while todo:
+        n, parent = todo.pop()
+        try:
+            if n.get_type() == ls.NodeType.GroupLayer:
+                todo += [(c, n) for c in n.sub_layers()]
+                continue
+            if n.get_name() == want and _ours(n):
+                hits.append((n, parent))
+        except Exception:  # noqa: BLE001
+            continue
+    if tile and len(hits) > 1:      # a tile's layer sits in the group named after the layer
+        inside = [h for h in hits if h[1] is not None and h[1].get_name() == name]
+        hits = inside or hits
+    return [n for n, _parent in hits]
 
 
 def _our_effect(name) -> bool:

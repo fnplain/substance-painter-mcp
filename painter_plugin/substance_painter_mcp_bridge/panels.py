@@ -164,16 +164,21 @@ def _install_mask(texture_set: str, png: str, name: str, layer_uid=None, fill_sp
     """Fill layer ``name`` whose black mask holds ``png`` in a fill effect named
     ``effect_name`` (what it shows, ending in " (bitmap)"; "lines (bitmap)" for line work).
     With ``layer_uid`` the existing layer's mask image is swapped instead."""
+    node = None
+    if layer_uid is not None:
+        from .surfacelayers import _existing
+
+        node = _existing(layer_uid)    # checked first: a failed update imports nothing
+        if node is None:
+            raise PanelError(f"layer {layer_uid} no longer exists (deleted, moved or undone): "
+                             "leave its uid out to make a new layer")
     # unique, plain resource name: re-importing under an existing name leaves
     # the layer waiting on the old resource (thumbnail spinner, no update)
     safe = "".join(ch if ch.isalnum() else "_" for ch in f"{name}_{texture_set}").strip("_")
     res = rs.import_project_resource(png, rs.Usage.TEXTURE, name=f"claude_{safe}_{int(time.time() * 1000)}",
                                      group="claude_masks")
     rid = res.identifier()
-    if layer_uid is not None:
-        node = ls.get_node_by_uid(int(layer_uid))
-        if isinstance(node, list):
-            node = node[0]
+    if node is not None:
         if not node.has_mask():
             node.add_mask(ls.MaskBackground.Black)
         eff = _find_mask_fill(node)

@@ -472,6 +472,8 @@ def build() -> dict[str, types.ModuleType]:
 
     # ---- layerstack
     ls = mod("layerstack")
+    # layerstack re-exports these (panels.py reads them from there)
+    ls.ChannelType, ls.Color = ts.ChannelType, cm.Color
     ls.NodeStack = _enum("NodeStack", "Substack Content Mask")
     ls.MaskBackground = _enum("MaskBackground", "Black White")
     ls.BlendingMode = _enum("BlendingMode", "Normal PassThrough Replace Multiply Overlay Screen LinearDodge "
@@ -1063,9 +1065,29 @@ def build() -> dict[str, types.ModuleType]:
 
     ls.instantiate = instantiate
 
+    class DeadNode:
+        """What a uid of a deleted (or moved, or undone) layer can give back: a node whose every
+        use fails with "This node is not valid" (seen live). ``uid()`` still answers here, the
+        harder case for a check."""
+
+        def __init__(self, uid):
+            self._dead_uid = uid
+
+        def uid(self):
+            return self._dead_uid
+
+        def __getattr__(self, name):
+            def fail(*a, **k):
+                raise ValueError("This node is not valid")
+            return fail
+
+    ls.DeadNode = DeadNode
+
     def delete_node(n):
         def drop(x):
             STATE["nodes"].pop(x._uid, None)
+            if STATE.get("dead_wrappers"):
+                STATE["dead"][x._uid] = DeadNode(x._uid)
             for c in getattr(x, "subs", []) + getattr(x, "content", []) + (getattr(x, "mask", None) or []):
                 drop(c)
         n.container.remove(n)
@@ -1075,6 +1097,8 @@ def build() -> dict[str, types.ModuleType]:
     ls.get_root_layer_nodes = lambda stack: list(stack.roots)
 
     def get_node_by_uid(uid):
+        if uid in STATE.get("dead", {}) and uid not in STATE["nodes"]:
+            return STATE["dead"][uid]
         if uid not in STATE["nodes"]:
             raise ValueError(f"no node {uid}")
         return STATE["nodes"][uid]
@@ -1397,7 +1421,7 @@ def reset(sets=None) -> dict[str, Any]:
     mods = sys.modules
     ts = mods["substance_painter.textureset"]
     rs = mods["substance_painter.resource"]
-    STATE.update({"nodes": {}, "log": [], "history": [], "scope_depth": 0, "selected": [], "display": {},
+    STATE.update({"nodes": {}, "dead": {}, "dead_wrappers": False, "log": [], "history": [], "scope_depth": 0, "selected": [], "display": {},
                   "bake": {}, "bakes": [], "bake_refuse": set(), "tile_names": {}, "tile_descriptions": {},
                   "ui_mode": "Edition", "scene_dimensions": [19.73, 103.08, 120.87],
                   "project_resources": [], "undo": None, "needs_saving": False,

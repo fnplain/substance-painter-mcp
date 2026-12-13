@@ -406,8 +406,8 @@ def inspect(mesh, atlases: dict[str, Atlas], images: dict, kind: str = "auto", s
         if v.shape != (at.res, at.res):
             from PIL import Image
 
-            v = np.asarray(Image.fromarray(v).resize((at.res, at.res), Image.BILINEAR), np.float32)
             info["resampled_from"] = list(v.shape)
+            v = np.asarray(Image.fromarray(v).resize((at.res, at.res), Image.BILINEAR), np.float32)
         bad = ~np.isfinite(v)
         lo, hi = int((v < -1e-6).sum()), int((v > 1 + 1e-6).sum())
         if bad.any() or lo or hi:

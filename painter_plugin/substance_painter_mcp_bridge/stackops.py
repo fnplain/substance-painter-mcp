@@ -2506,6 +2506,8 @@ def relocate(uids: list[int], where: Any, keep: bool) -> list[dict[str, Any]]:
                             kind="anchor_order",
                         ) from exc
                 stackwatch.delete(node)
+                if res["created"]:
+                    stackwatch.moved(uid, res["created"][0])
             out.append(
                 {
                     "new_uid": res["created"][0] if res["created"] else None,
