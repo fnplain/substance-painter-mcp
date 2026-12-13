@@ -1932,6 +1932,30 @@ def history_redo(params: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _make_parent(path: str, what: str) -> None:
+    """Create the folder ``path`` goes in, or say why it cannot be made."""
+    parent = Path(path).parent
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise OpError(f"Could not create the folder {parent} for the {what}: "
+                      f"{exc.strerror or exc}", kind=f"{what}_failed") from exc
+
+
+def _why_unwritable(path: str) -> str:
+    """The likely reason a file could not be written at ``path`` (Qt only says it failed)."""
+    target = Path(path)
+    if target.is_dir():
+        return "that path is a folder; give a file name such as shot.png"
+    if not target.parent.is_dir():
+        return f"the folder {target.parent} does not exist"
+    if not os.access(target.parent, os.W_OK):
+        return f"no permission to write in {target.parent}"
+    if target.exists() and not os.access(target, os.W_OK):
+        return "the file exists and is read-only"
+    return "the image could not be saved (disk full, or the file is open in another program?)"
+
+
 @op("ui.screenshot")
 def ui_screenshot(params: dict[str, Any]) -> dict[str, Any]:
     """Capture Painter's window to a PNG so the caller can see the result.
@@ -1950,6 +1974,7 @@ def ui_screenshot(params: dict[str, Any]) -> dict[str, Any]:
     path = params.get("file_path") or str(
         Path(tempfile.gettempdir()) / "substance_painter_mcp_screenshot.png"
     )
+    _make_parent(path, "screenshot")         # the path policy has already allowed this path
     pixmap, method = None, None
     with capture.behind(window, native.pump):
         native.pump(150)
@@ -1978,7 +2003,8 @@ def ui_screenshot(params: dict[str, Any]) -> dict[str, Any]:
         )
 
     if not pixmap.save(path, "PNG"):
-        raise OpError(f"Could not write screenshot to {path}", kind="screenshot_failed")
+        raise OpError(f"Could not write the screenshot to {path}: {_why_unwritable(path)}",
+                      kind="screenshot_failed")
 
     QtWidgets.QApplication.processEvents()
     return {
