@@ -45,17 +45,50 @@ VERSION = 1
 #: never recorded: running or editing workflows is not part of a workflow
 WORKFLOW_TOOLS = frozenset({"painter_workflow_record", "painter_workflow_run", "painter_workflows"})
 
-#: tools that only look; not recorded unless a recording asks for reads
+#: Every tool is in exactly one of WORKFLOW_TOOLS, READ_ONLY_TOOLS, CHECK_TOOLS, EDIT_TOOLS and
+#: ARG_TOOLS (tests check this against the registered tools, so a new tool cannot slip through).
+
+#: tools that only look; not recorded unless a recording asks for reads (or a later call uses a
+#: view or reference id one of them made)
 READ_ONLY_TOOLS = frozenset({
     "painter_status", "painter_list_ops", "painter_project_info", "painter_search_resources",
-    "painter_get_baking_parameters", "painter_baking_status", "painter_layer_tree",
+    "painter_get_baking_parameters", "painter_layer_tree", "painter_capture_views",
     "painter_screenshot", "painter_get_parameters", "painter_list_export_presets",
     "painter_get_brush", "painter_surface_lookup", "painter_get_camera", "painter_pick",
     "painter_surface_view", "painter_surface_readback", "painter_surface_pick",
-    "painter_find_layers", "painter_inspect_layer", "painter_history", "painter_texture_sets",
+    "painter_find_layers", "painter_history", "painter_texture_sets",
     "painter_bake_preflight", "painter_audit", "painter_validate", "painter_store_status",
     "painter_store_search", "painter_store_item", "asset_search", "asset_library",
-    "painter_surface_document", "painter_id_map_colors",
+    "painter_surface_document", "painter_id_map_colors", "painter_wait_idle",
+    "painter_capabilities", "painter_probe_api",
+})
+
+#: checks that edit Painter only to undo it again (self-tests, mask probes): not part of a task,
+#: so recorded like reads, but not read-only (a trial skips them, see OUTSIDE_HISTORY)
+CHECK_TOOLS = frozenset({"painter_run_smoke_tests", "painter_verify_undo"})
+
+#: tools whose kind depends on their arguments (is_read_only / is_look decide)
+ARG_TOOLS = frozenset({
+    "painter_baking_status", "painter_inspect_layer", "painter_stack_recipe", "painter_assets",
+    "painter_texture_set_tools", "painter_channels", "painter_display", "painter_project_file",
+    "painter_call", "painter_events", "painter_jobs", "painter_export_presets", "painter_shader",
+    "painter_color_management", "painter_viewport_settings", "painter_symmetry", "painter_selection",
+    "painter_surface_paint",
+})
+
+#: tools that change something (a dry_run=true call of any of them only looks)
+EDIT_TOOLS = frozenset({
+    "asset_apply", "asset_download", "painter_add_effect", "painter_add_mask", "painter_add_reference",
+    "painter_add_wear", "painter_apply_preset", "painter_bake", "painter_bake_sets", "painter_batch",
+    "painter_create_project", "painter_delete_layer", "painter_draw", "painter_exec", "painter_export",
+    "painter_export_engine", "painter_export_layer", "painter_export_mesh", "painter_export_textures",
+    "painter_import_resource", "painter_insert_generator", "painter_insert_layer",
+    "painter_insert_smart_material", "painter_line_mask", "painter_open_project", "painter_paint_path",
+    "painter_paint_stroke", "painter_save_project", "painter_scale_projections",
+    "painter_set_baking_parameters", "painter_set_brush", "painter_set_camera", "painter_set_channel",
+    "painter_set_fill", "painter_set_fill_source", "painter_set_layer", "painter_set_parameters",
+    "painter_set_resolution", "painter_store_download", "painter_surface_build", "painter_surface_load",
+    "painter_surface_reference", "painter_surface_reference_lines", "painter_undo",
 })
 
 #: bridge ops that only look (for painter_call and op steps)
@@ -97,6 +130,8 @@ OUTSIDE_HISTORY = {
     "asset_download": "downloads files",
     "asset_apply": "imports resources into the project",
     "painter_store_download": "downloads from Adobe's store",
+    "painter_run_smoke_tests": "runs the self-tests (a test edit, undone again)",
+    "painter_verify_undo": "inserts a test layer and undoes it",
 }
 #: tools that only read when none of these arguments is given
 _SETTINGS_TOOLS = {
@@ -568,6 +603,9 @@ class Outcome:
         self.error: str | None = None
         if isinstance(self.parsed, dict) and self.parsed.get("error"):
             self.error = _text(self.parsed["error"])
+        elif isinstance(self.parsed, dict) and self.parsed.get("apply_error"):
+            # painter_surface_paint compiled the document but Painter did not take it
+            self.error = "applying failed: " + _text(self.parsed["apply_error"])
         elif self.is_error:
             self.error = self.text or "the tool reported an error"
         self.ok = self.error is None
@@ -721,19 +759,21 @@ class LayerIndex:
 
 
 def is_read_only(tool: str, args: dict[str, Any] | None) -> bool:
-    """True for calls that only look (not worth recording)."""
+    """True for calls that only look and change nothing (also not temporarily)."""
     args = args or {}
     if tool in WORKFLOW_TOOLS:
         return True
     if args.get("dry_run") is True:
         return True
-    if tool == "painter_baking_status":     # cancel stops bakes
-        return not args.get("cancel")
-    if tool == "painter_inspect_layer" and args.get("probe_mask"):
-        return False                         # temporary edits, files, the modified flag
     if tool in READ_ONLY_TOOLS:
         return True
     action = args.get("action")
+    if tool == "painter_baking_status":     # cancel stops bakes
+        return not args.get("cancel")
+    if tool == "painter_inspect_layer":     # a mask probe makes temporary edits: see is_look
+        return not args.get("probe_mask")
+    if tool == "painter_surface_paint":     # apply=false only compiles and checks
+        return args.get("apply") is False
     if tool == "painter_stack_recipe":
         return (action or "capture") in ("capture", "list")
     if tool == "painter_assets":
@@ -754,6 +794,9 @@ def is_read_only(tool: str, args: dict[str, Any] | None) -> bool:
     if tool == "painter_events":            # wait is kept: it orders the steps around it
         return (action or "poll") != "wait"
     if tool == "painter_jobs":
+        if (action or "list") == "start":   # a dry run of the queued op runs at once and only looks
+            params = _json_or(args.get("params_json"))
+            return isinstance(params, dict) and params.get("dry_run") is True
         return (action or "list") in ("status", "list")
     if tool == "painter_export_presets":
         return (action or "list") in ("list", "show", "read")
@@ -765,6 +808,16 @@ def is_read_only(tool: str, args: dict[str, Any] | None) -> bool:
     if tool in _SETTINGS_TOOLS:
         return not any(args.get(k) is not None for k in _SETTINGS_TOOLS[tool])
     return False
+
+
+def is_look(tool: str, args: dict[str, Any] | None) -> bool:
+    """True for calls that are not part of the work itself, so a recording leaves them out
+    unless it asks for reads: reads, and checks that edit only to undo it again (self-tests,
+    painter_inspect_layer probe_mask)."""
+    args = args or {}
+    if is_read_only(tool, args) or tool in CHECK_TOOLS:
+        return True
+    return tool == "painter_inspect_layer" and bool(args.get("probe_mask"))
 
 
 def op_is_read_only(op: str) -> bool:
@@ -848,18 +901,42 @@ def _op_outside(op: str, params: Any = None) -> str | None:
 # ---------------------------------------------------------------------------
 
 
+def reported_failure(kind: str, name: str, args: dict[str, Any] | None, parsed: Any) -> str | None:
+    """Why an answer that raised no error still means the call did not do its job: "ok": false
+    from a call that changes something (or from a workflow run). A look answering "ok": false
+    (painter_validate, painter_bake_preflight) has done its job: it found problems."""
+    if not isinstance(parsed, dict) or parsed.get("ok") is not False:
+        return None
+    if kind == "op":
+        if op_is_read_only(name):
+            return None
+    elif name not in WORKFLOW_TOOLS and is_look(name, args):
+        return None
+    if parsed.get("error"):
+        return _text(parsed["error"])
+    problems = parsed.get("problems") or []
+    return "; ".join(map(str, problems))[:500] or "the call answered \"ok\": false"
+
+
 def make_record(kind: str, name: str, args: dict[str, Any], outcome: Outcome | None,
                 layer_paths: dict[int, str] | None = None, source: str = "mcp",
                 error: str | None = None) -> dict[str, Any]:
-    """One recorded call: what ran, whether it worked, and the ids its result named."""
+    """One recorded call: what ran, whether it worked, and the ids its result named. A call
+    failed when it raised, its answer holds an error (also "apply_error") or it changes
+    something and answered "ok": false."""
     rec: dict[str, Any] = {kind: name, "args": copy.deepcopy(args or {}), "t": round(time.time(), 3),
                            "source": source}
-    if outcome is not None and outcome.ok and error is None:
+    if error is None:
+        if outcome is None:
+            error = "failed"
+        else:
+            error = outcome.error or reported_failure(kind, name, args, outcome.parsed)
+    if error is None:
         rec["ok"] = True
         rec["ids"] = [[k, v, p] for k, v, p in harvest(outcome.parsed)]
     else:
         rec["ok"] = False
-        rec["error"] = (error or (outcome.error if outcome else None) or "failed")[:300]
+        rec["error"] = error[:300]
     if layer_paths:
         rec["layer_paths"] = {str(k): v for k, v in layer_paths.items()}
     return rec
@@ -884,21 +961,50 @@ def _made_ids(records: list[dict[str, Any]], seen: set, made: set) -> dict[tuple
     return out
 
 
+def _kept(records: list[dict[str, Any]], include_reads: bool) -> list[dict[str, Any]]:
+    """The calls a workflow is made of: those that worked, and of the looks (records marked
+    "look") only those a later kept call needs, by using a view or reference id they made
+    (painter_capture_views before painter_draw), unless reads are wanted."""
+    kept: list[dict[str, Any]] = []
+    wanted: set[tuple[str, Any]] = set()
+    for rec in reversed(records):
+        if not rec.get("ok"):
+            continue
+        if rec.get("look") and not include_reads:
+            ids = [i for i in rec.get("ids") or [] if i[0] == "s"]
+            if not {(k, v) for k, v, _ in ids} & wanted:
+                continue
+            rec = {**rec, "ids": ids}        # a look links its views, never the uids it read
+        kept.append(rec)
+        wanted.update(k for k in arg_ids(rec.get("args") or {}) if k[0] == "s")
+    kept.reverse()
+    return kept
+
+
+def last_calls(records: list[dict[str, Any]], n: int) -> list[dict[str, Any]]:
+    """The last ``n`` calls that are not looks (as painter_workflow_record status numbers
+    them), with the looks before them (build keeps those a kept call needs)."""
+    at = [i for i, r in enumerate(records) if not r.get("look")]
+    if len(at) <= n:
+        return list(records)
+    first = at[-n]
+    return [r for r in records[:first] if r.get("look")] + records[first:]
+
+
 def build(records: list[dict[str, Any]], name: str, description: str = "",
-          variables: dict[str, Any] | None = None, layer_index: LayerIndex | None = None
-          ) -> tuple[dict[str, Any], dict[str, Any]]:
+          variables: dict[str, Any] | None = None, layer_index: LayerIndex | None = None,
+          include_reads: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
     """Recorded calls -> (workflow, notes). Ids made by a step become ``${sN.path}``; uids
-    of layers that existed before become ``${layer:path}`` when the path is known."""
+    of layers that existed before become ``${layer:path}`` when the path is known. Failed
+    calls are left out, and so are looks unless ``include_reads`` or a kept call uses a
+    view they made."""
     steps: list[dict[str, Any]] = []
     known: dict[tuple[str, Any], str] = {}
     seen: set[tuple[str, Any]] = set()
     unlinked: dict[int, str] = {}
     since_dropped: list[str] = []
-    dropped = 0
-    for rec in records:
-        if not rec.get("ok"):
-            dropped += 1
-            continue
+    dropped = sum(1 for r in records if not r.get("ok") and not r.get("look"))
+    for rec in _kept(records, include_reads):
         sid = f"s{len(steps) + 1}"
         paths = {int(k): v for k, v in (rec.get("layer_paths") or {}).items()}
         args = _link(rec.get("args") or {}, None, known, paths, layer_index, unlinked, sid)
@@ -1220,29 +1326,30 @@ class Recorder:
 
     # -- seeing calls --------------------------------------------------------------------
 
-    def wants(self, kind: str, name: str, args: dict[str, Any]) -> tuple[bool, dict[str, Any] | None]:
-        """(journal it, recording header) for a call about to run."""
+    def wants(self, kind: str, name: str, args: dict[str, Any]) -> tuple[bool, dict[str, Any] | None, bool]:
+        """(journal it, recording header, is a look) for a call about to run. A look is
+        journalled and recorded too, but only kept when it made a view or reference id (a
+        later call may draw on that view), unless the recording asks for reads."""
         if kind == "tool" and name in WORKFLOW_TOOLS:
-            return False, None
-        read = is_read_only(name, args) if kind == "tool" else op_is_read_only(name)
-        rec = self.active()
-        if rec is not None and read and not rec.get("include_reads"):
-            rec = None
-        return (not read) and self.journal_on(), rec
+            return False, None, False
+        look = is_look(name, args) if kind == "tool" else op_is_read_only(name)
+        return self.journal_on(), self.active(), look
 
     def before(self, kind: str, name: str, args: dict[str, Any]) -> dict[str, Any] | None:
         """Called before a call runs. Reads the path of the layers the call names while they
         still have it (the call may rename or move them), so a workflow saved from these calls
         can name a layer it did not make as ``${layer:path}``. For the journal that is every
         layer named (which calls end up in a saved workflow is only known later); a recording
-        alone skips the layers it made itself."""
+        alone skips the layers it made itself. Looks only need it when reads are recorded."""
         try:
-            journal, rec = self.wants(kind, name, args or {})
+            journal, rec, look = self.wants(kind, name, args or {})
             if not journal and rec is None:
                 return None
-            pre: dict[str, Any] = {"journal": journal, "recording": rec is not None}
+            reads = bool(rec is not None and rec.get("include_reads"))
+            pre: dict[str, Any] = {"journal": journal, "recording": rec is not None, "look": look,
+                                   "include_reads": reads}
             uids = [v for k, v in arg_ids(args or {}) if k == "i"]
-            if uids and self.op_call is not None:
+            if uids and self.op_call is not None and (not look or reads):
                 made: set = set()
                 if rec is not None and not journal:
                     _made_ids(self.steps(), set(), made)
@@ -1266,13 +1373,24 @@ class Recorder:
             record = make_record(kind, name, args or {}, outcome, pre.get("layer_paths"), source, error)
             if tag:
                 record["run"] = tag
+            journal, recording = pre.get("journal"), pre.get("recording")
+            if pre.get("look"):
+                record["look"] = True
+                if not record["ok"]:
+                    return                  # a failed look is never worth keeping
+                names = [i for i in record.get("ids") or [] if i[0] == "s"]
+                if not pre.get("include_reads"):
+                    record["ids"] = names   # kept only for the views it made, not the uids it read
+                if not names:
+                    journal = False
+                    recording = recording and pre.get("include_reads")
             with self._lock:
-                if pre.get("journal"):
+                if journal:
                     try:
                         self._append_journal(record)
                     except OSError:
                         pass
-                if pre.get("recording") and self.active() is not None:
+                if recording and self.active() is not None:
                     try:
                         self._append(self._path(".recording.jsonl"), record)
                     except OSError:
@@ -1787,12 +1905,12 @@ class Run:
             self._layers = None
         if outcome.images:
             entry["images"] = outcome.images
-        if outcome.ok and step.get("tool") in WORKFLOW_TOOLS and isinstance(outcome.parsed, dict) \
-                and outcome.parsed.get("ok") is False:
-            problems = outcome.parsed.get("problems") or []
-            return None, outcome.parsed.get("error") or "; ".join(map(str, problems))[:500] or "the run failed"
         if not outcome.ok:
             return None, outcome.error
+        soft = reported_failure("tool" if step.get("tool") else "op", step.get("tool") or step["op"], args,
+                                outcome.parsed)
+        if soft:
+            return None, soft
         reason = outside or not_restored(step, args)
         if reason and f"{entry['id']} ({reason})" not in self.not_undone:
             self.not_undone.append(f"{entry['id']} ({reason})")
