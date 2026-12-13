@@ -442,6 +442,10 @@ def painter_insert_smart_material(
 ) -> str:
     """Insert a smart material from the shelf into the layer stack.
 
+    "warnings" names the parts tied to the mesh the material was made on (masks with no
+    effects, which may hold painted or polygon-fill content, paint layers and paint
+    effects): on another mesh they cover unrelated areas.
+
     Args:
         material_name: Shelf name, e.g. "Rust Fine". Resolved by search.
         material_url: Exact resource URL, if you already have one.

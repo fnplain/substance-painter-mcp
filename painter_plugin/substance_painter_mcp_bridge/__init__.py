@@ -32,7 +32,7 @@ HELPERS = ("paramcheck", "scope", "stackwatch", "review", "pixels", "meshindex",
            "exportcfg", "gltfpack", "projectsettings", "capture", "geometry", "visibility",
            "uvmask", "junctions", "native", "views", "panels", "nativestack", "surfacelayers")
 OP_MODULES = ("stackops", "projectops", "wearops", "storeops", "eventops", "uipanel",
-              "displayops", "exportops", "setops", "selftest")
+              "displayops", "exportops", "setops", "smartmat", "selftest")
 
 
 def reload_plugin() -> None:
