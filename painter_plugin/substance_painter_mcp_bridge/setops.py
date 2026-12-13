@@ -1172,7 +1172,9 @@ def bake_maps(params: dict[str, Any]) -> dict[str, Any]:
     resource), enabled for the next bake, and the sets it shares baking settings with; plus the
     output size, curvature method and the common-settings link group. "needs_bake": maps that
     are enabled but not baked yet. With ``export_dir``, the baked maps (or ``maps``) are written
-    there as PNG files at ``size`` (default the largest set's size)."""
+    there at ``size`` (default the largest set's size): ``format`` (default png) and
+    ``bit_depth`` (default: position, world-space normals and height at 16 bit, or 32f in
+    exr; the rest at 8)."""
     sets = texture_sets(params.get("texture_set") or "*")
     common_group = [tsn(t) for t in (_try(baking.get_link_group_common_parameters) or [])]
     rows = []
@@ -1233,6 +1235,8 @@ def bake_maps(params: dict[str, Any]) -> dict[str, Any]:
                 "size": int(size),
                 "out_dir": params["export_dir"],
                 "texture_sets": [r["texture_set"] for r in rows],
+                "format": params.get("format"),
+                "bit_depth": params.get("bit_depth"),
             }
         )
     return out

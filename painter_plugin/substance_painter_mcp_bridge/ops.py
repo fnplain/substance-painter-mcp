@@ -854,7 +854,25 @@ def layers_tree(params: dict[str, Any]) -> dict[str, Any]:
     stack = _stack(params.get("texture_set"), params.get("stack_name"))
     deep = bool(params.get("deep", True))
     roots = layerstack.get_root_layer_nodes(stack)
-    return {"layers": [marshal.node(n, deep=deep) for n in roots]}
+    from .stackops import MASK_PAINT_NOTE, any_may_hold_paint, mask_out, mask_paint
+
+    def masks(node: Any, d: dict[str, Any]) -> None:
+        """Each layer's mask: background, enabled, and whether it may hold paint."""
+        if d.get("has_mask"):
+            d["mask"] = {**(mask_out(node) or {}), **(mask_paint(node) or {})}
+        if isinstance(node, layerstack.GroupLayerNode):
+            for child, cd in zip(_try(node.sub_layers) or [], d.get("sub_layers") or []):
+                masks(child, cd)
+
+    layers = []
+    for n in roots:
+        d = marshal.node(n, deep=deep)
+        masks(n, d)
+        layers.append(d)
+    out: dict[str, Any] = {"layers": layers}
+    if any_may_hold_paint(layers):
+        out["mask_note"] = MASK_PAINT_NOTE
+    return out
 
 
 @op("layers.get")
@@ -1378,8 +1396,13 @@ def _run_export(config: dict[str, Any]) -> tuple[str, str, list[str]]:
 def export_maps(params: dict[str, Any]) -> dict[str, Any]:
     """Read back what Painter really computed: document channels ("basecolor", "roughness"..),
     baked mesh maps ("mesh:ambient_occlusion", "mesh:curvature", "mesh:position"..) and
-    converted maps ("virtual:Normal_OpenGL") as small PNGs, for the server's surface engine."""
+    converted maps ("virtual:Normal_OpenGL") as small PNGs, for the server's surface engine.
+    ``format`` / ``bit_depth``: for every map (default png; height, position and world-space
+    normals at the format's deepest depth, the rest at its first). Each written file's depth
+    is read back from its header and checked."""
     import time
+
+    from . import imagehead
 
     _require_project()
     t0 = time.time()
@@ -1389,19 +1412,22 @@ def export_maps(params: dict[str, Any]) -> dict[str, Any]:
     out_dir = params.get("out_dir") or str(Path(tempfile.gettempdir()) / "substance_painter_mcp_readback")
     Path(out_dir).mkdir(parents=True, exist_ok=True)
     info = _texture_set_info(params.get("texture_sets"))
+    fmt, bits = params.get("format"), params.get("bit_depth")
     try:
-        config, expected, skipped = exportcfg.readback_config(info, maps, size, out_dir)
+        config, expected, skipped = exportcfg.readback_config(info, maps, size, out_dir, fmt, bits)
     except ValueError as exc:
         raise OpError(str(exc), kind="bad_params") from exc
     if not expected:
         return {"maps": [], "skipped": skipped, "texture_sets": info, "out_dir": out_dir}
+    asked = {m["fileName"].split(".")[0]: m["parameters"]["bitDepth"]
+             for p in config["exportPresets"] for m in p["maps"]}
     status, message, paths = _run_export(config)
     failed: list[dict[str, Any]] = []
     if "success" not in status.lower():
         # one bad map name fails everything: retry map by map and report which ones failed
         paths = []
         for spec in maps:
-            cfg1, exp1, _ = exportcfg.readback_config(info, [spec], size, out_dir)
+            cfg1, exp1, _ = exportcfg.readback_config(info, [spec], size, out_dir, fmt, bits)
             if not exp1:
                 continue
             st1, msg1, p1 = _run_export(cfg1)
@@ -1409,9 +1435,25 @@ def export_maps(params: dict[str, Any]) -> dict[str, Any]:
                 paths += p1
             else:
                 failed.append({"map": spec, "status": st1, "message": msg1})
-    return {"maps": exportcfg.match_files(paths, expected), "skipped": skipped, "failed": failed,
-            "status": status, "message": message, "size": size, "out_dir": out_dir,
-            "texture_sets": info, "seconds": round(time.time() - t0, 2)}
+    matched = exportcfg.match_files(paths, expected)
+    files = [(path, asked.get(f"$textureSet__{e['tag']}")) for e in matched
+             for path in e["files"].values()]
+    depths = imagehead.check(files)
+    out = {"maps": matched, "skipped": skipped, "failed": failed,
+           "status": status, "message": message, "size": size, "out_dir": out_dir,
+           "texture_sets": info, "seconds": round(time.time() - t0, 2),
+           "bit_depth_check": {k: depths[k] for k in ("checked", "mismatches")}}
+    warnings = list(depths.get("warnings") or [])
+    coarse = sorted({e["map"] for e in matched for path in e["files"].values()
+                     if exportcfg.parse_spec(e["map"])[1] in ("position", "world_space_normals")
+                     and (imagehead.read(path) or {}).get("bit_depth") == "8"})
+    if coarse:
+        warnings.append(f"{', '.join(coarse)} written at 8 bit: 256 steps across the bounding box "
+                        "or the normal range, too coarse to rebuild positions or normals; use "
+                        "bit_depth 16 or format exr")
+    if warnings:
+        out["warnings"] = warnings
+    return out
 
 
 @op("export.profile")

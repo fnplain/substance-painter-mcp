@@ -475,6 +475,10 @@ the rest is deterministic and scriptable.
 * Export bit depth: the global `exportParameters` entry overrides every map's own
   parameters. With `bitDepth: "8"` there, a height map asked for at 16 bit was written at 8.
   The read-back and profile configs no longer put `bitDepth` in the global entry.
+  The same holds for `fileFormat` and `dithering`: the global entry now carries each only
+  when every map shares it. Exports read every written PNG / TIFF / EXR header back and warn
+  when the depth differs from what was asked. Note that Pillow opens a 16-bit RGB(A) PNG as
+  8-bit "RGB" / "RGBA", so "PIL mode RGB" does not show that a file is 8 bit.
 * 16-bit mask PNGs keep their precision: a 16-bit gradient mask on a height fill, exported
   at 16 bit, follows the ideal ramp with an error of 8/65535, against 36/65535 (the 8-bit
   step) for the same mask at 8 bit. No colour-space curve is applied to either.

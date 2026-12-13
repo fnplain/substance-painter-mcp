@@ -29,7 +29,7 @@ __all__ = ["start_plugin", "close_plugin", "reload_plugin"]
 #: every module of the package is listed once and that HELPERS respects their imports.
 FIRST = ("registry", "marshal", "framing", "policy", "sinks", "sandbox")
 HELPERS = ("paramcheck", "scope", "stackwatch", "review", "pixels", "meshindex", "curves", "spexp",
-           "exportcfg", "gltfpack", "projectsettings", "capture", "geometry", "visibility",
+           "imagehead", "exportcfg", "gltfpack", "projectsettings", "capture", "geometry", "visibility",
            "uvmask", "junctions", "native", "views", "panels", "nativestack", "surfacelayers")
 OP_MODULES = ("stackops", "projectops", "wearops", "storeops", "eventops", "uipanel",
               "displayops", "exportops", "setops", "smartmat", "selftest")

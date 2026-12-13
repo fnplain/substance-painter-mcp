@@ -63,8 +63,8 @@ def test_export_options_reach_painter(P):
     assert [e["rootPath"] for e in cfg["exportList"]] == ["Wings"]
     assert cfg["exportList"][0]["filter"] == {"uvTiles": [[1, 0]]}
     glob = cfg["exportParameters"][0]["parameters"]
-    assert glob == {"fileFormat": "tga", "dithering": False, "sizeLog2": 9, "paddingAlgorithm": "passthrough",
-                    "dilationDistance": 8}
+    assert glob == {"fileFormat": "tga", "bitDepth": "8", "dithering": False, "sizeLog2": 9,
+                    "paddingAlgorithm": "passthrough", "dilationDistance": 8}
     with pytest.raises(P.OpError, match="power of two"):
         P.call("export.run", preset="unreal", size=1000)
     with pytest.raises(P.OpError, match="exr cannot be written at 8"):
@@ -113,6 +113,28 @@ def test_inline_maps_and_their_errors(P):
         P.call("export.run", maps=[{"file": "a", "channels": {"RGB": "basecolor", "G": "roughness"}}])
     with pytest.raises(P.OpError, match="Give a preset"):
         P.call("export.run")
+
+
+def test_written_bit_depth_is_checked_against_what_was_asked(P):
+    """The field report's export, then the same with a Painter that writes 8 bit whatever it
+    is asked: the result must say so, never report a silent success."""
+    maps = [{"file": "h", "channels": {"RGB": "height"}, "format": "png"}]
+    out = P.call("export.run", maps=maps, bit_depth="16", texture_sets=["Body"], out_dir=str(P.tmp / "a"))
+    assert out["bit_depth_check"] == {"checked": 1, "mismatches": []} and "warnings" not in out
+    assert "Pillow" in out["bit_depth_note"]          # why a viewer may still say "RGB"
+    P.state["written_depth"] = "8"
+    out = P.call("export.run", maps=[{**maps[0], "bit_depth": "16"}], texture_sets=["Body"],
+                 out_dir=str(P.tmp / "b"))
+    assert out["bit_depth_check"]["mismatches"] == [
+        {"file": str(P.tmp / "b" / "h.png"), "asked": "16", "written": "8"}]
+    assert "h.png (8 bit, asked 16)" in out["warnings"][0]
+    # Painter presets: the depth comes from the preset's own map, file names matched by template
+    out = P.call("export.run", preset="PBR Metallic Roughness", texture_sets=["Body"],
+                 out_dir=str(P.tmp / "c"))
+    assert out["bit_depth_check"]["checked"] == len(out["files"]["Body"])
+    P.state["written_depth"] = None
+    out = P.call("export.run", preset="pbr_metal_rough", out_dir=str(P.tmp / "d"))
+    assert out["bit_depth_check"]["checked"] == out["written"] and not out["bit_depth_check"]["mismatches"]
 
 
 def test_list_and_show_presets(P):
@@ -536,3 +558,35 @@ def test_reading_a_word_5_file_does_not_guess_channel_names(P):
     assert out["word"] == 5 and "another scheme" in out["note"]
     orm = next(m for m in out["maps"] if m["path"] == "$textureSet_ORM")
     assert [c["source"] for c in orm["channels"]] == ["ambient_occlusion", None, None]
+
+
+# ---------------------------------------------------------------------------------------------
+# baked mesh maps written to a folder (painter_texture_set_tools action="mesh_maps")
+# ---------------------------------------------------------------------------------------------
+def test_mesh_maps_export_keeps_positions_and_normals_precise(P):
+    import fake_painter as F
+    import substance_painter.resource as rs
+    import substance_painter.textureset as ts
+
+    body = next(t for t in F.STATE["sets"] if t.name() == "Body")
+    for usage in ("Position", "WorldSpaceNormal", "AO"):
+        body.set_mesh_map_resource(getattr(ts.MeshMapUsage, usage), rs.ResourceID("project0", usage))
+
+    def depths(cfg):
+        return {m["fileName"]: m["parameters"]["bitDepth"] for m in cfg["exportPresets"][0]["maps"]}
+
+    out = P.call("bake.maps", texture_set="Body", export_dir=str(P.tmp / "m"))["export"]
+    cfg = P.state["exports"][-1]
+    assert depths(cfg) == {"$textureSet__mesh-ambient-occlusion": "8", "$textureSet__mesh-position": "16",
+                           "$textureSet__mesh-world-space-normals": "16"}
+    assert out["bit_depth_check"] == {"checked": 3, "mismatches": []} and "warnings" not in out
+    out = P.call("bake.maps", texture_set="Body", export_dir=str(P.tmp / "e"), format="exr")["export"]
+    cfg = P.state["exports"][-1]
+    assert set(depths(cfg).values()) == {"16f", "32f"} and depths(cfg)["$textureSet__mesh-position"] == "32f"
+    assert cfg["exportParameters"][0]["parameters"]["fileFormat"] == "exr"
+    assert all(p.endswith(".exr") for e in out["maps"] for p in e["files"].values())
+    out = P.call("bake.maps", texture_set="Body", export_dir=str(P.tmp / "c"), bit_depth="8",
+                 maps=["Position"])["export"]
+    assert "mesh:position written at 8 bit" in out["warnings"][0]
+    with pytest.raises(P.OpError, match="png cannot be written at 32f"):
+        P.call("bake.maps", texture_set="Body", export_dir=str(P.tmp / "x"), bit_depth="32f")

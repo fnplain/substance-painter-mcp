@@ -454,7 +454,9 @@ def painter_layer_tree(texture_set: str | None = None, deep: bool = True) -> str
     """Show the layer stack, including groups, effects and masks.
 
     Every node has a "uid" — pass it to the layer and source tools to target
-    that specific layer.
+    that specific layer. A layer's "mask" gives its background and may_hold_paint: a guess
+    (the API cannot read mask pixels) that strokes no effect explains are in it;
+    painter_inspect_layer(probe_mask=true) checks.
     """
     params: dict[str, Any] = {"deep": deep}
     if texture_set:

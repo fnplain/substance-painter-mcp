@@ -176,6 +176,30 @@ def test_edit_per_channel_opacity_mask_and_geometry_mask(P):
     assert gm is None
 
 
+def test_may_hold_paint_follows_what_the_mask_holds(P):
+    """Painted and empty masks look the same through the API; may_hold_paint is the recipe
+    heuristic: a mask with a paint effect, or with no effects at all, may hold strokes."""
+    under = P.call("layers.insert_fill", name="Under")["uid"]
+    top = P.call("layers.insert_fill", name="Top")["uid"]
+    P.call("layers.add_mask", uid=top, background="Black")
+    info = P.call("layers.inspect", uid=top)
+    assert info["mask"]["may_hold_paint"] is True and "almost certainly" in info["mask"]["paint_hint"]
+    assert "Polygon Fill" in info["mask_note"] and "another mesh" in info["mask_note"]
+    P.call("layers.edit", uid=under, mask="white")
+    info = P.call("layers.inspect", uid=under)
+    assert info["mask"]["may_hold_paint"] is True and "may hold" in info["mask"]["paint_hint"]
+    P.call("effects.insert", uid=under, kind="generator", resource="Metal Edge Wear")
+    info = P.call("layers.inspect", uid=under)
+    assert info["mask"]["may_hold_paint"] is False and "mask_note" not in info
+    P.call("effects.insert", uid=under, kind="paint")
+    assert P.call("layers.inspect", uid=under)["mask"]["may_hold_paint"] is True
+    tree = P.call("layers.tree", texture_set="Body")
+    by = {n["name"]: n for n in tree["layers"]}
+    assert by["Top"]["mask"]["background"] == "Black" and by["Top"]["mask"]["may_hold_paint"]
+    assert by["Under"]["mask"]["background"] == "White" and "paint effect" in by["Under"]["mask"]["paint_hint"]
+    assert "mask_note" in tree
+
+
 def test_uv_tile_geometry_mask_accepts_udim_numbers(P):
     uid = fill(P, texture_set="Wings")
     out = P.call("layers.edit", uid=uid, geometry_mask={"exclude_uv_tiles": [1002]})

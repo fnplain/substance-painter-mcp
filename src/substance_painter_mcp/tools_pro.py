@@ -215,13 +215,63 @@ def painter_find_layers(name: str | None = None, type: str | None = None,  # noq
     return _call("layers.find", params, timeout=120)
 
 
+def mask_probe(call, uid: int, mask: dict[str, Any]) -> dict[str, Any]:
+    """Render a layer's mask (export.layer into a temp folder, deleted afterwards) and say
+    what it holds: coverage, and for a mask with no effects whether anything is painted."""
+    import shutil
+    import tempfile
+
+    from . import layerimage
+
+    tmp = tempfile.mkdtemp(prefix="substance_painter_mcp_probe_")
+    try:
+        got = call("export.layer", {"uid": uid, "part": "mask", "out_dir": tmp, "format": "png",
+                                    "bit_depth": "16"})
+        stats = layerimage.mask_report(got.get("files") or [])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    out: dict[str, Any] = {"coverage": stats.get("coverage"), "probe": stats,
+                           "probe_restored": (got.get("restore") or {}).get("restored")}
+    bg = str(mask.get("background") or "").lower()
+    plain = 0.0 if bg == "black" else 1.0
+    differs = stats.get("texels", 0) > 0 and max(abs(stats["min"] - plain),
+                                                 abs(stats["max"] - plain)) > 0.5 / 255
+    if mask.get("paint_hint", "").startswith("no effects"):
+        # nothing but the background and strokes: anything else than the background is paint
+        out["painted"] = bool(differs)
+    else:
+        out["differs_from_background"] = bool(differs)
+    out["probe_note"] = ("pixels cannot tell Polygon Fill from brush strokes; both are painted "
+                         "texels stored on this mesh's UVs")
+    return out
+
+
 @mcp.tool()
-def painter_inspect_layer(uid: int, deep: bool = False) -> str:
+def painter_inspect_layer(uid: int, deep: bool = False, probe_mask: bool = False) -> str:
     """Everything about one layer or effect: opacity and blending per channel, mask and
     geometry mask, fill sources (colours as #hex, resources, anchors) with projection and
     symmetry, generator / filter parameters, levels / compare / colour-selection settings,
-    instances. deep: its effects and sub-layers too."""
-    return _call("layers.inspect", {"uid": uid, "deep": deep})
+    instances. deep: its effects and sub-layers too.
+
+    mask.may_hold_paint is a guess (the API cannot read mask pixels). probe_mask=true renders
+    the mask through a temporary probe (undone afterwards) and adds mask.coverage and, for a
+    mask with no effects, mask.painted: true / false."""
+    got, err = _call_raw("layers.inspect", {"uid": uid, "deep": deep})
+    if got is None:
+        return err
+    if probe_mask:
+        if not got.get("mask"):
+            got["probe_error"] = "the layer has no mask"
+        else:
+            try:
+                got["mask"].update(mask_probe(lambda op, p: _bridge.call(op, p, timeout=1800),
+                                                 uid, got["mask"]))
+            except BridgeError as exc:
+                got["probe_error"] = f"{exc.kind}: {exc}"
+            except ImportError as exc:
+                got["probe_error"] = f"probing needs numpy and Pillow (the 'surface' extra): {exc}"
+    return json.dumps(got, indent=2, default=str)
+
 
 
 # ---------------------------------------------------------------------------
@@ -533,15 +583,19 @@ def painter_texture_set_tools(action: str, texture_set: str | None = None,
                               resource: str | None = None, clear: bool = False,
                               name: str | None = None, description: str | None = None,
                               names_json: str | dict | None = None, export_dir: str | None = None,
-                              size: int | None = None) -> str:
+                              size: int | None = None, file_format: str | None = None,
+                              bit_depth: str | None = None) -> str:
     """Texture-set operations beyond painter_texture_sets / painter_set_resolution.
 
     action:
       active           get, or set (texture_set), the texture set shown and painted.
       mesh_maps        every mesh map per set (texture_set, or all): baked or not, enabled
                        for baking, linked sets, output size; "needs_bake" lists maps enabled
-                       but not baked. export_dir writes the baked maps (or map) there as PNG
-                       at size (default the bake size).
+                       but not baked. export_dir writes the baked maps (or map) there at
+                       size (default the bake size), file_format (png; exr, tiff...) and
+                       bit_depth (8, 16, 16f, 32f). Default: Position, WorldSpaceNormal and
+                       Height at 16 bit (32f in exr), since 8 bit is too coarse to rebuild
+                       positions or normals; the rest at 8. Written depths are checked.
       mesh_map         use an external image as a baked map (map: AO, Curvature, Normal, ID,
                        Position, Thickness, WorldSpaceNormal, Height, Opacity, BentNormals) from
                        file_path or resource; clear=true unsets it. Generators then use it.
@@ -572,6 +626,8 @@ def painter_texture_set_tools(action: str, texture_set: str | None = None,
         if action == "mesh_maps":
             _put(params, "export_dir", export_dir)
             _put(params, "size", size)
+            _put(params, "format", file_format)
+            _put(params, "bit_depth", bit_depth)
             if map:
                 params["maps"] = [map]
             return _call("bake.maps", params, timeout=900 if export_dir else None)

@@ -208,6 +208,99 @@ def test_metal_rough_profile_and_format_rules():
         X.profile_config("pbr_metal_rough", INFO, "/out", fmt="exr", bit_depth=8)
 
 
+def _one(cfg):
+    return cfg["exportPresets"][0]["maps"], cfg["exportParameters"][0]["parameters"]
+
+
+@pytest.mark.parametrize("where", ["top", "map"])
+def test_png_bit_depth_reaches_the_file_whichever_way_it_is_asked(where):
+    """Field report: maps_json [{"file": "h", "channels": {"RGB": "height"}, "format": "png"}]
+    with bit_depth "16" (top level or in the map). Every place Painter could read the depth
+    from must say 16: the map's own parameters and the global entry that overrides them."""
+    spec = {"file": "h", "channels": {"RGB": "height"}, "format": "png"}
+    if where == "map":
+        spec["bit_depth"] = "16"
+    cfg, _, _ = X.build_config(X.maps_to_files([spec]), {"Body": INFO["Body"]}, "/o", None, "png",
+                               bit_depth="16" if where == "top" else None)
+    maps, glob = _one(cfg)
+    assert maps[0]["parameters"]["bitDepth"] == "16" and maps[0]["parameters"]["fileFormat"] == "png"
+    assert glob["bitDepth"] == "16" and glob["fileFormat"] == "png"
+
+
+def test_global_entry_never_overrides_a_maps_own_format_or_depth():
+    """The global exportParameters entry wins over each map's own (live), so it may only
+    carry a format / bit depth / dithering that every map shares."""
+    maps = [{"file": "$textureSet_H", "channels": {"L": "height"}, "bit_depth": 16},
+            {"file": "$textureSet_P", "channels": {"RGB": "basecolor"}, "format": "exr"},
+            {"file": "$textureSet_C", "channels": {"RGB": "basecolor"}, "dithering": True}]
+    cfg, _, _ = X.build_config(X.maps_to_files(maps), {"Body": INFO["Body"]}, "/o", None, "png")
+    got, glob = _one(cfg)
+    by = {m["fileName"]: m["parameters"] for m in got}
+    assert by["$textureSet_H"]["bitDepth"] == "16" and by["$textureSet_H"]["fileFormat"] == "png"
+    assert by["$textureSet_P"]["fileFormat"] == "exr" and by["$textureSet_P"]["bitDepth"] == "16f"
+    assert by["$textureSet_C"]["dithering"] is True and by["$textureSet_C"]["bitDepth"] == "8"
+    assert not {"fileFormat", "bitDepth", "dithering"} & set(glob)
+    assert glob["paddingAlgorithm"] == "infinite"
+
+
+def test_a_maps_own_bit_depth_beats_the_export_wide_one():
+    maps = [{"file": "$textureSet_H", "channels": {"L": "height"}, "bit_depth": "16"},
+            {"file": "$textureSet_P", "channels": {"RGB": "mesh:position"}, "format": "exr"}]
+    info = {"Body": {**INFO["Body"], "mesh_maps": ["position"]}}
+    cfg, _, _ = X.build_config(X.maps_to_files(maps[:1]), info, "/o", None, "png", bit_depth="8")
+    assert _one(cfg)[0][0]["parameters"]["bitDepth"] == "16"
+    # the export-wide depth is checked against each file's own format, not png
+    cfg, _, _ = X.build_config(X.maps_to_files(maps[1:]), info, "/o", None, "png", bit_depth="32f")
+    got = _one(cfg)[0][0]["parameters"]
+    assert (got["fileFormat"], got["bitDepth"]) == ("exr", "32f")
+    with pytest.raises(ValueError, match="P: exr cannot be written at 16 bit"):
+        X.build_config(X.maps_to_files(maps[1:]), info, "/o", None, "png", bit_depth="16")
+    with pytest.raises(ValueError, match="H: jpeg cannot be written at 16 bit"):
+        X.build_config(X.maps_to_files(maps[:1]), info, "/o", None, "jpeg")
+
+
+def test_readback_and_mesh_map_depths():
+    info = {"Body": {**INFO["Body"], "mesh_maps": ["position", "world_space_normals", "curvature"]}}
+    specs = ["basecolor", "height", "mesh:position", "mesh:world_space_normals", "mesh:curvature"]
+    cfg, _, _ = X.readback_config(info, specs, 1024, "/o")
+    maps, glob = _one(cfg)
+    assert [m["parameters"]["bitDepth"] for m in maps] == ["8", "16", "16", "16", "8"]
+    assert "bitDepth" not in glob and glob["fileFormat"] == "png"
+    cfg, _, _ = X.readback_config(info, specs, 1024, "/o", fmt="exr")
+    maps, glob = _one(cfg)
+    assert [m["parameters"]["bitDepth"] for m in maps] == ["16f", "32f", "32f", "32f", "16f"]
+    assert glob["fileFormat"] == "exr"
+    cfg, _, _ = X.readback_config(info, specs, 1024, "/o", fmt="exr", bit_depth="32f")
+    assert _one(cfg)[1]["bitDepth"] == "32f"
+    with pytest.raises(ValueError, match="png cannot be written at 32f"):
+        X.readback_config(info, specs, 1024, "/o", bit_depth="32f")
+
+
+def test_image_headers_give_the_written_bit_depth(tmp_path):
+    import fake_export as FE
+
+    H = _load("imagehead")
+    cases = {"g16.png": (FE.png_header(16, 0), "16", 1), "rgb16.png": (FE.png_header(16, 2), "16", 3),
+             "rgba8.png": (FE.png_header(8, 6), "8", 4), "f.exr": (FE.exr_header(2), "32f", 3),
+             "h.exr": (FE.exr_header(1, ("Y",)), "16f", 1)}
+    for name, (data, depth, chans) in cases.items():
+        (tmp_path / name).write_bytes(data)
+        got = H.read(str(tmp_path / name))
+        assert (got["bit_depth"], got["channels"]) == (depth, chans), name
+    # a little-endian TIFF: 3 samples of 16 bit (BitsPerSample stored out of line), integer
+    ifd = [(256, 3, 1, 4), (257, 3, 1, 4), (258, 3, 3, 8 + 2 + 4 * 12 + 4), (277, 3, 1, 3)]
+    body = struct.pack("<H", len(ifd)) + b"".join(struct.pack("<HHII", t, typ, n, v) for t, typ, n, v in ifd)
+    (tmp_path / "t.tif").write_bytes(b"II*\0" + struct.pack("<I", 8) + body + b"\0" * 4
+                                     + struct.pack("<HHH", 16, 16, 16))
+    assert H.read(str(tmp_path / "t.tif")) == {"format": "tiff", "bit_depth": "16", "channels": 3}
+    (tmp_path / "x.tga").write_bytes(b"\0" * 40)
+    assert H.read(str(tmp_path / "x.tga")) is None and H.read(str(tmp_path / "none.png")) is None
+    rep = H.check([(str(tmp_path / "rgb16.png"), "16"), (str(tmp_path / "rgba8.png"), "16"),
+                   (str(tmp_path / "x.tga"), "8"), (str(tmp_path / "f.exr"), None)])
+    assert rep["checked"] == 2 and [m["written"] for m in rep["mismatches"]] == ["8"]
+    assert "rgba8.png (8 bit, asked 16)" in rep["warnings"][0] and "Pillow" in rep["note"]
+
+
 def test_dynamic_profiles_follow_the_texture_sets():
     _, expected, omitted = X.profile_config("document_channels", INFO, "/out")
     assert {e["file"] for e in expected if e["texture_set"] == "Glass"} == {

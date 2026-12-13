@@ -16,9 +16,12 @@ PLY).
 * ``export.preset_read``: read a .spexp file.
 * ``export.preset_remove``: take a preset this server saved off its shelf.
 * ``export.mesh``: export the mesh, with a check of what was written.
+* ``export.layer``: one layer's mask, or its own content over black and white, as images,
+  through temporary edits that are undone afterwards.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -32,10 +35,11 @@ from typing import Any
 
 import substance_painter.application as application
 import substance_painter.export as export
+import substance_painter.layerstack as layerstack
 import substance_painter.resource as resource
 import substance_painter.textureset as textureset
 
-from . import exportcfg, gltfpack, marshal, spexp
+from . import exportcfg, gltfpack, imagehead, marshal, review, scope, spexp
 from .ops import _require_project, _texture_set_info, _try
 from .registry import OpError, op, require
 
@@ -296,6 +300,43 @@ def explain_missing(missing: list[str], listed: dict[str, list[str]],
     return still, skipped
 
 
+def asked_depths(config: dict[str, Any], written: dict[str, list[str]],
+                 preset_maps: list[dict[str, Any]] | None = None) -> list[tuple[str, str | None]]:
+    """(path, bit depth the config asked for, or None) for each written file: the global
+    ``exportParameters`` entry's, else the depth of the preset map the file name comes from."""
+    glob: dict[str, Any] = {}
+    for rule in config.get("exportParameters") or []:
+        if not rule.get("filter"):
+            glob.update(rule.get("parameters") or {})
+    inline = {p["name"]: p["maps"] for p in config.get("exportPresets") or []}
+    preset_of = {str(e.get("rootPath", "")).split("/")[0]: e.get("exportPreset")
+                 for e in config.get("exportList") or []}
+    out: list[tuple[str, str | None]] = []
+    for ts, paths in written.items():
+        name = preset_of.get(ts) or config.get("defaultExportPreset")
+        maps = inline.get(name) or preset_maps or []
+        for path in paths:
+            asked = glob.get("bitDepth")
+            if asked is None:
+                stem = os.path.splitext(os.path.basename(path))[0]
+                hits = ([m for m in maps if _template_match(str(m.get("fileName") or ""), ts, stem)]
+                        or [m for m in maps
+                            if _template_match(str(m.get("fileName") or ""), ts, stem, True)])
+                if hits:
+                    best = max(hits, key=lambda m: len(str(m.get("fileName") or "")))
+                    asked = (best.get("parameters") or {}).get("bitDepth")
+            out.append((path, str(asked) if asked else None))
+    return out
+
+
+def depth_report(config: dict[str, Any], written: dict[str, list[str]],
+                 preset_maps: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Read each written file's header and compare its bit depth with what was asked
+    (imagehead.check): {"checked", "mismatches", "warnings"?, "note"?}."""
+    files = [(p, a) for p, a in asked_depths(config, written, preset_maps) if os.path.isfile(p)]
+    return imagehead.check(files)
+
+
 def run_export(built: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
     t0 = time.time()
     config = built["config"]
@@ -339,6 +380,12 @@ def run_export(built: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
     out.update({"status": status, "message": str(_try(lambda: result.message) or ""),
                 "files": written, "written": len(present), "missing_files": missing, "empty_files": empty,
                 "bytes": sum(os.path.getsize(p) for p in present), "seconds": round(time.time() - t0, 2)})
+    depths = depth_report(config, written, built.get("preset_maps"))
+    out["bit_depth_check"] = {k: depths[k] for k in ("checked", "mismatches") if k in depths}
+    if depths.get("warnings"):
+        out.setdefault("warnings", []).extend(depths["warnings"])
+    if depths.get("note"):
+        out["bit_depth_note"] = depths["note"]
     if "cancel" in status.lower():
         out["note"] = "the export was cancelled in Painter; the files listed were written before that"
     return out
@@ -1124,6 +1171,299 @@ def export_mesh_op(params: dict[str, Any]) -> dict[str, Any]:
     finally:
         if tmp:
             shutil.rmtree(tmp, ignore_errors=True)
+    if notes:
+        out["notes"] = notes
+    return out
+
+
+# ---------------------------------------------------------------------------------------------
+# one layer's mask or content as images
+# ---------------------------------------------------------------------------------------------
+#: the history entries of export.layer's temporary edits (all undone afterwards)
+TEMP_LABEL = "Claude: export layer (temporary)"
+
+
+class _Temporary:
+    """Temporary layer-stack edits taken back exactly afterwards: the edits are made in
+    ``scope.modification(TEMP_LABEL)`` blocks, then undone back to the history index read
+    first (only entries with that label). If undo is not reachable or does not restore the
+    stacks, the recorded reverts run and the created nodes are deleted directly. ``finish``
+    says how and whether the stacks match the start (compared node by node)."""
+
+    def __init__(self, stack: Any):
+        from . import ops
+
+        self.ops = ops
+        self.created: list[Any] = []
+        self.reverts: list[Any] = []
+        self.hist = _try(ops._undo_stack)
+        self.start = _try(self.hist.index) if self.hist is not None else None
+        self.before = review.flatten(ops._all_trees())
+        self.stack = stack
+        self.selected = _try(lambda: list(layerstack.get_selected_nodes(stack)))
+
+    def finish(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"via": "undo"}
+        if self.hist is not None and self.start is not None and _try(self.hist.index) is not None \
+                and self.hist.index() > self.start:
+            if not _try(lambda: self.ops._undo_to(self.start, self.hist, {TEMP_LABEL})):
+                out["via"] = "cleanup"
+        else:
+            out["via"] = "cleanup"
+        if review.flatten(self.ops._all_trees()) != self.before or out["via"] == "cleanup":
+            out["via"] = "cleanup"
+            errors = []
+            with scope.modification(TEMP_LABEL + ": clean up"):
+                for fn in reversed(self.reverts):
+                    try:
+                        fn()
+                    except Exception as exc:  # noqa: BLE001 - keep going, report
+                        errors.append(str(exc))
+                for node in reversed(self.created):
+                    uid = _try(node.uid)
+                    if uid is None or _try(lambda u=uid: layerstack.get_node_by_uid(u)) is None:
+                        continue                         # already gone
+                    try:
+                        layerstack.delete_node(node)
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append(str(exc))
+            if errors:
+                out["errors"] = errors[:5]
+        if self.selected is not None:
+            _try(lambda: layerstack.set_selected_nodes(self.selected))
+        after = review.flatten(self.ops._all_trees())
+        out["restored"] = after == self.before
+        if not out["restored"]:
+            out["left_over"] = review.diff(self.before, after)
+        return out
+
+
+@contextlib.contextmanager
+def _temporary(stack: Any, out: dict[str, Any]):
+    """A _Temporary whose edits are taken back however the block ends; the report goes into
+    ``out["restore"]``, or into the error when the block failed and the stacks differ."""
+    tmp = _Temporary(stack)
+    try:
+        yield tmp
+    except BaseException as exc:
+        rep = tmp.finish()
+        if not rep["restored"]:
+            left = (rep.get("left_over") or {}).get("summary")
+            raise OpError(f"{exc}. The temporary edits were not all taken back ({left}); check "
+                          "the layer stack", kind=getattr(exc, "kind", "export_failed")) from exc
+        raise
+    out["restore"] = tmp.finish()
+
+
+def _probe_channel(stack: Any) -> Any:
+    """The stack's grey channel with the most precision (float first, height on a tie): it
+    carries a mask's values into the export without any colour encoding."""
+    best = None
+    for ct, ch in (_try(stack.all_channels) or {}).items():
+        if _try(ch.is_color) is not False:
+            continue
+        fmt = str(marshal.value(_try(ch.format)) or "")
+        rank = (int(_try(ch.bit_depth) or 8), fmt.upper().endswith("F"),
+                exportcfg.doc_map_name(getattr(ct, "name", str(ct))) == "height")
+        if best is None or rank > best[0]:
+            best = (rank, ct)
+    return best[1] if best else None
+
+
+def _path_to_root(node: Any) -> list[Any]:
+    path = [node]
+    while True:
+        parent = _try(path[-1].get_parent)
+        if parent is None:
+            return path
+        path.append(parent)
+
+
+def _isolate(node: Any, keep: set[int], tmp: _Temporary) -> list[str]:
+    """Hide every layer that is not ``node``, one of its parents or in ``keep``, and show
+    ``node`` and its parents; each change is recorded to be reverted. Returns notes."""
+    notes = []
+    path = _path_to_root(node)
+    on_path = {n.uid() for n in path} | keep
+    containers = [layerstack.get_root_layer_nodes(node.get_stack())]
+    containers += [_try(p.sub_layers) or [] for p in path[1:]]
+    for siblings in containers:
+        for n in siblings:
+            want = n.uid() in on_path
+            if bool(_try(n.is_visible)) != want:
+                n.set_visible(want)
+                tmp.reverts.append(lambda n=n, v=not want: n.set_visible(v))
+    groups = [str(_try(p.get_name)) for p in path[1:]]
+    if groups:
+        notes.append(f"inside group(s) {', '.join(repr(g) for g in groups)}: their masks, "
+                     "opacity and effects apply too")
+    return notes
+
+
+def _layer_export(ts: str, files: list[exportcfg.FileSpec], out_dir: str,
+                  size: int | None, fmt: str, bits: str | None) -> dict[str, Any]:
+    info = _texture_set_info([ts])
+    try:
+        config, expected, omitted = exportcfg.build_config(
+            files, info, out_dir, size, fmt, "transparent", bits, dilation=0, name="mcp_layer")
+    except ValueError as exc:
+        raise _bad(exc) from exc
+    built = {"config": config, "preset": {"kind": "layer"}, "expected": expected,
+             "omitted": omitted, "out_dir": out_dir, "texture_sets": [ts], "info": info,
+             "preset_maps": []}
+    got = run_export(built)
+    if got.get("missing_files") or "success" not in str(got.get("status", "")).lower():
+        raise OpError(f"Painter did not write every file: status {got.get('status')}, "
+                      f"message {got.get('message')!r}, missing {got.get('missing_files')}",
+                      kind="export_failed")
+    return got
+
+
+def _layer_stem(text: Any) -> str:
+    """A layer name made safe for a file name (and free of Painter's $ tokens)."""
+    return re.sub(r"[^A-Za-z0-9_-]+", "_", str(text or "layer")).strip("_")[:60] or "layer"
+
+
+@op("export.layer")
+def export_layer(params: dict[str, Any]) -> dict[str, Any]:
+    """Export one layer's mask, or its own content with alpha, as images.
+
+    ``part`` "mask": an anchor point goes on top of the layer's mask stack and a fill at the top
+    of the stack takes it as its source in a grey linear channel (the most precise one the set
+    has), so the mask is written as it is, with no colour encoding: one grey + alpha file per
+    texture set (UDIM: per tile), ``format`` / ``bit_depth`` (default png 16). ``part``
+    "content": every other layer is hidden and a fill under the layer is set to black, then
+    white, for ``channels`` (default the layer's active channels); both renders are written as
+    8-bit PNG (the server mattes them). Alpha in every file marks the UV islands (transparent
+    padding, no dilation). Every temporary edit is undone afterwards, and ``restored`` says
+    whether the stacks match the start. Refuses inside a batch, and while undone steps could
+    be redone (``discard_redo``: true allows it)."""
+    from . import ops, stackops
+
+    _require_project()
+    if scope._depth:
+        raise OpError("export.layer cannot run inside a batch: its temporary edits must be "
+                      "undone on their own", kind="bad_params")
+    node = ops._node(require(params, "uid"))
+    if not isinstance(node, layerstack.LayerNode):
+        raise OpError(f"Node {node.uid()} is an effect; give a layer's uid", kind="bad_node_type")
+    part = str(params.get("part") or "mask").lower()
+    if part not in ("mask", "content"):
+        raise OpError("part: mask or content", kind="bad_params")
+    try:
+        fmt = exportcfg.norm_format(params.get("format")) or "png"
+        bits = exportcfg.norm_bit_depth(params.get("bit_depth"), fmt) or (
+            "16" if "16" in exportcfg.FORMATS[fmt] else exportcfg.FORMATS[fmt][-1])
+    except ValueError as exc:
+        raise _bad(exc) from exc
+    size = _size(params.get("size"))
+    hist = _try(ops._undo_stack)
+    redo = (_try(lambda: [str(hist.text(i)) for i in range(hist.index(), hist.count())]) or []
+            if hist is not None and _try(hist.canRedo) else [])
+    # the entries an earlier export.layer undid are its own, not the person's
+    if [t for t in redo if not t.startswith(TEMP_LABEL)] and not params.get("discard_redo"):
+        raise OpError("Painter's history has undone steps that can still be redone; the temporary "
+                      "edits would discard them. Redo them or make any edit first, or pass "
+                      "discard_redo: true. Nothing was changed.", kind="redo_pending")
+    stack = node.get_stack()
+    ts = str(stackops._ts_name(node) or "")
+    out_dir = os.path.abspath(str(params.get("out_dir") or os.path.join(
+        tempfile.gettempdir(), "substance_painter_mcp_layers")))
+    os.makedirs(out_dir, exist_ok=True)
+    base = f"{_layer_stem(_try(node.get_name))}_{node.uid()}"
+    out: dict[str, Any] = {"uid": node.uid(), "name": _try(node.get_name), "texture_set": ts,
+                           "part": part, "out_dir": out_dir}
+    notes: list[str] = []
+    if part == "mask":
+        if not _try(node.has_mask):
+            raise OpError(f"Layer {node.uid()} has no mask", kind="no_mask")
+        probe_ct = _probe_channel(stack)
+        if probe_ct is None:
+            raise OpError("The texture set has no grey channel to carry the mask without colour "
+                          "encoding: add one (e.g. painter_set_channel User0 L16F) and try again",
+                          kind="no_channel")
+        probe = exportcfg.doc_map_name(getattr(probe_ct, "name", str(probe_ct)))
+        mask = {"background": stackops._cname(_try(node.get_mask_background)),
+                "enabled": _try(node.is_mask_enabled), **(stackops.mask_paint(node) or {})}
+        files = [exportcfg.FileSpec(f"{base}_mask", [("L", [("doc", probe)], None),
+                                                      ("A", [("default", "white")], None)],
+                                    {"fileFormat": fmt, "bitDepth": bits}, explicit=True)]
+        with _temporary(stack, out) as tmp:
+            with scope.modification(TEMP_LABEL):
+                anchor = layerstack.insert_anchor_point_effect(
+                    layerstack.InsertPosition.inside_node(node, layerstack.NodeStack.Mask),
+                    f"mcp_probe_{node.uid()}")
+                tmp.created.append(anchor)
+                top = layerstack.InsertPosition.from_textureset_stack(stack)
+                fill = layerstack.insert_fill(top)
+                tmp.created.append(fill)
+                fill.set_name("mcp_probe")
+                fill.active_channels = {probe_ct}
+                fill.set_source(probe_ct, anchor)
+                _try(lambda: fill.set_blending_mode(layerstack.BlendingMode.Normal, probe_ct))
+                _try(lambda: fill.set_opacity(1.0, probe_ct))
+            got = _layer_export(ts, files, out_dir, size, fmt, bits)
+        out.update({"files": got["files"].get(ts) or [], "format": fmt, "bit_depth": bits,
+                    "carried_by": probe, "mask": mask})
+        if got.get("warnings"):
+            out["warnings"] = got["warnings"]
+        notes.append("grey = the mask (the result of its whole effect stack), alpha = UV islands")
+    else:
+        names = params.get("channels")
+        if names:
+            cts = [stackops.channel_type(str(c), stack) for c in names]
+        else:
+            act = _try(lambda: node.active_channels)
+            cts = (sorted(act, key=lambda c: str(stackops._cname(c))) if act
+                   else list(_try(stack.all_channels) or {}))
+        cts = [c for c in cts if exportcfg.doc_map_name(stackops._cname(c)) != "normal"] or cts
+        chans = []
+        for ct in cts:
+            name = exportcfg.doc_map_name(stackops._cname(ct))
+            colour = bool(stackops._is_color_channel(stack, ct))
+            mode = stackops._cname(_try(lambda ct=ct: node.get_blending_mode(ct)))
+            if mode not in (None, "Normal"):
+                notes.append(f"{stackops._cname(ct)} blends as {mode}: the matte assumes Normal")
+            chans.append({"channel": str(stackops._cname(ct)), "map": name, "colour": colour,
+                          "encoding": "srgb" if colour else "linear"})
+        if any(c["map"] == "normal" for c in chans):
+            notes.append("a normal map has no meaningful alpha matte")
+        render_dir = os.path.join(tempfile.gettempdir(), "substance_painter_mcp_layers",
+                                  f"{base}_{uuid.uuid4().hex[:8]}")
+        renders: dict[str, Any] = {}
+        with _temporary(stack, out) as tmp:
+            with scope.modification(TEMP_LABEL):
+                bg = layerstack.insert_fill(layerstack.InsertPosition.below_node(node))
+                tmp.created.append(bg)
+                bg.set_name("mcp_matte")
+                bg.active_channels = set(cts)
+                for ct in cts:
+                    bg.set_source(ct, stackops.make_color(0.0, srgb=False))
+                    _try(lambda ct=ct: bg.set_blending_mode(layerstack.BlendingMode.Normal, ct))
+                    _try(lambda ct=ct: bg.set_opacity(1.0, ct))
+                notes += _isolate(node, {bg.uid()}, tmp)
+            for shade in ("black", "white"):
+                if shade == "white":
+                    with scope.modification(TEMP_LABEL):
+                        for ct in cts:
+                            bg.set_source(ct, stackops.make_color(1.0, srgb=False))
+                files = [exportcfg.FileSpec(
+                    f"{base}_{c['map']}_on_{shade}",
+                    [("RGB" if c["colour"] else "L", [("doc", c["map"])], None),
+                     ("A", [("default", "white")], None)],
+                    {"fileFormat": "png", "bitDepth": "8"}, explicit=True) for c in chans]
+                got = _layer_export(ts, files, render_dir, size, "png", "8")
+                renders[shade] = got["files"].get(ts) or []
+        for c in chans:
+            for shade in ("black", "white"):
+                stem = f"{base}_{c['map']}_on_{shade}"
+                c[shade] = sorted(p for p in renders.get(shade, [])
+                                  if os.path.basename(p).startswith(stem))
+        out.update({"channels": chans, "render_dir": render_dir, "file_stem": base})
+    if not out["restore"]["restored"]:
+        out.setdefault("warnings", []).append(
+            "the layer stacks do not match the start after undoing the temporary edits: "
+            f"{out['restore'].get('left_over', {}).get('summary')}; check the stack")
     if notes:
         out["notes"] = notes
     return out
