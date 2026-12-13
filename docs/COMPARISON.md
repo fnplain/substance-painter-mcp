@@ -62,7 +62,7 @@ masks from a description; they hand the model Painter's raw calls.
 | Events (poll / wait for bake, export, save, shelf ...) and background jobs (bake, export, save, any op) | ✓ live | ✓ | ✗ |
 | Validation (naming, budgets, required channels) and project audit | ✓ live | ✓ | ✗ |
 | ID map colours named by mesh part | ✓ live | ✗ | ✗ |
-| Tool profiles to cut context | ✓ (`PAINTER_MCP_PROFILE`: core 29, texturing 76, full 98) | ✓ | ✗ |
+| Tool profiles to cut context | ✓ (`PAINTER_MCP_PROFILE`: core 29, texturing 77, full 99) | ✓ | ✗ |
 | Turn raw code execution off | ✓ live (`PAINTER_MCP_EXEC=off` removes `painter_exec` and refuses `python.exec` everywhere, also in batches and background jobs) | ✓ (execute-arbitrary disabled) | ? |
 | Sandboxed code execution (on by default) | ✓ live (restricted mode: Painter's API and a few standard modules; checked code, read-only modules, time limit) | ? | ✓ (Navelol) |
 | File path rules: always-refused places, optional read / write allowlists, enforced inside Painter for every op, batch call and background job | ✓ live (all 17 checks at Painter's own file functions installed; network paths offline) | ? | ~ allowlists (vvvssfffg) |
@@ -119,8 +119,8 @@ masks from a description; they hand the model Painter's raw calls.
 4. **Only Windows and Painter 12.2 tested**, on one project.
 5. **Unused project resources cannot be deleted** by anyone: no API. `painter_audit` counts
    them; File > Clean removes them.
-6. **Context cost.** The full set is 98 tools (about 132k characters of descriptions and
-   parameters). Use `PAINTER_MCP_PROFILE=texturing` (76) or `core` (29) when the paint and
+6. **Context cost.** The full set is 99 tools (about 132k characters of descriptions and
+   parameters). Use `PAINTER_MCP_PROFILE=texturing` (77) or `core` (29) when the paint and
    surface tools are not needed; everything else stays reachable through `painter_call`,
    and `painter-cli` and workflows can run every tool whatever the profile.
 7. **Adobe Substance 3D Assets needs Painter running.** Adobe has no public API for the

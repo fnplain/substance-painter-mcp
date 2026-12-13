@@ -197,7 +197,8 @@ def asset_apply(asset: str, texture_set: str = "*", layer_name: str | None = Non
         include_height / include_ao: scanned height and AO maps are off by default (they
             add relief and darkening on top of the mesh's own); turn on when wanted. The
             texture set needs the channel (painter_set_channel).
-    Smart materials go on top of the active texture set; HDRIs become the viewport
+    Smart materials go on top of the active texture set, with the warnings of
+    painter_insert_smart_material (mesh-dependent content, mesh size); HDRIs become the viewport
     environment. Edge wear and dirt go on top with painter_add_effect / generators.
     """
     if asset.startswith("painter:"):

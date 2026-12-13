@@ -33,3 +33,15 @@ def test_core_profile_removes_the_rest():
     assert profiles.apply(m, {}) == []
     with pytest.raises(ValueError):
         profiles.apply(m, {"PAINTER_MCP_PROFILE": "tiny"})
+
+
+def test_the_documented_tool_counts_are_right():
+    """README and REFERENCE give each profile's tool count; adding a tool must update them."""
+    root = Path(__file__).resolve().parents[1]
+    full = len(server.mcp._tool_manager.list_tools())
+    core, texturing = len(profiles.CORE), len(profiles.TEXTURING)
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    assert f"`core`: {core} tools" in readme and f"`texturing`: {texturing} tools" in readme
+    assert f"`full` (default): all {full}" in readme
+    reference = (root / "docs" / "REFERENCE.md").read_text(encoding="utf-8")
+    assert f"`core` ({core} tools), `texturing` ({texturing}) or `full` ({full})" in reference

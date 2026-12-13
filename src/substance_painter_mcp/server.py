@@ -470,8 +470,20 @@ def painter_insert_smart_material(
     uid: int | None = None,
     stack: str = "Substack",
     name: str | None = None,
+    source_size: float | None = None,
+    match_scale: bool = False,
 ) -> str:
     """Insert a smart material from the shelf into the layer stack.
+
+    "warnings" names the parts tied to the mesh the material was made on (masks with no
+    effects, which may hold painted or polygon-fill content, paint layers and paint
+    effects): on another mesh they cover unrelated areas.
+
+    Painter sizes triplanar and other 3D projections relative to the mesh's longest
+    bounding-box side, so a material made on a bigger mesh comes out denser on a smaller
+    one. "projection_scale" reports this mesh's size, the 3D-projected fills and, when the
+    source size is known (given, or recorded when painter_assets saved the material), the
+    factor; a difference over 5% is warned about.
 
     Args:
         material_name: Shelf name, e.g. "Rust Fine". Resolved by search.
@@ -480,8 +492,16 @@ def painter_insert_smart_material(
         uid: Target node uid, required unless at="top".
         stack: For at="inside" — "Substack", "Content" or "Mask".
         name: Rename the inserted group.
+        source_size: longest bounding-box side of the mesh the material was made on, in
+            scene units (cm for most FBX files).
+        match_scale: multiply the 3D-projected fills' tiling by this mesh's size / the
+            source size, in the same undo step. Needs the source size.
     """
     params: dict[str, Any] = {"at": at, "stack": stack}
+    if source_size is not None:
+        params["source_size"] = source_size
+    if match_scale:
+        params["match_scale"] = True
     if material_name:
         params["material_name"] = material_name
     if material_url:
@@ -1591,7 +1611,8 @@ def painter_batch(calls_json: str | list[Any], name: str = "Claude: batch", dry_
         name: label of the undo entry in Painter's history.
         dry_run: run everything, return the results and "changes" (layer-stack nodes added,
             removed, changed), then undo it all. Use it to try a risky edit safely.
-        rollback: all or nothing (default): if a call fails, the calls before it are undone.
+        rollback: all or nothing (default): if a call fails, the calls before it are undone
+            (the result then has no uids, only "undone_calls").
         diff: return "changes" for a real run too.
     """
     try:

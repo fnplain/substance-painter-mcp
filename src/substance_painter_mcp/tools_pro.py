@@ -49,10 +49,11 @@ def painter_set_fill(uid: int, channels_json: str | dict[str, Any] | None = None
         channels_json: per-channel content, e.g.
             {"BaseColor": "#7a5c3e", "Roughness": 0.65, "Metallic": 0,
              "Height": {"resource": "Grunge Map 003", "parameters": {"Balance": 0.4}},
-             "Normal": {"file": "C:/tex/plate_n.png", "color_space": "NormalXYZLeft"},
+             "Roughness": {"file": "C:/tex/plate_r.png", "color_space": "Data"},
              "Opacity": {"anchor": "Paint mask"}}
             Colours are sRGB as a colour picker shows them ('#rrggbb' or [r, g, b] 0..1); a
-            number is a grey value (roughness 0.65). Channel names accept Roughness /
+            number is a grey value (roughness 0.65). A bitmap's color_space is "sRGB"
+            (colour images) or "Data" (maps read as numbers). Channel names accept Roughness /
             SpecularRoughness, Metallic / BaseMetalness, Emissive / EmissionColor.
             By default the layer's active channels become exactly these channels, so a
             "roughness only" fill does not paint grey base colour over everything below.
@@ -95,6 +96,36 @@ def painter_set_fill(uid: int, channels_json: str | dict[str, Any] | None = None
     except ValueError as exc:
         return _err(exc)
     return _call("fill.set", params)
+
+
+@mcp.tool()
+def painter_scale_projections(uids_json: str | int | list[int], factor: float,
+                              modes_json: str | list[str] | None = None, scale_3d: bool = False,
+                              dry_run: bool = False) -> str:
+    """Multiply the tiling scale of every fill layer / fill effect under some nodes, as ONE
+    undo step: sub-layers, content and mask effects are searched too.
+
+    Use it to fit a smart material made on a mesh of another size: Painter sizes triplanar
+    and other 3D projections relative to the mesh's longest bounding-box side, so the
+    factor is this mesh's longest side / the source mesh's (0.5 = half as many repeats).
+    Fills set to a physical size (scale_mode not Factors) are skipped and listed.
+
+    Args:
+        uids_json: a node uid or a list of uids (e.g. the inserted smart material's group).
+        factor: multiplies uv_transformation.scale.
+        modes_json: projection modes to change, e.g. ["Triplanar", "Planar"]; default every
+            3D projection (UV and Fill projections do not follow the mesh size).
+        scale_3d: also multiply the 3D projection box scale (projection_3d.scale).
+        dry_run: report before / after per node without changing anything.
+    """
+    try:
+        uids = _json_arg(uids_json, "uids_json")
+        params: dict[str, Any] = {"uids": uids if isinstance(uids, list) else [uids],
+                                  "factor": factor, "scale_3d": scale_3d, "dry_run": dry_run}
+        _put(params, "modes", _json_or_word(modes_json, "modes_json") if modes_json else None)
+    except ValueError as exc:
+        return _err(exc)
+    return _call("projections.scale", params)
 
 
 @mcp.tool()
@@ -468,6 +499,8 @@ def painter_assets(action: str, uid: int | None = None, name: str | None = None,
       shelves            list shelves (path, writable) and the project's outdated resources.
       update_outdated    replace outdated project resources with their newer shelf versions.
       save_smart_material  group ``uid`` -> shelf smart material, or a .spsm file at ``path``.
+                         The mesh's size is recorded with it, so painter_insert_smart_material
+                         can warn about (and match_scale) a mesh of another size.
       save_smart_mask    the mask of layer ``uid`` -> shelf smart mask, or .spmsk at ``path``.
       import_to_shelf    ``file_path`` into a writable shelf (``shelf``, default the user
                          shelf) with ``usage`` (TEXTURE, ALPHA, ENVIRONMENT, ...): kept for

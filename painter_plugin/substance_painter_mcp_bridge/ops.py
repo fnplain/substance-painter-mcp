@@ -899,19 +899,6 @@ def layers_insert_group(params: dict[str, Any]) -> dict[str, Any]:
     return marshal.node(node)
 
 
-@op("layers.insert_smart_material")
-def layers_insert_smart_material(params: dict[str, Any]) -> dict[str, Any]:
-    """Instantiate a shelf smart material — the core reason this bridge exists."""
-    _require_project()
-    params.setdefault("material_usage", "smart_material")
-    rid = _resource_from_params(params, "material")
-    position = _insert_position(params)
-    node = layerstack.insert_smart_material(position, rid)
-    if params.get("name"):
-        node.set_name(params["name"])
-    return marshal.node(node, deep=True)
-
-
 @op("layers.insert_smart_mask")
 def layers_insert_smart_mask(params: dict[str, Any]) -> dict[str, Any]:
     _require_project()
@@ -1499,7 +1486,9 @@ def bridge_batch(params: dict[str, Any]) -> dict[str, Any]:
 
     All or nothing: if a call fails, the calls before it are undone (``rollback``: false keeps
     them). ``dry_run``: run everything, report the results and what changed in the layer
-    stacks, then undo it all. ``diff``: report what changed without undoing."""
+    stacks, then undo it all. ``diff``: report what changed without undoing. After a rollback
+    the results are left out (their uids name nodes that were undone): ``undone_calls`` lists
+    the ops that ran."""
     calls = require(params, "calls")
     dry = bool(params.get("dry_run"))
     rollback = bool(params.get("rollback", True))
@@ -1539,6 +1528,12 @@ def bridge_batch(params: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {"results": results, "single_undo_step": bool(one)}
     if before is not None:
         out["changes"] = review.diff(before, review.flatten(_all_trees()))
+    # the calls' warnings, where they are seen (a deep result can run to thousands of lines)
+    lifted = [f"call {i} ({calls[i].get('op')}): {w}" for i, r in enumerate(results)
+              if isinstance(r, dict) and isinstance(r.get("warnings"), list)
+              for w in r["warnings"] if isinstance(w, str)]
+    if lifted:
+        out["warnings"] = lifted
     if failure:
         out.update(failure)
     if dry or (failure and rollback and results):
@@ -1558,6 +1553,14 @@ def bridge_batch(params: dict[str, Any]) -> dict[str, Any]:
                                "still applied; undo in Painter")
         elif dry:
             out["hint"] = "nothing was kept: uids of nodes created in a dry run are no longer valid"
+        else:
+            # the results name nodes that no longer exist: never hand back their uids
+            out["undone_calls"] = [c.get("op") if isinstance(c, dict) else None for c in calls[:len(results)]]
+            del out["results"]
+            out.pop("changes", None)
+            out.pop("warnings", None)
+            out["hint"] = ("all or nothing: the calls before the failing one were undone, so nothing "
+                           "was kept and no node was created")
     elif failure and results:
         out["hint"] = "earlier calls were kept (rollback off); history.undo reverts them"
     return out
@@ -2239,6 +2242,7 @@ def surface_scene(params: dict[str, Any]) -> dict[str, Any]:
 # importing them registers their ops
 from . import displayops, eventops, exportops, projectops, stackops, storeops, wearops  # noqa: E402,F401
 from . import setops  # noqa: E402,F401  (channels, bake queue, texture sets)
+from . import smartmat  # noqa: E402,F401  (smart materials on another mesh, projection scale)
 
 try:  # smoke tests, capabilities report: optional, and never allowed to stop the bridge loading
     from . import selftest  # noqa: F401
@@ -2251,7 +2255,7 @@ try:
     _known: dict = {}
     _sources = [__file__, stackops.__file__, projectops.__file__, wearops.__file__,
                 storeops.__file__, eventops.__file__, displayops.__file__, exportops.__file__,
-                setops.__file__]
+                setops.__file__, smartmat.__file__]
     if selftest is not None:
         _sources.append(selftest.__file__)
     for _mod in _sources:

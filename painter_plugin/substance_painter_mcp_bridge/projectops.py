@@ -445,10 +445,19 @@ def resource_save_smart(params: dict[str, Any]) -> dict[str, Any]:
             raise OpError("The group is empty; Painter writes no smart material for it.",
                           kind="empty_group")
         if path:
-            return _exported(lambda p: layerstack.export_as_smart_material(node, name, p), path, ".spsm")
+            out = _exported(lambda p: layerstack.export_as_smart_material(node, name, p), path, ".spsm")
+            keys = [name, os.path.splitext(os.path.basename(out["file"]))[0]]
         else:
             res = layerstack.create_smart_material(node, name)
-            return {"shelf_resource": marshal.value(res)}
+            out = {"shelf_resource": marshal.value(res)}
+            keys = [name, str(_try(lambda: res.identifier().name) or "")]
+        # a .spsm carries no mesh size: remember it here, for inserting on another mesh
+        from . import smartmat
+
+        rec = _try(lambda: smartmat.record_source(keys))
+        if rec:
+            out["source_size"] = rec["size"]
+        return out
     elif kind == "mask":
         if not isinstance(node, layerstack.LayerNode) or not node.has_mask():
             raise OpError(

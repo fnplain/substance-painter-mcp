@@ -1557,6 +1557,7 @@ class Run:
             if rest:
                 out["left_behind"] = rest
             if done and not rest:
+                out["hint"] = "everything that ran was undone: uids in the step results no longer exist"
                 forget = getattr(self.host, "forget_run", None)
                 if callable(forget):
                     forget()
