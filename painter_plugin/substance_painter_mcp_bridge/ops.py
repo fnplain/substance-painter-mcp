@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 import tempfile
 import time
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +27,7 @@ import substance_painter.ui as spui
 
 from . import marshal
 from . import exportcfg, projectsettings, review, scope, stackwatch  # noqa: F401  (stackwatch: installs the watch)
-from .registry import OpError, dispatch, op, op_names, require
+from .registry import OpError, _missing_painter_api, dispatch, op, op_names, require
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -1789,8 +1790,20 @@ def python_exec(params: dict[str, Any]) -> dict[str, Any]:
     mode = policy.effective().exec_mode
     if mode == "off":
         raise OpError("python.exec is turned off for this connection.", kind="exec_disabled")
-    if mode == "restricted":
-        return _python_exec_restricted(code, params.get("timeout", 30))
+    try:
+        if mode == "restricted":
+            return _python_exec_restricted(code, params.get("timeout", 30))
+        return _python_exec_full(code)
+    except OpError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - the caller's code failed, not the bridge
+        if isinstance(exc, (AttributeError, ImportError)) and _missing_painter_api(exc):
+            raise  # dispatch reports it as kind "unsupported"
+        raise OpError(str(exc), kind=type(exc).__name__,
+                      traceback=traceback.format_exc()) from exc
+
+
+def _python_exec_full(code: str) -> dict[str, Any]:
     scope: dict[str, Any] = {
         "substance_painter": __import__("substance_painter"),
         "project": project,
