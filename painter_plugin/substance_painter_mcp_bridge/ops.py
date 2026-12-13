@@ -714,7 +714,25 @@ def layers_tree(params: dict[str, Any]) -> dict[str, Any]:
     stack = _stack(params.get("texture_set"), params.get("stack_name"))
     deep = bool(params.get("deep", True))
     roots = layerstack.get_root_layer_nodes(stack)
-    return {"layers": [marshal.node(n, deep=deep) for n in roots]}
+    from .stackops import MASK_PAINT_NOTE, any_may_hold_paint, mask_out, mask_paint
+
+    def masks(node: Any, d: dict[str, Any]) -> None:
+        """Each layer's mask: background, enabled, and whether it may hold paint."""
+        if d.get("has_mask"):
+            d["mask"] = {**(mask_out(node) or {}), **(mask_paint(node) or {})}
+        if isinstance(node, layerstack.GroupLayerNode):
+            for child, cd in zip(_try(node.sub_layers) or [], d.get("sub_layers") or []):
+                masks(child, cd)
+
+    layers = []
+    for n in roots:
+        d = marshal.node(n, deep=deep)
+        masks(n, d)
+        layers.append(d)
+    out: dict[str, Any] = {"layers": layers}
+    if any_may_hold_paint(layers):
+        out["mask_note"] = MASK_PAINT_NOTE
+    return out
 
 
 @op("layers.get")
