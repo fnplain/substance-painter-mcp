@@ -1366,9 +1366,11 @@ def export_layer(params: dict[str, Any]) -> dict[str, Any]:
     encode what it carries (Height writes 0 as 0.5), so the same path is also exported fed a
     uniform black and a uniform white mask (``calibration``: 16-bit PNGs in a temp folder the
     server reads, decodes the mask with and deletes). ``part``
-    "content": every other layer is hidden and a fill under the layer is set to black, then
+    "content": every other layer is hidden and a fill under the layer (under its top-level
+    group, so parent masks and opacity hide the layer, not the fill) is set to black, then
     white, for ``channels`` (default the layer's active channels); both renders are written as
-    8-bit PNG (the server mattes them). Alpha in every file marks the UV islands (transparent
+    8-bit PNG (the server mattes them), plus small renders of the fill alone (``ref_black`` /
+    ``ref_white``) that show how each channel writes 0 and 1. Alpha in every file marks the UV islands (transparent
     padding, no dilation). Every temporary edit is undone afterwards, and ``restored`` says
     whether the stacks match the start; the undone edits stay on Painter's redo side until the
     next edit (history.redo stops before them, Painter's own Redo does not), and a note says
@@ -1480,9 +1482,29 @@ def export_layer(params: dict[str, Any]) -> dict[str, Any]:
         render_dir = os.path.join(tempfile.gettempdir(), "substance_painter_mcp_layers",
                                   f"{base}_{uuid.uuid4().hex[:8]}")
         renders: dict[str, Any] = {}
+        # The matte goes under the layer's top-level ancestor, outside every group: inside a
+        # group, the group's mask and opacity would hide the matte too, and where they hide,
+        # both renders show the same empty stack, which mattes as an opaque layer of its
+        # colour. Out there, what the renders differ by is exactly what the layer adds.
+        outer = _path_to_root(node)[-1]
+
+        def render(shade: str, kind: str, size_: int | None) -> None:
+            files = [exportcfg.FileSpec(
+                f"{base}_{c['map']}_{kind}_{shade}",
+                [("RGB" if c["colour"] else "L", [("doc", c["map"])], None),
+                 ("A", [("default", "white")], None)],
+                {"fileFormat": "png", "bitDepth": "8"}, explicit=True) for c in chans]
+            got = _layer_export(ts, files, render_dir, size_, "png", "8")
+            renders[f"{kind}_{shade}"] = got["files"].get(ts) or []
+
+        def matte_to(value: float) -> None:
+            with scope.modification(TEMP_LABEL):
+                for ct in cts:
+                    bg.set_source(ct, stackops.make_color(value, srgb=False))
+
         with _temporary(stack, out) as tmp:
             with scope.modification(TEMP_LABEL):
-                bg = layerstack.insert_fill(layerstack.InsertPosition.below_node(node))
+                bg = layerstack.insert_fill(layerstack.InsertPosition.below_node(outer))
                 tmp.created.append(bg)
                 bg.set_name("mcp_matte")
                 bg.active_channels = set(cts)
@@ -1491,23 +1513,28 @@ def export_layer(params: dict[str, Any]) -> dict[str, Any]:
                     _try(lambda ct=ct: bg.set_blending_mode(layerstack.BlendingMode.Normal, ct))
                     _try(lambda ct=ct: bg.set_opacity(1.0, ct))
                 notes += _isolate(node, {bg.uid()}, tmp)
-            for shade in ("black", "white"):
-                if shade == "white":
-                    with scope.modification(TEMP_LABEL):
-                        for ct in cts:
-                            bg.set_source(ct, stackops.make_color(1.0, srgb=False))
-                files = [exportcfg.FileSpec(
-                    f"{base}_{c['map']}_on_{shade}",
-                    [("RGB" if c["colour"] else "L", [("doc", c["map"])], None),
-                     ("A", [("default", "white")], None)],
-                    {"fileFormat": "png", "bitDepth": "8"}, explicit=True) for c in chans]
-                got = _layer_export(ts, files, render_dir, size, "png", "8")
-                renders[shade] = got["files"].get(ts) or []
+            render("black", "on", size)
+            matte_to(1.0)
+            render("white", "on", size)
+            # references: the matte alone (the layer's branch hidden), white then black, so
+            # the server reads how each channel writes 0 and 1 (Height is signed: 0 is 0.5)
+            try:
+                with scope.modification(TEMP_LABEL):
+                    outer.set_visible(False)
+                    tmp.reverts.append(lambda: outer.set_visible(True))
+                render("white", "ref", REF_SIZE)
+                matte_to(0.0)
+                render("black", "ref", REF_SIZE)
+            except Exception as exc:  # noqa: BLE001 - the renders are there: report
+                out["calibration_error"] = str(exc) or type(exc).__name__
         for c in chans:
-            for shade in ("black", "white"):
-                stem = f"{base}_{c['map']}_on_{shade}"
-                c[shade] = sorted(p for p in renders.get(shade, [])
-                                  if os.path.basename(p).startswith(stem))
+            for kind, shade, key in (("on", "black", "black"), ("on", "white", "white"),
+                                     ("ref", "black", "ref_black"), ("ref", "white", "ref_white")):
+                stem = f"{base}_{c['map']}_{kind}_{shade}"
+                found = sorted(p for p in renders.get(f"{kind}_{shade}", [])
+                               if os.path.basename(p).startswith(stem))
+                if found or kind == "on":
+                    c[key] = found
         out.update({"channels": chans, "render_dir": render_dir, "file_stem": base})
     if not out["restore"]["restored"]:
         out.setdefault("warnings", []).append(

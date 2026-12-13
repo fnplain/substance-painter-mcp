@@ -286,10 +286,44 @@ def read_colour(path: str) -> tuple[np.ndarray, np.ndarray | None]:
         return np.asarray(im.convert("RGB"), dtype=np.float64) / 255.0, alpha
 
 
+def channel_levels(black: list[str], white: list[str], srgb: bool) -> dict[str, Any]:
+    """How a channel writes 0 and 1, from renders of the matte alone (export.layer part
+    "content", ``ref_black`` / ``ref_white``): linear values per component (after sRGB decoding
+    for a colour channel). {"black", "white" (lists), "identity", "ok"} or {"ok": False,
+    "problem"}."""
+    levels = []
+    for files in (black, white):
+        vals = []
+        for p in files:
+            v, a = read_colour(p)
+            inside = (a > ISLAND) if a is not None else np.ones(v.shape[:2], bool)
+            vals.append(v[inside] if inside.any() else v.reshape(-1, *v.shape[2:]))
+        if not vals:
+            return {"ok": False, "problem": "the reference renders are missing"}
+        v = np.concatenate(vals)
+        v = v.reshape(len(v), -1)
+        spread = float((np.percentile(v, 99, axis=0) - np.percentile(v, 1, axis=0)).max())
+        if spread > REF_SPREAD:
+            return {"ok": False, "problem": f"the matte alone was not written uniformly (spread "
+                                            f"{spread:.4f}): something else shows in the channel"}
+        med = np.median(v, axis=0)
+        levels.append(srgb_to_linear(med) if srgb else med)
+    b, w = levels
+    out = {"black": [round(float(x), 4) for x in b], "white": [round(float(x), 4) for x in w]}
+    if float((w - b).min()) < REF_MIN_RANGE:
+        return {**out, "ok": False, "problem": "black and white mattes were written alike: the "
+                                               "channel does not show the matte"}
+    out["identity"] = bool(np.abs(b).max() <= 0.5 / 255 and np.abs(w - 1).max() <= 0.5 / 255)
+    out["ok"] = True
+    return out
+
+
 def content_report(channels: list[dict[str, Any]], out_dir: str, stem: str) -> dict[str, Any]:
     """Matte each channel's black / white renders (export.layer part="content") into PNGs with
-    straight alpha in ``out_dir``: RGBA for colour channels, grey + alpha otherwise.
-    Returns {"files": [...], "channels": {name: stats}}."""
+    straight alpha in ``out_dir``: RGBA for colour channels, grey + alpha otherwise. The renders
+    are first mapped through the channel's measured levels (``ref_black`` / ``ref_white``, the
+    matte alone), so a channel that writes 0 and 1 as other values (Height: 0 as 0.5) mattes
+    right. Returns {"files": [...], "channels": {name: stats}}."""
     from PIL import Image
 
     os.makedirs(out_dir, exist_ok=True)
@@ -299,11 +333,29 @@ def content_report(channels: list[dict[str, Any]], out_dir: str, stem: str) -> d
         if not blacks or len(blacks) != len(whites):
             stats[c["channel"]] = {"error": "the renders over black and white are missing"}
             continue
+        srgb = c.get("encoding") == "srgb"
+        if c.get("ref_black") and c.get("ref_white"):
+            try:
+                cal = channel_levels(c["ref_black"], c["ref_white"], srgb)
+            except Exception as exc:  # noqa: BLE001 - unreadable references: uncalibrated
+                cal = {"ok": False, "problem": f"could not read the reference renders: {exc}"}
+        else:
+            cal = {"ok": False, "problem": "no reference renders (they failed, or an older "
+                                           "plugin): the written values are taken as 0..1"}
         alphas, isles = [], []
         for pb, pw in zip(blacks, whites, strict=True):
             b, ab = read_colour(pb)
             w, _ = read_colour(pw)
-            alpha, colour = matte(b, w, c.get("encoding") == "srgb")
+            if srgb:
+                b, w = srgb_to_linear(b), srgb_to_linear(w)
+            if cal["ok"] and not cal["identity"]:
+                lo, hi = np.asarray(cal["black"]), np.asarray(cal["white"])
+                if b.ndim == 2:
+                    lo, hi = lo.mean(), hi.mean()
+                b, w = (np.clip((x - lo) / (hi - lo), 0.0, 1.0) for x in (b, w))
+            alpha, colour = matte(b, w, False)
+            if srgb:
+                colour = linear_to_srgb(colour)
             inside = ab > ISLAND if ab is not None else np.ones(alpha.shape, bool)
             alpha = np.where(inside, alpha, 0.0)
             a8 = np.round(alpha * 255).astype(np.uint8)
@@ -320,8 +372,16 @@ def content_report(channels: list[dict[str, Any]], out_dir: str, stem: str) -> d
             alphas.append(alpha[inside])
             isles.append(inside)
         a = np.concatenate(alphas) if alphas else np.zeros(0)
-        stats[c["channel"]] = ({"coverage": round(float(a.mean()), 4),
-                                "covered_fraction": round(float((a > 0.5).mean()), 4),
-                                "alpha_min": round(float(a.min()), 4),
-                                "alpha_max": round(float(a.max()), 4)} if a.size else {"texels": 0})
+        st: dict[str, Any] = ({"coverage": round(float(a.mean()), 4),
+                               "covered_fraction": round(float((a > 0.5).mean()), 4),
+                               "alpha_min": round(float(a.min()), 4),
+                               "alpha_max": round(float(a.max()), 4)} if a.size else {"texels": 0})
+        st["calibrated"] = bool(cal["ok"])
+        if cal["ok"]:
+            lo, hi = cal["black"], cal["white"]
+            st["encoding"] = {"black": round(sum(lo) / len(lo), 4),
+                              "white": round(sum(hi) / len(hi), 4), "identity": cal["identity"]}
+        else:
+            st["warning"] = f"not calibrated: {cal['problem']}"
+        stats[c["channel"]] = st
     return {"files": files, "channels": stats}

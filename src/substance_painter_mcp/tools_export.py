@@ -319,6 +319,10 @@ def export_layer(call, uid: int, part: str = "mask", channels: list[str] | None 
             shutil.rmtree(render_dir, ignore_errors=True)
     got["files"] = report["files"]
     got["stats"] = report["channels"]
+    if got.get("calibration_error"):
+        got.setdefault("warnings", []).append(
+            f"the reference renders failed ({got.pop('calibration_error')}): each channel's "
+            "written values were taken as 0..1")
     got["channels"] = [{k: c[k] for k in ("channel", "encoding") if k in c}
                        for c in got.get("channels") or []]
     got.pop("file_stem", None)
@@ -342,8 +346,11 @@ def painter_export_layer(uid: int, part: str = "mask", channels_json: str | list
     part "content": the layer's channels (channels_json, default its active channels) as
       8-bit PNGs with straight alpha (RGBA for colour channels, sRGB; grey + alpha
       otherwise), rendered over black and over white with every other layer hidden and
-      matted in linear space. stats per channel: coverage (mean alpha), alpha min / max.
-      Parent groups' masks and opacity still apply (noted).
+      matted in linear space. stats per channel: coverage (mean alpha: what the layer
+      changes in the result, so an empty layer reads 0), alpha min / max, calibrated (each
+      channel's written levels for 0 and 1 were measured from renders of the matte alone, so
+      a signed channel such as Height mattes right). Parent groups' masks and opacity scale
+      the layer's alpha (noted).
 
     The probes (an anchor point, fill layers, hidden layers) are temporary: they are undone
     afterwards and restore.restored confirms the stacks match the start. Painter still
