@@ -301,3 +301,28 @@ def test_resend_skips_unchanged_masks(tmp_path):
     a, b = res["layers"]
     assert "unchanged" not in a
     assert b["unchanged"] == ["M"] and b["fill_changed"] is True
+
+
+def test_fill_only_resend_says_the_fill_was_updated(tmp_path):
+    """A re-send that changed only the fill reported "cached": true (and the plugin "kept"),
+    which read as "nothing changed" although Painter's fill was updated."""
+    from substance_painter_mcp.surface.service import layer_report
+
+    s = _session(tmp_path)
+    doc = {"layers": [{"name": "a", "fill": {"basecolor": "#808080"}, "mask": {"parts": ["Left"]}},
+                      {"name": "b", "fill": {"basecolor": "#ff0000"}, "mask": {"parts": ["Right"]}},
+                      {"name": "c", "fill": {"basecolor": "#0000ff"}, "mask": {"parts": ["Left"]}}]}
+    res = s.plan_apply(s.compile(doc, str(tmp_path / "o1")))
+    assert [layer_report(L, True)["painter"] for L in res["layers"]] == ["installed"] * 3
+    assert {layer_report(L, True)["mask"] for L in res["layers"]} == {"compiled"}
+    s.remember({"layers": [{"name": L["name"], "texture_sets": {"M": 10 + i}}
+                           for i, L in enumerate(res["layers"])]}, res)
+    doc["layers"][1]["fill"]["basecolor"] = "#00ff00"                   # b: colour only
+    doc["layers"][2]["mask"] = {"not_parts": ["Left"]}                 # c: mask only
+    res = s.plan_apply(s.compile(doc, str(tmp_path / "o2")))
+    a, b, c = (layer_report(L, True) for L in res["layers"])
+    assert a["mask"].startswith("reused") and a["painter"].startswith("unchanged")
+    assert b["mask"].startswith("reused") and b["painter"] == "fill updated, mask image unchanged (not re-imported)"
+    assert c["mask"] == "compiled" and c["painter"] == "mask image replaced"
+    assert "painter" not in layer_report(res["layers"][0], False)
+    assert "cached" not in a

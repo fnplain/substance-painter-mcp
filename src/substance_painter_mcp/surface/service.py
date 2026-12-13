@@ -634,14 +634,24 @@ class Session:
             uids = L.get("layer_uids") or {}
             fill = json.dumps(L.get("fill"), sort_keys=True)
             same, fill_changed = [], False
+            update = {}
             for ts_name, png in (L.get("masks") or {}).items():
                 prev = installed.get((L["name"], ts_name))
-                if prev and ts_name in uids and prev[0] == self._digest(png):
+                known = prev is not None and ts_name in uids
+                new_fill = known and prev[1] != fill
+                if known and prev[0] == self._digest(png):
                     same.append(ts_name)
-                    fill_changed |= prev[1] != fill
+                    fill_changed |= new_fill
+                    update[ts_name] = ("fill updated, mask image unchanged (not re-imported)" if new_fill
+                                       else "unchanged (same mask image and fill)")
+                elif known:
+                    update[ts_name] = "mask image replaced" + (", fill updated" if new_fill else "")
+                else:
+                    update[ts_name] = "installed"
             if same:
                 L["unchanged"] = same
                 L["fill_changed"] = fill_changed
+            L["update"] = update
         return res
 
     def remember(self, applied: dict, res: dict | None = None):
@@ -656,6 +666,24 @@ class Session:
 
 
 SESSION = Session()
+
+
+def layer_report(L: dict, applied: bool) -> dict:
+    """What happened to one document layer, in words that keep the two caches apart: "mask"
+    says whether the mask was compiled or reused from the compile cache; "painter" (after an
+    install) says what changed in Painter, per texture set when they differ. A re-send that
+    changes only the fill reuses the mask and updates the fill: it is not "nothing changed"."""
+    out = {"name": L["name"], "coverage": L["coverage"],
+           "mask": "reused (same mask as before, not recompiled)" if L.get("cached") else "compiled"}
+    if applied:
+        upd = L.get("update") or {}
+        if not upd:
+            out["painter"] = "nothing installed (the mask covers nothing)"
+        elif len(set(upd.values())) == 1:
+            out["painter"] = next(iter(upd.values()))
+        else:
+            out["painter"] = dict(upd)
+    return out
 
 
 def _leaves(expr, ops):

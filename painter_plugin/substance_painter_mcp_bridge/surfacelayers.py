@@ -34,8 +34,9 @@ def apply(params: dict[str, Any]) -> dict[str, Any]:
                     # the mask image did not change: no re-import (each import stays in the .spp)
                     if layer.get("fill_changed") and layer.get("fill"):
                         panels._apply_fill(node, layer.get("fill"))
+                        entry.setdefault("fill_updated", []).append(ts_name)
                     entry["texture_sets"][ts_name] = node.uid()
-                    entry.setdefault("kept", []).append(ts_name)
+                    entry.setdefault("mask_image_kept", []).append(ts_name)
                     continue
                 tile = _udim_key(ts_name)
                 if tile is None:

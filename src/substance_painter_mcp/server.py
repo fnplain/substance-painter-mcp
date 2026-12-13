@@ -1950,8 +1950,9 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
     document: {"layers": [{"name", "fill": {"basecolor": "#rrggbb", "roughness": 0.5,
     "metallic": 0, "height": ..}, "opacity": 1, "texture_sets": [optional filter],
     "mask": <expression>}, ...]}, bottom layer first. Re-sending a layer with the
-    same name updates it in place; the document is kept in the project (painter_surface_document
-    reads it back after a restart). Optional document keys: "mask_bits": 8|16|"auto"
+    same name updates it in place (each result layer says whether its "mask" was compiled or
+    reused, and what changed in "painter"); the document is kept in the project
+    (painter_surface_document reads it back after a restart). Optional document keys: "mask_bits": 8|16|"auto"
     (soft masks are 16-bit by default), "expect_symmetry": true.
 
     Every call also self-checks each layer: every term that covers nothing (named, with
@@ -2010,9 +2011,10 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
         checks = check(S, res, symmetric=bool(doc.get("expect_symmetry", False)))
     except Exception as exc:  # noqa: BLE001
         return [json.dumps({"error": str(exc)})]
+    from .surface.service import layer_report
+
     summary: dict[str, Any] = {"compile_seconds": res["seconds"],
-                               "layers": [{"name": L["name"], "coverage": L["coverage"],
-                                           "cached": L.get("cached", False)} for L in res["layers"]],
+                               "layers": [layer_report(L, False) for L in res["layers"]],
                                "self_check": checks}
     if res.get("adjusted"):
         summary["adjusted"] = res["adjusted"]
@@ -2022,6 +2024,7 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
         if applied is None:
             summary["apply_error"] = json.loads(err)
         else:
+            summary["layers"] = [layer_report(L, True) for L in res["layers"]]
             S.remember(applied, res)
             summary["painter"] = applied
             summary["kept_in_project"] = _save_surface_document(
