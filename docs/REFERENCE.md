@@ -125,9 +125,13 @@ Path tool takes about 40 s per metre. Native strokes stay the right tool for
 hand-painted, pressure-driven work; masks of line work should use
 `painter_line_mask`.
 
-Note: Painter's `Camera.orthographic_height` is in units of the scene's
-bounding radius, not world units. `painter_get_camera` reports `world_height`
-and `painter_set_camera` accepts it.
+Note: world units are Painter's scene units, the units the mesh was imported in:
+centimetres for an FBX mesh, so 100 x Blender's metres (a 2 m part spans 200). This
+holds for line widths and spacing, camera positions, and the `center` / `world_height`
+of `painter_capture_views` and `painter_set_camera`. `painter_get_camera` reports the
+mesh's bounding box (`mesh.bbox_min` / `bbox_max`) in the same units. Painter's
+`Camera.orthographic_height` is in units of the scene's bounding radius, not world
+units; `painter_get_camera` reports `world_height` and `painter_set_camera` accepts it.
 
 ## Finding materials: your library, free CC0 libraries, Adobe's store (private fork addition)
 
@@ -350,13 +354,21 @@ localhost: whoever reaches it can drive Painter.
   `async_utils`, `baking`, `colormanagement`, `display`, `event`, `export`, `layerstack`,
   `logging`, `project`, `properties`, `resource`, `source`, `textureset`) and import
   `math`, `cmath`, `json`, `re`, `colorsys`, `itertools`, `functools`, `collections`,
-  `statistics`, `random`, `datetime`, `fractions` and `decimal`. Not allowed: any other
-  import, `open` and other file access, `eval` / `exec`, `type`, `getattr`, classes,
-  generators, `async`, `match`, names or attributes starting with `_`, `str.format` (use
-  f-strings), `substance_painter.js` and `substance_painter.ui`, and Painter calls that open,
+  `statistics`, `random`, `datetime`, `fractions`, `decimal` and `dataclasses` (only
+  `replace` and `is_dataclass`). Not allowed: any other import, `open` and other file
+  access, `eval` / `exec`, `type` (use `isinstance`, or `type_name(obj)` for the class name
+  as a string), `setattr`, classes, generators, `async`, `match`, names or attributes
+  starting with `_`, `str.format` (use f-strings), `substance_painter.js` and
+  `substance_painter.ui`, and Painter calls that open,
   write or import a file chosen by the caller (`project.open` / `save_as` / `close`,
   `export.export_project_textures` / `export_mesh`, `resource.import_*`, shelves, smart
-  material export). Those have tools that check the path. Assign to `result` to return a
+  material export). Those have tools that check the path. `getattr` allows the same names
+  as `obj.name`. Attribute stores may set properties an object's class defines and the
+  declared fields of Painter's parameter dataclasses (projection, symmetry, effect and
+  geometry-mask parameters), to plain data only: numbers, strings, `None`, Painter enums and
+  parameter objects, or lists and tuples of those. Edit projection parameters with
+  `pr = node.get_projection_parameters()`, `pr.uv_transformation.scale = [2.0, 2.0]`, then
+  `node.set_projection_parameters(pr)`. Assign to `result` to return a
   value; `print` output comes back as `output`. A run stops after `timeout` seconds
   (default 30, at most 120).
 * `full`: any Python, as before.
@@ -462,7 +474,7 @@ build does not have (Painter 12.2.0)"), instead of a bare Python error.
 | `painter_export` | Export every texture set with a profile (metal-rough, spec-gloss, engines), any Painter preset or your own maps; size, format, bit depth, padding, dilation, UDIM tiles; files checked |
 | `painter_export_presets` | List and show export presets; save your own as a Painter `.spexp` on the shelf, verified with Painter's reader |
 | `painter_export_mesh` | Mesh export to FBX, OBJ, glTF / GLB (textures wired in), USD, DAE or PLY |
-| `painter_batch` | Several ops in one round trip, one undo step, one texture recompute; all or nothing, with a dry run that reports what would change |
+| `painter_batch` | Several ops in one round trip, one undo step, one texture recompute; all or nothing, with a dry run that reports what would change. A param string `"$<i>.<path>"` is replaced by part of call `i`'s result: `"$0.uid"`, or deeper with list indexes, `"$0.inserted.0.uid"` |
 | `painter_bake_preflight` | Catch bake settings and UV problems that waste a bake |
 | `painter_texture_sets` / `painter_set_channel` / `painter_set_resolution` | Inspect texture sets; add, change or remove a channel and set the resolution on one set, several or all (`"*"`), resolution also by scale; a dry run names the layers a channel removal would empty |
 | `painter_channels` | Which channels layers use and which none does (with their memory); hide, show or solo channels of layers (the blending they had is remembered); switch the viewport to one channel or one baked map and back to the material |

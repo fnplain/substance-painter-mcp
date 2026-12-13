@@ -18,12 +18,15 @@ class OpError(Exception):
     """Raised by an op to report a caller-facing failure.
 
     Distinguished from unexpected exceptions so the client can tell "you asked
-    for something impossible" apart from "the bridge broke".
+    for something impossible" apart from "the bridge broke": the bridge does not
+    log an OpError as a failure. ``traceback`` is sent to the client when set
+    (an error raised by the caller's own python.exec code).
     """
 
-    def __init__(self, message: str, kind: str = "op_error"):
+    def __init__(self, message: str, kind: str = "op_error", traceback: str = ""):
         super().__init__(message)
         self.kind = kind
+        self.traceback = traceback
 
 
 def op(name: str) -> Callable[[Op], Op]:

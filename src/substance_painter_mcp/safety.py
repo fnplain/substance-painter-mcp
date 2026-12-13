@@ -197,9 +197,19 @@ EXEC_DOCS = {
     project, layerstack, textureset, resource, baking, export, display, source, event,
     application, colormanagement, logging. Allowed imports: those, plus math, cmath, json, re,
     colorsys, itertools, functools, collections, statistics, random, datetime, fractions,
-    decimal. Not allowed: other imports, files, processes, Qt, JavaScript, classes,
-    generators, names or attributes starting with "_", str.format (use f-strings), and Painter
-    calls that take a file path (use the tools for those: they check the path).
+    decimal, and dataclasses (replace and is_dataclass only). Not allowed: other imports,
+    files, processes, Qt, JavaScript, classes, generators, names or attributes starting with
+    "_", str.format (use f-strings), type() (use isinstance() or type_name(obj), which gives
+    the class name as a string), and Painter calls that take a file path (use the tools for
+    those: they check the path). getattr(obj, "name"[, default]) works for the same names
+    obj.name allows.
+
+    You can set an object's properties, and the fields of Painter's parameter objects (such
+    as projection parameters) to numbers, strings, enums, lists or other parameter objects:
+        pr = node.get_projection_parameters()
+        pr.uv_transformation.scale = [2.0, 2.0]
+        node.set_projection_parameters(pr)
+    You cannot add attributes, replace methods, or change classes and modules.
 
     Args:
         code: the Python to run.

@@ -96,6 +96,17 @@ def test_batch_references():
         X.substitute("$3.uid", res)
     with pytest.raises(ValueError, match="no 'nope'"):
         X.substitute("$0.nope", res)
+    # nested paths: list indexes and keys mix; out of range, or a key into a scalar, fails
+    res = [{"inserted": [{"uid": 3, "tags": ["a", "b"]}], "0": "key"}]
+    assert X.substitute(["$0.inserted.0.uid", "$0.inserted.0.tags.1", "$0.0"], res) == [
+        3, "b", "key"]
+    for bad, part in (("$0.inserted.1.uid", "1"), ("$0.inserted.0.uid.x", "x"),
+                      ("$0.inserted.x", "x")):
+        with pytest.raises(ValueError, match=f"no '{part}'"):
+            X.substitute(bad, res)
+    # not references: kept as text
+    assert X.substitute(["$0.inserted.-1.uid", "$0.in-serted", " $0.uid"], res) == [
+        "$0.inserted.-1.uid", "$0.in-serted", " $0.uid"]
 
 
 def test_scope_is_reentrant_and_optional(monkeypatch):

@@ -75,7 +75,7 @@ def _piece_ratio(idx: MeshIndex, piece: list[dict]) -> float:
 def lines_from_chains(idx: MeshIndex, chains, width: float = 0.0, side: str = "both",
                       value: float = 1.0, max_uv_jump: float = 0.05,
                       width_px: float | None = None) -> list[dict]:
-    """Chains -> line items. ``width`` is in world units (mesh units);
+    """Chains -> line items. ``width`` is in world units (Painter's scene units: cm for FBX);
     ``width_px`` instead gives a constant width in texels."""
     if isinstance(chains, dict):
         chains = [chains]

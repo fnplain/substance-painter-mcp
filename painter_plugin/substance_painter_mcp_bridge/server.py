@@ -55,8 +55,26 @@ def _log(message: str) -> None:
     splog.info(f"[{_LOG_CHANNEL}] {message}")
 
 
+def _log_warning(message: str) -> None:
+    splog.warning(f"[{_LOG_CHANNEL}] {message}")
+
+
 def _log_error(message: str) -> None:
     splog.error(f"[{_LOG_CHANNEL}] {message}")
+
+
+#: OpError kinds that refuse a request on safety grounds. They get one info line in Painter's
+#: log (no traceback), so the person at Painter can see what was refused. Every other OpError
+#: (bad parameters, unknown names, the caller's own python.exec code failing, Painter
+#: reporting that it could not do something) is the caller's to handle and is not logged.
+#: Only exceptions that are not OpErrors (a bug in an op) are logged as errors, with the
+#: traceback.
+REFUSAL_KINDS = frozenset({"sandbox_refused", "path_denied", "exec_disabled", "bad_policy"})
+
+
+def _first_line(text: str, limit: int = 300) -> str:
+    line = text.strip().splitlines()[0] if text.strip() else ""
+    return line if len(line) <= limit else line[:limit] + "..."
 
 
 class BridgeServer(QtCore.QObject):
@@ -119,7 +137,7 @@ class BridgeServer(QtCore.QObject):
             newline = buffer.find(b"\n")
             if newline == -1:
                 if len(buffer) > MAX_LINE_BYTES:
-                    _log_error("request exceeded max line size; dropping client")
+                    _log_warning("request exceeded max line size; dropping client")
                     socket.disconnectFromHost()
                 break
             line = bytes(buffer[:newline])
@@ -131,7 +149,7 @@ class BridgeServer(QtCore.QObject):
             except FramingError as exc:
                 # Not one of our clients (likely an HTTP request from a web page): answer,
                 # then drop it before any later line, such as a request body, is read.
-                _log_error(f"dropping client: {exc}")
+                _log_warning(f"dropping client: {exc}")
                 self._send(socket, {"id": None, "ok": False,
                                     "error": {"kind": "bad_request", "message": str(exc)}})
                 buffer.clear()
@@ -158,14 +176,12 @@ class BridgeServer(QtCore.QObject):
             self._send(socket, {"id": request_id, "ok": True, "result": result})
 
         except OpError as exc:
-            self._send(
-                socket,
-                {
-                    "id": request_id,
-                    "ok": False,
-                    "error": {"kind": exc.kind, "message": str(exc)},
-                },
-            )
+            error: dict[str, Any] = {"kind": exc.kind, "message": str(exc)}
+            if getattr(exc, "traceback", ""):
+                error["traceback"] = exc.traceback
+            if exc.kind in REFUSAL_KINDS:
+                _log(f"refused {request.get('op')!r} ({exc.kind}): {_first_line(str(exc))}")
+            self._send(socket, {"id": request_id, "ok": False, "error": error})
         except Exception as exc:  # noqa: BLE001 - a bad op must not kill the bridge
             detail = traceback.format_exc()
             _log_error(f"op failed: {detail}")

@@ -659,6 +659,7 @@ def test_a_withheld_painter_call_is_reported_as_a_sandbox_refusal(bridge):
             "result = [hasattr(project, 'save_as'), 'restricted' in caught]"))
         assert out["result"] == [False, True]
         # a name that does not exist is a plain error from the code, not a refusal
-        with pytest.raises(AttributeError):
+        with pytest.raises(bridge.registry.OpError) as info:
             bridge.call("python.exec", code="from substance_painter import project\n"
                                              "project.no_such_function()")
+        assert info.value.kind == "AttributeError" and "Traceback" in info.value.traceback

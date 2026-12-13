@@ -603,7 +603,11 @@ def verify_files(paths: list[str], expected: list[dict]) -> list[dict]:
 # ---------------------------------------------------------------------------------------------
 def substitute(value: Any, results: list) -> Any:
     """Batch references: a string "$<i>.<path>" is replaced by a field of an earlier result
-    ("$0.uid", "$2.layers.0.uid"); "$<i>" alone by the whole result."""
+    ("$0.uid", "$2.layers.0.uid"); "$<i>" alone by the whole result.
+
+    Only a whole string is a reference, and path parts are letters, digits and "_": a part
+    indexes a list as a number (no negative indexes), anything else is a key. A call that
+    has not run, or a missing key or index, raises ValueError. The value keeps its type."""
     if isinstance(value, dict):
         return {k: substitute(v, results) for k, v in value.items()}
     if isinstance(value, list):
