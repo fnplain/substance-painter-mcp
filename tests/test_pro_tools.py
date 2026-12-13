@@ -363,6 +363,64 @@ def test_compact_capture_is_smaller_and_applies_the_same(P):
         P.call("stack.apply", recipe=compact["recipe"])
 
 
+def _realistic_stack(P):
+    """What a textured asset looks like: three smart materials (groups of triplanar / planar /
+    UV fills, masks with generators and fill effects, paint layers) and a hand-built look."""
+    import sys
+
+    rs = sys.modules["substance_painter.resource"]
+    F.STATE["shelf"].append(rs.Resource(rs.ResourceID("user", "Gun Metal"), rs.Usage.SMART_MATERIAL))
+    for _ in range(3):
+        P.call("layers.insert_smart_material", material_name="Gun Metal")
+    _big_look(P)
+
+
+def _count(nodes):
+    return sum(1 + _count(n.get("layers", []) + n.get("content", []) + n.get("mask_effects", []))
+               for n in nodes)
+
+
+def test_summary_capture_is_genuinely_compact(P):
+    """Seen on Painter 12.2: detail=summary still returned ~30 KB, every projection block and
+    channel list of every layer. A summary keeps uids, names, kinds, sources, masks and
+    warnings (each once), and stays within a small budget per node."""
+    _realistic_stack(P)
+    full = P.call("stack.capture", texture_set="Body")
+    summary = P.call("stack.capture", texture_set="Body", detail="summary")
+    full_text = json.dumps(full, separators=(",", ":"))
+    text = json.dumps(summary, separators=(",", ":"))
+    nodes = _count(summary["recipe"])
+    assert nodes == _count(full["recipe"]) > 40
+    assert len(text) < 0.5 * len(full_text), (len(text), len(full_text))   # was 96 %
+    assert len(json.dumps(summary["recipe"], separators=(",", ":"))) < 110 * nodes
+    assert len(summary["warnings"]) == len(set(full["warnings"])) < len(full["warnings"])
+    assert any(w.endswith("(3 times)") for w in summary["warnings"])
+
+    def walk(ns):
+        for n in ns:
+            yield n
+            yield from walk(n.get("layers", []) + n.get("content", []) + n.get("mask_effects", []))
+
+    every = list(walk(summary["recipe"]))
+    assert all(isinstance(n["uid"], int) and n["kind"] and "name" in n for n in every)
+    assert not any("active_channels" in n or isinstance(n.get("projection"), dict) for n in every)
+    look = next(n for n in summary["recipe"] if n["name"] == "Painted metal")
+    by_name = {n["name"]: n for n in walk([look])}
+    assert by_name["Base"]["sources"] == {"BaseColor": "#5a6a50", "SpecularRoughness": 0.45}
+    assert by_name["Base"]["projection"] == "Triplanar" and by_name["Wear"]["material"] == "Iron Raw"
+    assert by_name["Dirt"]["sources"]["Height"] == "anchor:WearMask"
+    assert by_name["Grunge 3"]["sources"]["Height"] == "Grunge Map 003"
+    assert look["geometry_mask"] == {"exclude_meshes": ["Canopy"]}
+    gen = by_name["Wear"]["mask_effects"][1]
+    assert (gen["kind"], gen["resource"], gen["parameters"]) == ("generator", "Metal Edge Wear",
+                                                                  "omitted (3)")
+    assert P.node(gen["uid"]).get_name() == gen["name"]          # the uids are real
+    # a summary is never applied, even as a bare list with no parameters in it
+    for recipe in (summary, summary["recipe"], [{k: v for k, v in by_name["Base"].items()}]):
+        with pytest.raises(P.OpError, match="summary capture"):
+            P.call("stack.apply", recipe=recipe)
+
+
 def test_summary_capture_reads_small_and_cannot_be_applied(P):
     g = _big_look(P)
     summary = P.call("stack.capture", uids=[g], detail="summary")

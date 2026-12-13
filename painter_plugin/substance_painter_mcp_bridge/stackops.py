@@ -1861,10 +1861,14 @@ def mask_paint(node: Any) -> dict[str, Any] | None:
     return {"may_hold_paint": False, "paint_hint": "its effects make it"}
 
 
-def capture(node: Any, warnings: list[str]) -> dict[str, Any]:
+def capture(node: Any, warnings: list[str], uids: bool = False) -> dict[str, Any]:
+    """A node as a recipe entry (children included). ``uids``: also record each node's uid
+    (summary captures; stack.apply refuses entries that carry one)."""
     t = _cname(_try(node.get_type))
     kind = _LAYER_KINDS.get(t) or _EFFECT_KINDS.get(t) or t
     r: dict[str, Any] = {"kind": kind, "name": _try(node.get_name)}
+    if uids:
+        r = {"uid": node.uid(), **r}
     if not _try(node.is_visible):
         r["visible"] = False
     b = _blend_out(node)
@@ -1908,7 +1912,7 @@ def capture(node: Any, warnings: list[str]) -> dict[str, Any]:
         if gm:
             r["geometry_mask"] = gm
     for where, key in (("layer", "layers"), ("content", "content"), ("mask", "mask_effects")):
-        items = [capture(c, warnings) for w, c in kids if w == where]
+        items = [capture(c, warnings, uids) for w, c in kids if w == where]
         if items:
             r[key] = items
     return r
@@ -2023,23 +2027,66 @@ def expand_recipe(
     return recipe
 
 
-def summary_recipe(recipe: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Structure only: kinds, names, resources, blending, masks and children. Parameters are
-    replaced by their count; stack.apply refuses it (it would lose them)."""
-    def walk(nd: Any) -> Any:
-        if isinstance(nd, dict):
-            out = {}
-            for k, v in nd.items():
-                if k == "parameters" and isinstance(v, dict):
-                    out["parameters"] = f"omitted ({len(v)})"
-                else:
-                    out[k] = walk(v)
-            return out
-        if isinstance(nd, list):
-            return [walk(v) for v in nd]
-        return nd
+def _short_source(v: Any) -> Any:
+    """A channel source in a few characters: a colour or number as is (float32-short), a
+    resource by its name, an anchor as "anchor:<name>"."""
+    if isinstance(v, dict):
+        if "anchor" in v:
+            return f"anchor:{v['anchor']}"
+        res = v.get("resource")
+        if isinstance(res, str):
+            return res.rsplit("/", 1)[-1].split("?")[0] or res
+        return "?"
+    if isinstance(v, str) and v.startswith("resource://"):
+        return v.rsplit("/", 1)[-1].split("?")[0] or v
+    return _shorten(v)
 
-    return walk(json_copy(recipe))
+
+#: what a summary keeps of a recipe entry as is; everything else is dropped or shortened
+_SUMMARY_KEEP = ("uid", "kind", "name", "visible", "opacity", "blending_mode", "mask",
+                 "mask_enabled", "geometry_mask", "channel", "instance_of")
+
+
+def summary_recipe(recipe: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Structure only, compact: per node its uid, kind, name, non-default visibility /
+    opacity / blending, sources (colours and numbers as is, resources by name, anchors),
+    projection mode when not plain UV, masks and children. Parameters are replaced by their
+    count; projection parameters and active channels are left out. stack.apply refuses it."""
+    def walk(nd: dict[str, Any]) -> dict[str, Any]:
+        out = {k: _shorten(nd[k]) for k in _SUMMARY_KEEP if k in nd}
+        if "value" in nd:
+            out["source"] = _short_source(nd["value"])
+        if "material" in nd:
+            out["material"] = _short_source(nd["material"])
+        if isinstance(nd.get("channels"), dict) and nd["channels"]:
+            srcs = {k: _short_source(v) for k, v in nd["channels"].items()}
+            same = {repr(v) for v in srcs.values()}
+            # five channels of one value read as one ("all")
+            out["sources"] = {"all": next(iter(srcs.values()))} if len(same) == 1 and len(srcs) > 1 \
+                else srcs
+        if "resource" in nd:
+            out["resource"] = _short_source({"resource": nd["resource"]})
+        if isinstance(nd.get("parameters"), dict):
+            out["parameters"] = f"omitted ({len(nd['parameters'])})"
+        proj = nd.get("projection")
+        if isinstance(proj, dict) and proj.get("mode"):
+            out["projection"] = proj["mode"]
+        if nd.get("symmetry"):
+            out["symmetry"] = True
+        for key in ("layers", "content", "mask_effects"):
+            if nd.get(key):
+                out[key] = [walk(c) for c in nd[key]]
+        return out
+
+    return [walk(nd) for nd in recipe]
+
+
+def summary_warnings(warnings: list[str]) -> list[str]:
+    """Each distinct warning once, in order, with how often it came up."""
+    seen: dict[str, int] = {}
+    for w in warnings:
+        seen[w] = seen.get(w, 0) + 1
+    return [w if n == 1 else f"{w} ({n} times)" for w, n in seen.items()]
 
 
 def json_copy(v: Any) -> Any:
@@ -2049,7 +2096,10 @@ def json_copy(v: Any) -> Any:
 
 
 def _has_omitted(nd: Any) -> bool:
+    """A summary capture's entries: parameters replaced by a count, or a uid recorded."""
     if isinstance(nd, dict):
+        if "uid" in nd and "kind" in nd:
+            return True
         return any(
             (k == "parameters" and isinstance(v, str)) or _has_omitted(v) for k, v in nd.items()
         )
@@ -2066,8 +2116,9 @@ def stack_capture(params: dict[str, Any]) -> dict[str, Any]:
     masks, groups. Readable and editable: change a colour or a parameter and apply.
 
     ``detail``: "full" (default), "compact" (lossless: float32 precision, parameters shared by
-    every use of a substance stored once under "shared") or "summary" (structure only, with
-    parameter counts; not for stack.apply)."""
+    every use of a substance stored once under "shared") or "summary" (structure only: uids,
+    names, kinds, sources by name, masks, parameter counts, warnings once each; projection
+    parameters and active channels left out; not for stack.apply)."""
     detail = str(params.get("detail") or "full").lower()
     if detail not in ("full", "compact", "summary"):
         raise OpError("detail: full, compact or summary.", kind="bad_params")
@@ -2077,11 +2128,12 @@ def stack_capture(params: dict[str, Any]) -> dict[str, Any]:
     else:
         st = _stacks(params.get("texture_set") or None)[0]
         nodes = layerstack.get_root_layer_nodes(st)
-    recipe = [capture(n, warnings) for n in nodes]
+    recipe = [capture(n, warnings, uids=detail == "summary") for n in nodes]
     if detail == "full":
         return {"recipe": recipe, "warnings": warnings}
     if detail == "summary":
-        return {"recipe": summary_recipe(recipe), "warnings": warnings, "detail": "summary"}
+        return {"recipe": summary_recipe(recipe), "warnings": summary_warnings(warnings),
+                "detail": "summary"}
     small, shared = compact_recipe(recipe)
     out: dict[str, Any] = {"recipe": small, "warnings": warnings, "detail": "compact"}
     if shared:

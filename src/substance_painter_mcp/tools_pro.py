@@ -336,8 +336,9 @@ def painter_stack_recipe(action: str = "capture", uids_json: str | list[int] | N
       detail: "full" (default); "compact" (same content, much smaller: numbers at Painter's
       float32 precision, parameters every use of a substance shares stored once under
       "shared", no indentation; apply the whole result, "shared" included); "summary"
-      (structure, resources and parameter counts only, to read a big smart material; cannot
-      be applied).
+      (to read a big smart material: per node uid, kind, name, sources as colours / numbers /
+      resource names / anchors, projection mode, masks, parameter counts; warnings once each;
+      no projection parameters or channel lists; about 100 bytes a node; cannot be applied).
     action "apply": re-create recipe_json (one undo step) on texture_sets_json (names or
       "*" = every texture set: the same look everywhere), or above / below / inside a node.
       recipe_json may also be the name of a saved recipe.
