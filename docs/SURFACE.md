@@ -71,7 +71,8 @@ actual maps, exported at a small size (1024 by default) through an in-memory exp
   document covers completely are compared, at the read-back's resolution with a one-texel
   tolerance. On the jet, dropping any one of 11 layers in the "Painter" result names that
   layer; an identical result reports 0.1 % (thin lines at half resolution).
-  `mode="difference"` shows the differing texels in white.
+  `mode="difference"` shows the differing texels in white. Layers deleted in Painter since
+  they were painted are left out of the comparison and listed as `deleted_since_painted`.
 * Baked mesh maps become inputs: `{"baked": "curvature"}`, `{"baked": "ambient_occlusion"}`,
   `{"baked": {"map": "position", "channel": 1}}`. Once Painter's AO or curvature is loaded,
   the offline `dirt`, `cavity`, `ao` and `curvature` terms use it instead of the engine's

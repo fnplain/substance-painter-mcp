@@ -341,3 +341,56 @@ def test_readback_size_must_be_a_power_of_two():
     for bad in (2000, 0, 16384, True):
         assert "power of two" in json.loads(fn(size=bad)[0])["error"]
     assert "power of two" not in json.loads(fn(size=2048)[0])["error"]   # refused later: no mesh loaded
+
+
+def test_compare_leaves_out_layers_deleted_since_painted(tmp_path):
+    """Live: helper and test layers deleted in Painter after painting showed as "not showing as
+    planned" (share 1.0), noise that hid the real differences."""
+    s = _session(tmp_path)
+    s.compile({"layers": [{"name": "base", "fill": {"basecolor": "#808080"}, "mask": "all"},
+                          {"name": "TEST text", "fill": {"basecolor": "#ff0000"}, "mask": {"parts": ["Left"]}}]},
+              str(tmp_path / "out"))
+    grey = _png(tmp_path, "grey.png", np.full((128, 128, 3), 128, np.uint8))   # what Painter shows now
+    maps = [{"texture_set": "M", "map": "basecolor", "files": {"": grey}}]
+    c = s.readback(maps)["compare"]["M"]
+    assert [b["layer"] for b in c["layers_not_showing_as_planned"]] == ["TEST text"]
+    c = s.readback(maps, gone={"TEST text": ["M"]})["compare"]["M"]
+    assert c["deleted_since_painted"] == ["TEST text"] and "layers_not_showing_as_planned" not in c
+    assert c["share_off"] < 0.03 and "where" not in c
+    # a layer deleted in another texture set only does not change this one
+    c = s.readback(maps, gone={"TEST text": ["Other"]})["compare"]["M"]
+    assert "deleted_since_painted" not in c and c["layers_not_showing_as_planned"]
+
+
+def test_readback_tool_asks_painter_which_painted_layers_are_gone(tmp_path, monkeypatch):
+    from substance_painter_mcp import server
+
+    s = _session(tmp_path)
+    res = s.compile({"layers": [{"name": "base", "fill": {"basecolor": "#808080"}, "mask": "all"},
+                                {"name": "TEST text", "fill": {"basecolor": "#ff0000"}, "mask": {"parts": ["Left"]}},
+                                {"name": "never installed", "fill": {"basecolor": "#00ff00"},
+                                 "mask": {"parts": ["Right"]}}]}, str(tmp_path / "out"))
+    s.remember({"layers": [{"name": "base", "texture_sets": {"M": 10}},
+                           {"name": "TEST text", "texture_sets": {"M": 11}}]}, res)
+    grey = _png(tmp_path, "grey.png", np.full((128, 128, 3), 128, np.uint8))
+    asked = []
+
+    def raw(op, params, timeout=None):
+        if op == "export.maps":
+            return {"maps": [{"texture_set": "M", "map": "basecolor", "files": {"": grey}}]}, ""
+        assert op == "surface.find"
+        asked.append(params)
+        return {"layers": [{"name": "base", "found": {"M": 20}, "missing": [], "ambiguous": []},
+                           {"name": "TEST text", "found": {}, "missing": ["M"], "ambiguous": []}]}, ""
+
+    monkeypatch.setattr(server, "_call_raw", raw)
+    monkeypatch.setattr(server, "_surface", lambda: s)
+    fn = getattr(server.painter_surface_readback, "fn", server.painter_surface_readback)
+    out = json.loads(fn(maps_json=["basecolor"], view=None)[0])
+    # only layers that were installed are asked about, with the uids the engine holds
+    assert asked == [{"layers": [{"name": "base", "texture_sets": ["M"], "layer_uids": {"M": 10}},
+                                 {"name": "TEST text", "texture_sets": ["M"], "layer_uids": {"M": 11}}]}]
+    c = out["compare"]["M"]
+    assert c["deleted_since_painted"] == ["TEST text"]
+    assert [b["layer"] for b in c.get("layers_not_showing_as_planned", [])] == ["never installed"]
+    assert s.layer_uids["base"] == {"M": 20}                   # a moved layer is followed

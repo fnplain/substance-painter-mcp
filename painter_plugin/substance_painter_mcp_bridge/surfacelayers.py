@@ -76,6 +76,74 @@ def find_layer(ts_key: str, name: str, uid=None):
     return None, "none" if uid is None else "gone"
 
 
+def find(params: dict[str, Any]) -> dict[str, Any]:
+    """Which of the layers this tool painted are still in Painter. ``layers``: [{"name",
+    "layer_uids": {texture set: uid}, "texture_sets": [...]}]. Per layer: "found" {texture set:
+    uid} (following moves), "missing" [texture sets with no such layer], "ambiguous" [texture
+    sets with several]. Without texture sets, every texture set is searched (UDIM tile layers
+    included) and "found" lists where the layer is."""
+    import substance_painter.textureset as ts
+
+    from .ops import _tsname
+
+    out = []
+    for layer in params.get("layers") or []:
+        name, uids = str(layer["name"]), layer.get("layer_uids") or {}
+        keys = list(layer.get("texture_sets") or uids)
+        entry: dict[str, Any] = {"name": name, "found": {}, "missing": [], "ambiguous": []}
+        if keys:
+            for key in keys:
+                node, how = find_layer(key, name, uids.get(key))
+                if node is not None:
+                    entry["found"][key] = node.uid()
+                else:
+                    entry["ambiguous" if how == "ambiguous" else "missing"].append(key)
+        else:
+            for s in ts.all_texture_sets():
+                hits = _anywhere(_tsname(s), name)
+                if hits:
+                    entry["found"][_tsname(s)] = hits[0].uid() if len(hits) == 1 else [h.uid() for h in hits]
+        out.append(entry)
+    return {"layers": out}
+
+
+def _anywhere(ts_name: str, name: str) -> list:
+    """Layers this tool made for ``name`` in a texture set: the layer itself, or its UDIM tile
+    layers ("<name> 1002")."""
+    import re
+
+    import substance_painter.layerstack as ls
+    import substance_painter.textureset as ts
+
+    tiled = re.compile(re.escape(name) + r" \d{4}")
+    try:
+        todo = list(ls.get_root_layer_nodes(ts.TextureSet.from_name(ts_name).get_stack()))
+    except Exception:  # noqa: BLE001
+        return []
+    hits = []
+    while todo:
+        n = todo.pop()
+        try:
+            if n.get_type() == ls.NodeType.GroupLayer:
+                todo += list(n.sub_layers())
+            elif (n.get_name() == name or tiled.fullmatch(n.get_name() or "")) and _ours(n):
+                hits.append(n)
+        except Exception:  # noqa: BLE001
+            continue
+    return hits
+
+
+def _ours(n) -> bool:
+    """A fill layer this tool made: its mask holds the bitmap effect it names "lines (bitmap)"."""
+    import substance_painter.layerstack as ls
+
+    try:
+        return (n.get_type() == ls.NodeType.FillLayer and n.has_mask()
+                and any(e.get_name() == "lines (bitmap)" for e in n.mask_effects()))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _existing(uid):
     """The layer node with this uid, or None if it no longer exists. Painter can hand back a
     node for a uid whose layer was deleted, moved or undone, which then fails on every use
@@ -111,13 +179,6 @@ def _by_name(ts_key: str, name: str) -> list:
     except Exception:  # noqa: BLE001
         return []
 
-    def ours(n):        # only a layer this tool made: its mask holds our bitmap effect
-        try:
-            return (n.get_type() == ls.NodeType.FillLayer and n.has_mask()
-                    and any(e.get_name() == "lines (bitmap)" for e in n.mask_effects()))
-        except Exception:  # noqa: BLE001
-            return False
-
     hits = []
     while todo:
         n, parent = todo.pop()
@@ -125,7 +186,7 @@ def _by_name(ts_key: str, name: str) -> list:
             if n.get_type() == ls.NodeType.GroupLayer:
                 todo += [(c, n) for c in n.sub_layers()]
                 continue
-            if n.get_name() == want and ours(n):
+            if n.get_name() == want and _ours(n):
                 hits.append((n, parent))
         except Exception:  # noqa: BLE001
             continue

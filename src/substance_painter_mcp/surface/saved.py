@@ -88,6 +88,14 @@ def merge(saved: dict | None, new: dict) -> dict:
     return out
 
 
+def remove(saved: dict, names) -> tuple[dict, list[str]]:
+    """(document without the layers called ``names``, the names that were in it)."""
+    names = set(names)
+    kept = [L for L in saved.get("layers", []) if L.get("name") not in names]
+    gone = [L.get("name") for L in saved.get("layers", []) if L.get("name") in names]
+    return {**saved, "layers": kept}, gone
+
+
 def pack_file(data: bytes) -> str:
     return base64.b64encode(zlib.compress(data, 6)).decode("ascii")
 

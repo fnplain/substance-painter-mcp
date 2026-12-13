@@ -62,6 +62,7 @@ class Session:
         self.baked_health: dict[str, dict] = {}
         self.painter: dict[str, dict] = {}    # map spec -> {texture set: image read back from Painter}
         self.layer_uids: dict[str, dict] = {}  # layer name -> {texture set: uid}
+        self.painted: set[tuple[str, str]] = set()  # (layer name, texture set) installed in Painter
         self.n = 0
         self.mask_cache: dict = {}
         self.shared_cache: dict = {}
@@ -158,11 +159,13 @@ class Session:
                 "how_to_point": "give pixel coordinates [x, y] measured on this image (top-left origin)"}
 
     # -- what Painter really shows ---------------------------------------------
-    def readback(self, maps: list[dict]) -> dict:
+    def readback(self, maps: list[dict], gone: dict[str, list[str]] | None = None) -> dict:
         """Take in maps exported from Painter (bridge op export.maps): they become viewable
         (view mode "painter"), comparable with the engine's preview (``compare``), and baked
         mesh maps feed the engine: {"baked": "curvature"} masks, and Painter's own ambient
-        occlusion / curvature replace the engine's approximations in dirt, cavity, ao, curvature."""
+        occlusion / curvature replace the engine's approximations in dirt, cavity, ao, curvature.
+        ``gone``: {layer name: [texture sets]} of painted layers no longer in Painter, left out
+        of ``compare``."""
         from PIL import Image
 
         self.need()
@@ -239,7 +242,7 @@ class Session:
                 an[spec] = {k: {"count": v["count"], "look_at": v["where"][:4]} for k, v in r["issues"].items()}
         out["anomalies"] = an or "none"
         if self.preview and "basecolor" in self.painter:
-            out["compare"] = self.compare()
+            out["compare"] = self.compare(gone=gone)
         return out
 
     def _seam_health(self, key, img) -> dict:
@@ -311,18 +314,27 @@ class Session:
         y, x = np.divmod(at.vflat, at.res)
         return R._bilinear(img, (x + 0.5) / at.res, 1.0 - (y + 0.5) / at.res)
 
-    def compare(self, tol: float = 0.08, min_cover: float = 0.98) -> dict:
+    def compare(self, tol: float = 0.08, min_cover: float = 0.98,
+                gone: dict[str, list[str]] | None = None) -> dict:
         """Where does Painter's base colour differ from the engine's preview of the last paint
         document? Only texels fully covered by the document's layers are compared (anything
         below them in Painter's stack is unknown here). Catches masks Painter did not refresh,
-        layers hidden or reordered, and layers above ours."""
+        layers hidden or reordered, and layers above ours. Layers in ``gone`` ({name: [texture
+        sets]}: deleted in Painter since they were painted) are left out of the preview and
+        listed as "deleted_since_painted" instead of showing as differences."""
         self.need()
         if not self.preview or "basecolor" not in self.painter:
             raise RuntimeError("need a paint document (painter_surface_paint) and a read-back of basecolor")
         out = {}
         self._diff = {}
+        last = getattr(self, "_last", None) or {"layers": []}
         for key, at in self.atlases.items():
             pv, pt = self.preview.get(key), self.painter["basecolor"].get(key)
+            deleted = [L["name"] for L in last["layers"]
+                       if key in L.get("masks", {}) and key in (gone or {}).get(L["name"], ())]
+            if deleted and pv is not None:
+                keep = {"layers": [L for L in last["layers"] if L["name"] not in deleted]}
+                pv = C.flatten(keep, {key: at}, alpha=True)[key]
             if pv is None or pt is None or pv.shape[2] < 4 or pt.ndim != 3:
                 continue
             # compare at the read-back's resolution, tolerating a one-texel shift, so thin
@@ -355,9 +367,11 @@ class Session:
             r = {"compared_share": round(n / max(int(at.INS.sum()), 1), 4),
                  "mean_abs_diff": round(float(d[sel].mean()), 4) if n else None,
                  "share_off": round(float(off.sum()) / max(n, 1), 5)}
-            bad = self._layers_off(key, at, off, sel)
+            bad = self._layers_off(key, at, off, sel, skip=deleted)
             if bad:
                 r["layers_not_showing_as_planned"] = bad
+            if deleted:
+                r["deleted_since_painted"] = deleted
             if off.sum() > max(20, 0.0002 * n):
                 parts, cnt = np.unique(at.PART[off], return_counts=True)
                 top = parts[np.argsort(-cnt)[:3]]
@@ -367,10 +381,11 @@ class Session:
             out[key] = r
         return out
 
-    def _layers_off(self, key, at, off, sel, flag: float = 0.25):
+    def _layers_off(self, key, at, off, sel, flag: float = 0.25, skip=()):
         """Layers of the last document whose visible texels mostly disagree with Painter."""
         layers = [L for L in (getattr(self, "_last", None) or {}).get("layers", [])
-                  if (L.get("fill") or {}).get("basecolor") is not None and key in L.get("masks", {})]
+                  if (L.get("fill") or {}).get("basecolor") is not None and key in L.get("masks", {})
+                  and L["name"] not in skip]
         above = np.ones(at.N, np.float32)
         out = []
         for L in reversed(layers):
@@ -669,6 +684,7 @@ class Session:
     def remember(self, applied: dict, res: dict | None = None):
         for L in applied.get("layers", []):
             self.layer_uids.setdefault(L["name"], {}).update(L.get("texture_sets", {}))
+            self.painted |= {(L["name"], k) for k, v in (L.get("texture_sets") or {}).items() if v is not None}
         if res is not None:
             installed = self.__dict__.setdefault("installed", {})
             for L in res["layers"]:

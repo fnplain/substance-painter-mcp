@@ -55,7 +55,7 @@ READ_ONLY_TOOLS = frozenset({
     "painter_find_layers", "painter_inspect_layer", "painter_history", "painter_texture_sets",
     "painter_bake_preflight", "painter_audit", "painter_validate", "painter_store_status",
     "painter_store_search", "painter_store_item", "asset_search", "asset_library",
-    "painter_surface_document", "painter_id_map_colors",
+    "painter_id_map_colors",
 })
 
 #: bridge ops that only look (for painter_call and op steps)
@@ -104,6 +104,7 @@ _SETTINGS_TOOLS = {
     "painter_symmetry": ("enabled", "mode", "axis", "offset", "count", "angle_span", "flip_u", "flip_v",
                          "display_json"),
     "painter_selection": ("uids_json", "part", "texture_set", "tool"),
+    "painter_surface_document": ("remove_json",),
 }
 #: run in a trial (later paint steps need them) but not put back by an undo
 NOT_RESTORED = {
@@ -794,6 +795,8 @@ def outside_history(step: dict[str, Any], args: dict[str, Any] | None = None) ->
             return "starts background work in Painter (bake, export, save or an op)"
         if tool == "painter_events":
             return "waits for Painter events" if args.get("action") == "wait" else None
+        if tool == "painter_surface_document":
+            return "edits the layer document kept in the project" if args.get("remove_json") is not None else None
         if tool == "painter_baking_status":
             return "cancels bakes" if args.get("cancel") else None
         if tool == "painter_inspect_layer":

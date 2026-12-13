@@ -151,8 +151,9 @@ def test_server_follows_deletes_and_moves_of_painted_layers(monkeypatch):
                         raising=False)
     answers = {
         "layers.edit": {"edited": [{"uid": 10, "changed": {}, "new_uid": 20}]},
-        "layers.delete": {"deleted": [{"uid": 12, "name": "Serial"}]},
+        "layers.delete": {"deleted": [{"uid": 99, "name": "A group", "layers_inside": [12]}]},
         "bridge.batch": {"results": [{"deleted": [{"uid": 11, "name": "Lines"}]}, {"uid": 5}]},
+        "surface.find": {"layers": [{"name": "Serial", "found": {"Wings": 30}}]},   # kept: still in Painter
     }
     monkeypatch.setattr(server._bridge, "call", lambda op, params, timeout=None: answers[op])
     fn = lambda f: getattr(f, "fn", f)  # noqa: E731
@@ -167,3 +168,86 @@ def test_server_follows_deletes_and_moves_of_painted_layers(monkeypatch):
     fn(server.painter_batch)([{"op": "layers.delete", "params": {"uid": 20}}], dry_run=True)
     assert S.layer_uids["Lines"] == {"Body": 20}       # a dry run was undone again
     json.dumps(S.layer_uids)
+
+
+# -- which painted layers are still in Painter (surface.find), and the kept document ------------
+def test_find_reports_found_moved_missing_and_ambiguous(P, dead):
+    a = P.paint(name="A")["texture_sets"]["Body"]
+    b = P.paint(name="B")["texture_sets"]["Body"]
+    c = P.paint(name="C")["texture_sets"]["Body"]
+    tile = P.paint(name="T", ts="Wings.1002")["texture_sets"]["Wings.1002"]
+    moved = P.call("layers.edit", uid=a, move={"top": "Body"})["edited"][0]["new_uid"]
+    P.call("layers.delete", uid=b)
+    for _ in range(2):
+        P.call("layers.edit", uid=c, copy={"top": "Body"})
+    P.call("layers.delete", uid=c)
+    got = P.call("surface.find", layers=[{"name": n, "layer_uids": {"Body": u}} for n, u in
+                                         (("A", a), ("B", b), ("C", c))])["layers"]
+    assert [(e["found"], e["missing"], e["ambiguous"]) for e in got] == [
+        ({"Body": moved}, [], []), ({}, ["Body"], []), ({}, [], ["Body"])]
+    # by name alone, in every texture set (UDIM tile layers included)
+    got = P.call("surface.find", layers=[{"name": "T"}, {"name": "B"}])["layers"]
+    assert got[0]["found"] == {"Wings": tile} and got[1]["found"] == {}
+
+
+def _metadata_bridge(monkeypatch, server, answers):
+    """server._bridge.call answering project.metadata from a dict, other ops from ``answers``."""
+    meta: dict = {}
+
+    def call(op, params, timeout=None):
+        if op == "project.metadata":
+            meta.update(params.get("set") or {})
+            if params.get("list_only"):
+                return {"keys": list(meta)}
+            keys = params.get("keys") or list(meta)
+            return {"metadata": {k: meta[k] for k in keys if k in meta}}
+        answer = answers[op]
+        return answer(params) if callable(answer) else answer
+
+    monkeypatch.setattr(server._bridge, "call", call)
+    return meta
+
+
+def test_deleting_a_painted_layer_removes_it_from_the_kept_document(monkeypatch):
+    from substance_painter_mcp import server
+    from substance_painter_mcp.surface import service
+
+    S = service.SESSION
+    monkeypatch.setattr(S, "layer_uids", {"TEST text": {"Body": 12}, "Roundel": {"Body": 13}, "Lines": {"Body": 14}})
+    still_there = {"Roundel"}           # e.g. also painted in Wings in an earlier session
+    answers = {"layers.delete": lambda p: {"deleted": [{"uid": u} for u in p.get("uids", [p.get("uid")])]},
+               "surface.find": lambda p: {"layers": [{"name": L["name"], "found": {"Wings": 7} if L["name"] in still_there
+                                                      else {}} for L in p["layers"]]}}
+    meta = _metadata_bridge(monkeypatch, server, answers)
+    doc = {"layers": [{"name": n, "mask": "all"} for n in ("Lines", "TEST text", "Roundel")]}
+    assert server._save_surface_document("paint", doc)["saved"]
+    fn = lambda f: getattr(f, "fn", f)  # noqa: E731
+    out = json.loads(fn(server.painter_delete_layer)(uid=12))
+    assert out["surface_document"]["removed_layers"] == ["TEST text"]
+    out = json.loads(fn(server.painter_delete_layer)(uid=13))
+    assert "surface_document" not in out              # a Roundel layer is still in Painter
+    kept = json.loads(meta["paint_document"])
+    assert [L["name"] for L in kept["layers"]] == ["Lines", "Roundel"]
+    # explicit removal, and layers with no Painter layer are pointed out
+    still_there.clear()
+    out = json.loads(fn(server.painter_surface_document)("paint", remove_json=["Roundel", "Nope"]))
+    assert out["removed"] == ["Roundel"] and out["not_in_document"] == ["Nope"]
+    assert out["layers"] == ["Lines"] and out["not_in_painter"] == ["Lines"]
+    assert json.loads(fn(server.painter_surface_document)("paint", remove_json="Lines"))["layers"] == []
+    assert "error" in json.loads(fn(server.painter_surface_document)("paint", remove_json={"a": 1}))
+
+
+def test_removing_from_the_kept_document_is_not_a_read_in_workflows():
+    from substance_painter_mcp import workflow as W
+
+    assert W.is_read_only("painter_surface_document", {"kind": "paint"})
+    assert not W.is_read_only("painter_surface_document", {"remove_json": ["TEST text"]})
+    assert W.outside_history({"tool": "painter_surface_document"}, {"remove_json": ["TEST text"]})
+
+
+def test_deleting_a_group_reports_the_layers_inside(P):
+    uid = P.paint(ts="Wings.1002")["texture_sets"]["Wings.1002"]
+    group = next(n for n in F.STATE["sets"][1].stack.roots if n.get_name() == "Lines").uid()
+    single = P.call("layers.insert_fill", name="Plain")["uid"]
+    out = P.call("layers.delete", uids=[group, single])["deleted"]
+    assert out == [{"uid": group, "name": "Lines", "layers_inside": [uid]}, {"uid": single, "name": "Plain"}]

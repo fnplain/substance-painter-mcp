@@ -77,14 +77,38 @@ def _track_layers(op: str, params: dict[str, Any], result: Any) -> None:
         deleted, moved = [], {}
         for name, res in _layer_changes(op, params, result):
             if name == "layers.delete":
-                deleted += [d.get("uid") for d in res.get("deleted") or [] if isinstance(d, dict)]
+                for d in res.get("deleted") or []:
+                    if isinstance(d, dict):
+                        deleted += [d.get("uid"), *(d.get("layers_inside") or [])]
             else:
                 moved.update({e["uid"]: e["new_uid"] for e in res.get("edited") or []
                               if isinstance(e, dict) and e.get("new_uid") is not None and e.get("uid") is not None})
-        if deleted or moved:
-            service.SESSION.layer_changes([u for u in deleted if u is not None], moved)
+        if not (deleted or moved):
+            return
+        emptied = service.SESSION.layer_changes([u for u in deleted if u is not None], moved)
+        if emptied and isinstance(result, dict):
+            note = _forget_deleted_layers(emptied)
+            if note:
+                result["surface_document"] = note
     except Exception:  # noqa: BLE001 - bookkeeping must never fail the call it follows
         pass
+
+
+def _forget_deleted_layers(names: list[str]) -> dict | None:
+    """Painted layers whose last Painter layer was just deleted leave the kept paint document,
+    unless a layer of that name is still in some texture set."""
+    got, _ = _call_raw("surface.find", {"layers": [{"name": n} for n in names]}, timeout=60)
+    if got is None:
+        return None
+    gone = [e["name"] for e in got.get("layers") or [] if not e.get("found")]
+    if not gone:
+        return None
+    r = _remove_from_surface_document("paint", gone)
+    if not r.get("removed"):
+        return None
+    return {"removed_layers": r["removed"],
+            "note": "removed from the paint document kept in the project; painter_undo does not put "
+                    "them back there (re-send the layer to keep it again)"}
 
 
 def _call(op: str, params: dict[str, Any] | None = None, timeout: float | None = None) -> str:
@@ -720,7 +744,8 @@ def painter_add_mask(uid: int, background: str = "Black") -> str:
 
 @mcp.tool()
 def painter_delete_layer(uid: int) -> str:
-    """Delete a layer or effect node. Deleting a group also removes its contents."""
+    """Delete a layer or effect node. Deleting a group also removes its contents. A layer
+    painter_surface_paint made leaves the paint document kept in the project with it."""
     return _call("layers.delete", {"uid": uid})
 
 
@@ -1615,7 +1640,7 @@ def painter_surface_readback(maps_json: str | list[Any] | None = None, size: int
         return [err]
     out: list = []
     try:
-        summary = S.readback(got.get("maps") or [])
+        summary = S.readback(got.get("maps") or [], gone=_painted_layers_gone(S))
         summary.update({k: got[k] for k in ("skipped", "failed", "seconds") if got.get(k)})
         if got.get("status") and "success" not in str(got["status"]).lower():
             summary["export_status"] = [got["status"], got.get("message")]
@@ -1918,6 +1943,50 @@ def painter_surface_reference_lines(ref_id: str, threshold: float = 0.25, width_
     return out
 
 
+def _painted_layers_gone(S) -> dict[str, list[str]]:
+    """{layer name: [texture sets]} of the last paint document's layers that were installed in
+    Painter and are no longer there (deleted since painted). Moves are followed and the engine's
+    layer per name updated. Empty if the plugin cannot tell (it predates surface.find)."""
+    last = getattr(S, "_last", None) or {}
+    painted = getattr(S, "painted", set())
+    ask = []
+    for L in last.get("layers", []):
+        sets = sorted(k for k in L.get("masks") or {} if (L["name"], k) in painted)
+        if sets:
+            ask.append({"name": L["name"], "texture_sets": sets,
+                        "layer_uids": {k: v for k, v in S.layer_uids.get(L["name"], {}).items() if k in sets}})
+    if not ask:
+        return {}
+    got, _ = _call_raw("surface.find", {"layers": ask}, timeout=60)
+    gone: dict[str, list[str]] = {}
+    for e in (got or {}).get("layers") or []:
+        if e.get("found"):
+            S.layer_uids.setdefault(e["name"], {}).update(e["found"])
+        if e.get("missing"):
+            gone[e["name"]] = list(e["missing"])
+    return gone
+
+
+def _remove_from_surface_document(kind: str, names: list[str]) -> dict:
+    """Drop layers by name from the layer document kept in the project's metadata."""
+    from .surface import saved as SV
+
+    key = f"{kind}_document"
+    cur, err = _call_raw("project.metadata", {"context": SV.CONTEXT, "keys": [key]}, timeout=60)
+    if cur is None:
+        return {"removed": [], "why": json.loads(err).get("error", err) if err else "no project"}
+    txt = (cur.get("metadata") or {}).get(key)
+    if not isinstance(txt, str):
+        return {"removed": [], "why": f"no saved {kind} document in this project"}
+    doc, removed = SV.remove(json.loads(txt), names)
+    if removed:
+        res, err = _call_raw("project.metadata", {"context": SV.CONTEXT, "set": {key: SV.dumps(doc)},
+                                                  "list_only": True}, timeout=120)
+        if res is None:
+            return {"removed": [], "why": err}
+    return {"removed": removed}
+
+
 def _save_surface_document(kind: str, doc: dict | None, base_dir: str = ".") -> dict:
     """Merge ``doc`` into the layer document kept in the project's metadata (saved with the
     .spp), so its layers can be read back and edited after a restart."""
@@ -1950,7 +2019,7 @@ def _save_surface_document(kind: str, doc: dict | None, base_dir: str = ".") -> 
 
 
 @mcp.tool()
-def painter_surface_document(kind: str = "paint") -> str:
+def painter_surface_document(kind: str = "paint", remove_json: str | list[str] | None = None) -> str:
     """READ BACK the layer document kept in the open project, to edit and re-send it.
 
     Every painter_surface_paint (kind="paint") and painter_surface_build (kind="build") call
@@ -1958,10 +2027,28 @@ def painter_surface_document(kind: str = "paint") -> str:
     and wear settings stay editable after the MCP server or Painter restarts (save the
     project). Lines once drawn on views come back as their 3D chains; files the document
     used (chains JSON, decal images) are restored to disk and the paths point at them.
-    Edit a layer and send the document (or just that layer) to the same tool again."""
+    Edit a layer and send the document (or just that layer) to the same tool again.
+
+    A paint layer deleted with painter_delete_layer leaves the document by itself; layers
+    with no layer in Painter (deleted there, or painting nothing) are listed as
+    "not_in_painter". remove_json: ["<layer name>", ...] drops layers from the kept document
+    (their Painter layers stay; delete those with painter_delete_layer)."""
     from .surface import saved as SV
 
     key = f"{kind}_document"
+    removed = None
+    if remove_json is not None:
+        try:
+            names = _json_or_word(remove_json, "remove_json")
+        except ValueError as exc:
+            return json.dumps({"error": str(exc)})
+        names = [str(names)] if isinstance(names, (str, int, float)) else names
+        if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+            return json.dumps({"error": "remove_json: a list of layer names"})
+        r = _remove_from_surface_document(kind, names)
+        if r.get("why"):
+            return json.dumps({"error": r["why"]})
+        removed = {"removed": r["removed"], "not_in_document": [n for n in names if n not in r["removed"]]}
     got, err = _call_raw("project.metadata", {"context": SV.CONTEXT, "keys": [key]}, timeout=120)
     if got is None:
         return err
@@ -1978,9 +2065,18 @@ def painter_surface_document(kind: str = "paint") -> str:
                           timeout=120)
         files = {k[len(SV.FILE_PREFIX):]: v for k, v in ((fs or {}).get("metadata") or {}).items()}
     doc, missing = SV.restore(doc, files)
-    out = {"document": doc, "layers": [L.get("name") for L in doc.get("layers", [])]}
+    out: dict[str, Any] = {"document": doc, "layers": [L.get("name") for L in doc.get("layers", [])]}
     if missing:
         out["missing_files"] = missing
+    if removed is not None:
+        out.update(removed)
+    if kind == "paint" and out["layers"]:
+        found, _ = _call_raw("surface.find", {"layers": [{"name": n} for n in out["layers"]]}, timeout=60)
+        absent = [e["name"] for e in (found or {}).get("layers") or [] if not e.get("found")]
+        if absent:
+            out["not_in_painter"] = absent
+            out["not_in_painter_note"] = ("no Painter layer has these names: deleted since painted (or they paint "
+                                          "nothing). Re-sending the document makes them again; remove_json drops them")
     return json.dumps(out, default=str)
 
 

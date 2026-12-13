@@ -1024,9 +1024,25 @@ def layers_delete(params: dict[str, Any]) -> dict[str, Any]:
     for uid in uids:
         node = _node(uid)
         name = str(_try(node.get_name))
+        entry: dict[str, Any] = {"uid": int(uid), "name": name}
+        inner = _sub_layer_uids(node)
+        if inner:
+            entry["layers_inside"] = inner      # gone with the group (the server tracks some)
         stackwatch.delete(node)
-        deleted.append({"uid": int(uid), "name": name})
+        deleted.append(entry)
     return {"deleted": deleted}
+
+
+def _sub_layer_uids(node: Any) -> list[int]:
+    """uids of every layer inside a group, at any depth."""
+    out: list[int] = []
+    todo = list(_try(node.sub_layers) or []) if isinstance(node, layerstack.GroupLayerNode) else []
+    while todo:
+        n = todo.pop()
+        out.append(int(n.uid()))
+        if isinstance(n, layerstack.GroupLayerNode):
+            todo += list(_try(n.sub_layers) or [])
+    return sorted(out)
 
 
 @op("layers.set")
@@ -2288,6 +2304,15 @@ def surface_apply(params: dict[str, Any]) -> dict[str, Any]:
         return surfacelayers.apply(params)
     except panels.PanelError as exc:
         raise OpError(str(exc), kind="bad_params") from exc
+
+
+@op("surface.find")
+def surface_find(params: dict[str, Any]) -> dict[str, Any]:
+    """Which painted surface layers are still in Painter (by uid, moves, then name); read only."""
+    from . import surfacelayers
+
+    _require_project()
+    return surfacelayers.find(params)
 
 
 @op("surface.build_native")
