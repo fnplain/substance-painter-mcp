@@ -700,9 +700,10 @@ def capture(params: dict[str, Any]) -> dict[str, Any]:
                         img, got = grabbed, "viewport"
                 except Exception as exc:  # noqa: BLE001
                     warn = f"viewport grab failed ({exc}); used the mesh render"
-            labels = _visible_parts(view, ids, idx) if want_labels else None
+            # from the id buffer of the same camera, so also for viewport images and without labels
+            seen = _visible_parts(view, ids, idx)
             scale = min(1.0, max_px / max(W, H))
-            ann = annotate(img, view, labels, scale=scale)
+            ann = annotate(img, view, seen if want_labels else None, scale=scale)
             path = os.path.join(_out_dir(), f"view_{view['id']}_{int(time.time() * 1000)}.png")
             ann.save(path, "PNG")
             out_imgs.append(ann)
@@ -719,7 +720,7 @@ def capture(params: dict[str, Any]) -> dict[str, Any]:
                 "screen_up": [round(c, 4) for c in view["up"]],
                 "looking_along": [round(c, 4) for c in view["fwd"]],
                 "visible_parts": [{"part": d["part"], "share": round(d["pixels"] / (W * H), 4)}
-                                  for d in (labels or [])[:25]],
+                                  for d in seen[:25]],
             })
     finally:
         native.restore_camera(saved_cam)

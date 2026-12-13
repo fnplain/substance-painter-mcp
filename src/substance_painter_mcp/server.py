@@ -1280,7 +1280,8 @@ def painter_capture_views(
             viewport may be portrait), "parts": ["Fuselage"],
             "hide": ["Landing Gear*"], "source": "viewport"|"mesh", "size": 1000}.
             Default: front_right, right, top, front. Each view reports visible_world
-            (the width, height and centre it shows).
+            (the width, height and centre it shows) and visible_parts (share of the
+            image per part, from the mesh seen by the same camera).
             center and world sizes are in Painter's scene units, the units the mesh
             was imported in: centimetres for FBX, so 100 x Blender's metres (a 2 m wide
             wing is 200 across). painter_get_camera gives the mesh's bbox_min / bbox_max.

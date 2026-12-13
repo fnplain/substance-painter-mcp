@@ -1,6 +1,6 @@
 """painter_capture_views framing (views.py): the requested area fits portrait and landscape
-viewports, and the view follows the camera Painter really applied. Runs against the fake
-Painter (no Qt)."""
+viewports, the view follows the camera Painter really applied, and visible_parts is reported
+for viewport captures and without labels. Runs against the fake Painter (no Qt)."""
 from __future__ import annotations
 
 import math
@@ -147,3 +147,35 @@ def test_a_zoom_painter_limits_is_reported_and_used(V, monkeypatch):
     view = V.define_view({"name": "front", "center": [0, 0, 0], "world_height": 20}, idx, 1600, 900)
     notes = V.aim_camera(view)
     assert view["world_height"] == pytest.approx(50.0) and any("zoomed" in n for n in notes)
+
+
+def test_viewport_captures_report_visible_parts_without_labels(V, monkeypatch):
+    """visible_parts came only from the label pass, so labels=false gave [] (and the id buffer
+    was rendered before the camera was set). It is now always measured, from the id buffer of
+    the camera Painter used."""
+    idx = _plate(V.mi_)
+    order, annotated = [], []
+    viewer = types.SimpleNamespace(width=lambda: 840, height=lambda: 1281)
+    image = types.SimpleNamespace(save=lambda *a, **k: True, width=lambda: 840, height=lambda: 1281)
+    monkeypatch.setattr(V.native, "mesh_index", lambda: idx)
+    monkeypatch.setattr(V.native, "viewer", lambda: viewer)
+    monkeypatch.setattr(V.native, "camera_state", lambda: {})
+    monkeypatch.setattr(V.native, "restore_camera", lambda s: None)
+    monkeypatch.setattr(V.native, "pump", lambda ms: None)
+    monkeypatch.setattr(V, "aim_camera", lambda view: order.append("aim") or [])
+    monkeypatch.setattr(V, "render_mesh", lambda view, mode, idx: order.append("render") or (image, "ids"))
+    monkeypatch.setattr(V, "grab_viewport", lambda view: order.append("grab") or image)
+    monkeypatch.setattr(V, "occlusion", lambda img, ids: 0.0)
+    monkeypatch.setattr(V, "_visible_parts", lambda view, ids, idx: [
+        {"part": "Plate", "pixels": 840 * 1281 // 4, "anchor": (420, 640)}])
+    monkeypatch.setattr(V, "annotate", lambda img, view, labels, scale=1.0: annotated.append(labels) or image)
+    monkeypatch.setattr(V, "sheet", lambda imgs, cols=3: image)
+    monkeypatch.setitem(__import__("sys").modules, "PySide6.QtCore",
+                        types.SimpleNamespace(Qt=types.SimpleNamespace(KeepAspectRatio=1, SmoothTransformation=1)))
+    got = V.capture({"views": [{"name": "front", "world_height": 150}], "source": "viewport",
+                     "labels": False})
+    meta = got["views"][0]
+    assert meta["source"] == "viewport" and order == ["aim", "render", "grab"]
+    assert meta["visible_parts"] == [{"part": "Plate", "share": 0.25}] and annotated == [None]
+    assert meta["visible_world"]["width"] == pytest.approx(150)
+    assert meta["visible_world"]["height"] == pytest.approx(150 * 1281 / 840, abs=1e-3)
