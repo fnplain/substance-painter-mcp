@@ -67,7 +67,7 @@ def test_resend_after_a_move_updates_the_moved_layer(P, dead):
     assert P.ours() == [new]                          # updated in place, no second copy
     # unchanged mask, new colour: kept, and the colour lands on the moved layer
     e = P.paint(uid, unchanged=["Body"], fill_changed=True, fill={"basecolor": "#ff0000"})
-    assert e["kept"] == ["Body"] and e["texture_sets"]["Body"] == new and P.ours() == [new]
+    assert e["mask_image_kept"] == ["Body"] and e["texture_sets"]["Body"] == new and P.ours() == [new]
 
 
 def test_resend_finds_a_layer_moved_into_a_group_without_the_move_record(P, dead):
@@ -92,7 +92,7 @@ def test_resend_after_delete_makes_a_new_layer(P, dead):
     moved = P.call("layers.edit", uid=new, move={"above": other})["edited"][0]["new_uid"]
     P.call("layers.delete", uid=moved)
     e = P.paint(uid, unchanged=["Body"])              # "unchanged", but there is nothing to keep
-    assert "kept" not in e and P.ours() == [e["texture_sets"]["Body"]]
+    assert "mask_image_kept" not in e and P.ours() == [e["texture_sets"]["Body"]]
 
 
 def test_layer_moved_by_the_person_in_painter(P):
