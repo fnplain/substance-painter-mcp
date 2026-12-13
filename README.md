@@ -157,8 +157,8 @@ running with a project open.
 Set `PAINTER_MCP_PROFILE` in the server's environment to send fewer tools to the model:
 
 * `core`: 29 tools (layers, wear, screenshots, export, finding materials, selection)
-* `texturing`: 77 tools (adds baking, channels, strokes, surface tools, export presets, mesh export, Adobe's store, shaders, colour, display, symmetry, workflows, capabilities)
-* `full` (default): all 99
+* `texturing`: 78 tools (adds baking, channels, strokes, surface tools, export presets, mesh export, Adobe's store, shaders, colour, display, symmetry, workflows, capabilities)
+* `full` (default): all 100
 
 ## Workflows and the command line
 
