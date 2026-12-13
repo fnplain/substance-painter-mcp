@@ -90,11 +90,12 @@ def broad_occlusion(mesh: Mesh, atlases: dict[str, Atlas], radius: float = 16.0)
         return {k: a.cache[key] for k, a in atlases.items()}
 
 
-def depth_map(mesh: Mesh, cam, budget: int = 1 << 22, far: bool = False):
+def depth_map(mesh: Mesh, cam, budget: int = 1 << 22, far: bool = False, clip=None):
     """Nearest depth per pixel (inf = empty), depth-only rasterization (no G-buffer).
     Fragments are reduced with a sort instead of ufunc.at, which is several times faster.
     ``far=True`` also returns the farthest depth (-inf = empty): the nearest surface seen
-    from the opposite direction, so one rasterization serves two shadow directions."""
+    from the opposite direction, so one rasterization serves two shadow directions.
+    ``clip=(lo, hi)`` keeps only fragments with lo <= depth <= hi (near and far planes)."""
     W, H = cam.width, cam.height
     sx, sy, sd = cam.project(mesh.V)
     Fv = mesh.F_v
@@ -131,6 +132,9 @@ def depth_map(mesh: Mesh, cam, budget: int = 1 << 22, far: bool = False):
         ins = (w0 >= -1e-6) & (w1 >= -1e-6) & (w2 >= -1e-6)
         k, pix = k[ins], (py * W + px)[ins]
         d = w0[ins] * td[k, 0] + w1[ins] * td[k, 1] + w2[ins] * td[k, 2]
+        if clip is not None:
+            inz = (d >= clip[0]) & (d <= clip[1])
+            pix, d = pix[inz], d[inz]
         o = np.argsort(-d, kind="stable")          # far first: the nearest write wins
         zc = np.full(H * W, np.inf)
         zc[pix[o]] = d[o]

@@ -1954,7 +1954,8 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
     reads it back after a restart). Optional document keys: "mask_bits": 8|16|"auto"
     (soft masks are 16-bit by default), "expect_symmetry": true.
 
-    Every call also self-checks each layer: parts it lands on (catch overspill), anomalies
+    Every call also self-checks each layer: every term that covers nothing (named, with
+    the likely cause), parts it lands on (catch overspill), anomalies
     the result would show (breaks across UV seams, lines too thin for the texel grid,
     beading, pinholes, stray specks, sub-texel dots, island-gutter faults, posterised
     gradients), and (with "expect_symmetry": true in the document) left/right symmetry.
@@ -1978,8 +1979,12 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
       {"disc": {"center", "radius", "normal"}}   (roundels, single rivets, bolt heads)
       {"text": {"text", "center", "right", "up", "height", "font"}}  (serials, stencils)
       {"decal": {"image": path, "center", "right", "up", "size": [w, h], "max_angle": 70}}
-          (paints the image's alpha if it has transparency, else its brightness: white paints;
-           projects along -(right x up) onto surfaces facing it)
+          (paints the image's alpha if it has transparency, else its brightness: white paints)
+          text and decal project along -(right x up) onto the surface nearest to center along
+          that axis (center may sit off the surface, in front or behind), painting only the
+          first surface each ray meets within "depth" of it (default: half the rectangle's
+          diagonal) and facing within max_angle. Place them on baked-detail views (see
+          painter_surface_view) so they miss pockets and holes the low-poly does not show.
       {"reference": {"ref_id": "r1", "mode": "color|dark_lines|luma", "color": "#rrggbb", "tol": 0.15}}
           (values taken from a reference picture registered with painter_surface_reference)
       Wear and grime (seam-free; painter_surface_build turns them into Painter's own generators):

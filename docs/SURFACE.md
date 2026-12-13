@@ -130,9 +130,21 @@ Checked live: Painter keeps the 16-bit precision and reads both depths the same 
   evaluate on fully mirrored texture sets.
 * Decal images paint their alpha when they have transparency (RGBA, LA, a palette with a
   transparent colour) and their brightness otherwise (L, RGB, 16-bit grey, 1-bit, or an
-  alpha that is opaque everywhere): white paints, black does not. A layer that paints
-  nothing says so in the self-check, and for a decal why (an empty image, a projector that
-  meets no surface, or other terms removing it).
+  alpha that is opaque everywhere): white paints, black does not.
+* `text` and `decal` are planar projectors looking along `-(right x up)`. `center` need not
+  lie on the surface: the projector snaps to the surface nearest to `center` along that
+  axis (in front of it or behind it) that faces it within `max_angle` (if nothing under
+  `center` does, a hole, the nearest such surface under the rectangle). It reaches `depth`
+  world units in front of and behind that surface (default: half the rectangle's diagonal)
+  and paints only the first surface each ray meets, so the far wall of a hollow part or a
+  second object behind stays clean. Before, it took surfaces within half the rectangle's
+  longer side of `center` itself: text 2.8 units off a receiver painted at height 1 and
+  vanished at height 0.8.
+* Every term of a mask that covers nothing is named in the self-check with its likely cause
+  (`'Markings': union item 3 (text 'SAFE') covers nothing: it lands on no surface ...`; an
+  empty image, a projector that meets no surface, an unknown part name, other factors of a
+  product removing it), not only a layer that paints nothing at all. Only the deepest empty
+  term is named: a product emptied by one factor names that factor.
 * Paint normals are continuous across UV seams (many assets split shading normals there),
   hard edges sharper than 50 degrees stay hard.
 * Edge wear skips edges the model shades smoothly (`respect_smoothing`), so low-poly smooth
