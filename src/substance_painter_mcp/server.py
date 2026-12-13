@@ -1892,7 +1892,9 @@ def painter_audit() -> str:
     """Tidy-up report before hand-off or export: default-named layers ("Fill layer 3"),
     hidden and zero-opacity layers, empty groups, duplicate names, project resources no
     layer uses (including mask images replaced by repaints, which bloat the .spp), and per
-    texture set the resolution, channel count and baked maps."""
+    texture set the resolution, channel count and baked maps. Each example layer comes as
+    {uid, texture_set, path: "Group > Layer"} (as painter_find_layers gives it; a name may
+    hold "/"), duplicates as {texture_set, group, name, uids}."""
     return _call("project.audit", {}, timeout=120)
 
 

@@ -67,11 +67,36 @@ def test_audit_counts_and_names_leftover_masks():
            "resource://project0/logo"]
     a = RV.audit(_tree(), res, ["resource://project0/claude_Lines_Body_2"])
     assert a["layers"] == 4
-    assert a["default_named_layers"] == {"count": 1, "examples": ["Body/Weathering/Fill layer 2"]}
-    assert a["hidden_layers"]["count"] == 1 and a["zero_opacity_layers"]["examples"] == ["Body/Empty"]
-    assert a["empty_groups"]["examples"] == ["Body/Empty"]
+    assert a["default_named_layers"] == {"count": 1, "examples": [
+        {"uid": 4, "texture_set": "Body", "path": "Weathering > Fill layer 2"}]}
+    empty = [{"uid": 5, "texture_set": "Body", "path": "Empty"}]
+    assert a["hidden_layers"]["count"] == 1 and a["zero_opacity_layers"]["examples"] == empty
+    assert a["empty_groups"]["examples"] == empty
     assert a["unused_project_resources"]["count"] == 2 and a["unused_mask_images_from_this_tool"] == 1
     assert "File > Clean" in a["cleanup"]
+
+
+def test_audit_paths_survive_names_with_slashes():
+    """Seen on Painter 12.2: paths joined with "/" made the layer "metal/rubber (stock and grip)"
+    read like a layer "rubber (stock and grip)" in a group "metal". The structure decides
+    parents, empty groups and duplicates; each example names its uid and a " > " path, as
+    painter_find_layers does."""
+    tree = {"Body": [
+        {"uid": 1, "name": "metal", "type": "GroupLayer", "sub_layers": [
+            {"uid": 2, "name": "rubber (stock and grip)", "type": "FillLayer", "visible": False}]},
+        {"uid": 3, "name": "metal/rubber (stock and grip)", "type": "FillLayer", "visible": False},
+        {"uid": 4, "name": "decals", "type": "GroupLayer", "sub_layers": [
+            {"uid": 5, "name": "a/b", "type": "PaintLayer"}]},
+        {"uid": 6, "name": "x", "type": "FillLayer"}, {"uid": 7, "name": "x", "type": "FillLayer"}]}
+    a = RV.audit(tree, [], [])
+    assert a["hidden_layers"]["examples"] == [
+        {"uid": 2, "texture_set": "Body", "path": "metal > rubber (stock and grip)"},
+        {"uid": 3, "texture_set": "Body", "path": "metal/rubber (stock and grip)"}]
+    assert a["empty_groups"] == {"count": 0}                 # "decals" holds "a/b"
+    assert a["duplicate_names_in_same_group"]["examples"] == [
+        {"texture_set": "Body", "group": None, "name": "x", "uids": [6, 7]}]
+    # snapshots and workflow lookups keep their "Body/Group/Layer" keys
+    assert RV.flatten(tree)[3]["path"] == "Body/metal/rubber (stock and grip)"
 
 
 def test_uv_report_flags_real_problems(tmp_path):
