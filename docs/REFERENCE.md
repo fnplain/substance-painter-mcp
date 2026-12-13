@@ -350,13 +350,21 @@ localhost: whoever reaches it can drive Painter.
   `async_utils`, `baking`, `colormanagement`, `display`, `event`, `export`, `layerstack`,
   `logging`, `project`, `properties`, `resource`, `source`, `textureset`) and import
   `math`, `cmath`, `json`, `re`, `colorsys`, `itertools`, `functools`, `collections`,
-  `statistics`, `random`, `datetime`, `fractions` and `decimal`. Not allowed: any other
-  import, `open` and other file access, `eval` / `exec`, `type`, `getattr`, classes,
-  generators, `async`, `match`, names or attributes starting with `_`, `str.format` (use
-  f-strings), `substance_painter.js` and `substance_painter.ui`, and Painter calls that open,
+  `statistics`, `random`, `datetime`, `fractions`, `decimal` and `dataclasses` (only
+  `replace` and `is_dataclass`). Not allowed: any other import, `open` and other file
+  access, `eval` / `exec`, `type` (use `isinstance`, or `type_name(obj)` for the class name
+  as a string), `setattr`, classes, generators, `async`, `match`, names or attributes
+  starting with `_`, `str.format` (use f-strings), `substance_painter.js` and
+  `substance_painter.ui`, and Painter calls that open,
   write or import a file chosen by the caller (`project.open` / `save_as` / `close`,
   `export.export_project_textures` / `export_mesh`, `resource.import_*`, shelves, smart
-  material export). Those have tools that check the path. Assign to `result` to return a
+  material export). Those have tools that check the path. `getattr` allows the same names
+  as `obj.name`. Attribute stores may set properties an object's class defines and the
+  declared fields of Painter's parameter dataclasses (projection, symmetry, effect and
+  geometry-mask parameters), to plain data only: numbers, strings, `None`, Painter enums and
+  parameter objects, or lists and tuples of those. Edit projection parameters with
+  `pr = node.get_projection_parameters()`, `pr.uv_transformation.scale = [2.0, 2.0]`, then
+  `node.set_projection_parameters(pr)`. Assign to `result` to return a
   value; `print` output comes back as `output`. A run stops after `timeout` seconds
   (default 30, at most 120).
 * `full`: any Python, as before.
