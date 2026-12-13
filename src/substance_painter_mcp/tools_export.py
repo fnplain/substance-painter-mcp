@@ -50,6 +50,7 @@ def painter_export(preset: str | None = "pbr_metal_rough", out_dir: str | None =
       ambientOcclusion, diffuse, specular, glossiness, user0..), "mesh:<baked map>",
       "virtual:<converted map>" (Normal_OpenGL, Normal_DirectX, AO_Mixed, Glossiness, Diffuse,
       Specular, f0), "black" / "white"; ".r" etc. takes one component; "a|b" = first available.
+      A map's own "format" / "bit_depth" win over the options below.
 
     Options: out_dir (default: the project's export folder), size (power of two; default
     each set's own), file_format (png, tga, jpeg, exr, tiff, psd, ...), bit_depth (8, 16,
@@ -59,8 +60,10 @@ def painter_export(preset: str | None = "pbr_metal_rough", out_dir: str | None =
     shader_params (also write the shader parameters JSON), dry_run (list the files Painter
     would write, write nothing).
 
-    Returns the files per texture set, missing_files (expected but not written), empty_files
-    and omitted_channels (sources a set lacks, left out of its files).
+    Returns the files per texture set, missing_files (expected but not written), empty_files,
+    omitted_channels (sources a set lacks, left out of its files) and bit_depth_check: each
+    written PNG / TIFF / EXR header is read back, and a file at another depth than asked is
+    listed in warnings. (Pillow opens 16-bit colour PNGs as 8-bit "RGB": trust the check.)
     """
     try:
         params: dict[str, Any] = {"padding": padding, "dry_run": dry_run}

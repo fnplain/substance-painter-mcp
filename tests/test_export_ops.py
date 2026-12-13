@@ -63,8 +63,8 @@ def test_export_options_reach_painter(P):
     assert [e["rootPath"] for e in cfg["exportList"]] == ["Wings"]
     assert cfg["exportList"][0]["filter"] == {"uvTiles": [[1, 0]]}
     glob = cfg["exportParameters"][0]["parameters"]
-    assert glob == {"fileFormat": "tga", "dithering": False, "sizeLog2": 9, "paddingAlgorithm": "passthrough",
-                    "dilationDistance": 8}
+    assert glob == {"fileFormat": "tga", "bitDepth": "8", "dithering": False, "sizeLog2": 9,
+                    "paddingAlgorithm": "passthrough", "dilationDistance": 8}
     with pytest.raises(P.OpError, match="power of two"):
         P.call("export.run", preset="unreal", size=1000)
     with pytest.raises(P.OpError, match="exr cannot be written at 8"):
@@ -113,6 +113,28 @@ def test_inline_maps_and_their_errors(P):
         P.call("export.run", maps=[{"file": "a", "channels": {"RGB": "basecolor", "G": "roughness"}}])
     with pytest.raises(P.OpError, match="Give a preset"):
         P.call("export.run")
+
+
+def test_written_bit_depth_is_checked_against_what_was_asked(P):
+    """The field report's export, then the same with a Painter that writes 8 bit whatever it
+    is asked: the result must say so, never report a silent success."""
+    maps = [{"file": "h", "channels": {"RGB": "height"}, "format": "png"}]
+    out = P.call("export.run", maps=maps, bit_depth="16", texture_sets=["Body"], out_dir=str(P.tmp / "a"))
+    assert out["bit_depth_check"] == {"checked": 1, "mismatches": []} and "warnings" not in out
+    assert "Pillow" in out["bit_depth_note"]          # why a viewer may still say "RGB"
+    P.state["written_depth"] = "8"
+    out = P.call("export.run", maps=[{**maps[0], "bit_depth": "16"}], texture_sets=["Body"],
+                 out_dir=str(P.tmp / "b"))
+    assert out["bit_depth_check"]["mismatches"] == [
+        {"file": str(P.tmp / "b" / "h.png"), "asked": "16", "written": "8"}]
+    assert "h.png (8 bit, asked 16)" in out["warnings"][0]
+    # Painter presets: the depth comes from the preset's own map, file names matched by template
+    out = P.call("export.run", preset="PBR Metallic Roughness", texture_sets=["Body"],
+                 out_dir=str(P.tmp / "c"))
+    assert out["bit_depth_check"]["checked"] == len(out["files"]["Body"])
+    del P.state["written_depth"]
+    out = P.call("export.run", preset="pbr_metal_rough", out_dir=str(P.tmp / "d"))
+    assert out["bit_depth_check"]["checked"] == out["written"] and not out["bit_depth_check"]["mismatches"]
 
 
 def test_list_and_show_presets(P):

@@ -70,14 +70,28 @@ def _available(kind: str, name: str, info: dict) -> bool:
     return True
 
 
-def readback_config(ts_info: dict[str, dict], maps: list[str], size: int, out_dir: str) -> tuple[dict, list, dict]:
+#: maps whose values are measurements, not colours: 8 bit is too coarse for them (a baked
+#: position map holds the bounding box in 0..1, so 8 bit is 1/255 of the object's size)
+DEEP_MAPS = {"height", "displacement", "position", "world_space_normals"}
+
+
+def readback_config(ts_info: dict[str, dict], maps: list[str], size: int, out_dir: str,
+                    fmt: str | None = None, bit_depth: str | None = None) -> tuple[dict, list, dict]:
     """Config exporting ``maps`` for each texture set in ``ts_info``
     ({name: {"channels": [srcMapName], "mesh_maps": [srcMapName], "tiles": bool}}).
+
+    ``fmt`` (default png) and ``bit_depth`` apply to every map; without ``bit_depth``,
+    DEEP_MAPS get the format's deepest integer or float depth (16 for png, 32f for exr) and
+    the rest its first (8 for png).
 
     Returns (config, expected, skipped): ``expected`` = [{"texture_set", "map", "tag"}],
     ``skipped`` = {texture set: [maps it does not have]}.
     """
+    fmt = norm_format(fmt) or "png"
+    bit_depth = norm_bit_depth(bit_depth, fmt)
+    depths = FORMATS[fmt]
     presets, export_list, expected, skipped = [], [], [], {}
+    all_maps: list[dict] = []
     for i, (ts, info) in enumerate(ts_info.items()):
         out_maps = []
         for spec in maps:
@@ -87,19 +101,21 @@ def readback_config(ts_info: dict[str, dict], maps: list[str], size: int, out_di
                 continue
             grey = kind == "doc" and name not in _COLOUR
             tag = _tag(kind, name)
+            bits = bit_depth or (depths[-1] if name in DEEP_MAPS else depths[0])
             out_maps.append({"fileName": f"$textureSet__{tag}" + (".$udim" if info.get("tiles") else ""),
                              "channels": _src(kind, name, grey),
-                             "parameters": _params(size, 16 if name in ("height", "displacement") else 8)})
+                             "parameters": {**_params(size, fmt=fmt), "bitDepth": bits}})
             expected.append({"texture_set": ts, "map": spec, "tag": tag})
         if out_maps:
             presets.append({"name": f"{_PRESET}_{i}", "maps": out_maps})
+            all_maps += out_maps
             export_list.append({"rootPath": ts, "exportPreset": f"{_PRESET}_{i}"})
     cfg = {"exportPath": out_dir, "exportShaderParams": False,
            "defaultExportPreset": presets[0]["name"] if presets else _PRESET,
            "exportPresets": presets, "exportList": export_list,
-           # no bitDepth here: the global entry overrides each map's own (confirmed live: height
-           # asked for at 16 bit came out 8 bit while this carried "8")
-           "exportParameters": [{"parameters": {k: v for k, v in _params(size).items() if k != "bitDepth"}}]}
+           # bitDepth only when every map has the same: the global entry overrides each map's
+           # own (confirmed live: height asked for at 16 bit came out 8 bit while this carried "8")
+           "exportParameters": [{"parameters": _shared(all_maps, _params(size, fmt=fmt))}]}
     return cfg, expected, skipped
 
 
@@ -233,10 +249,13 @@ class FileSpec:
     available (instead of reporting it as omitted)."""
 
     def __init__(self, template: str, channels: list, params: dict | None = None,
-                 label: str | None = None, optional: bool = False):
+                 label: str | None = None, optional: bool = False, explicit: bool = False):
         self.template, self.channels = template, channels
         self.params, self.optional = dict(params or {}), optional
         self.label = label or template
+        # explicit: ``params`` were asked for by the caller (a map's own format / bit depth),
+        # so they win over the export-wide ones; a profile's (16-bit height) give way
+        self.explicit = explicit
 
     def resolve(self, info: dict) -> tuple[list[dict], list[str], list[str]]:
         """-> (Painter channel entries, used "dest=source", omitted descriptions)."""
@@ -320,7 +339,7 @@ def file_from_spec(spec: dict, default_template: str | None = None) -> FileSpec:
     if dith is not None:
         params["dithering"] = bool(dith)
     label = spec.get("label") or template.replace("$textureSet_", "")
-    return FileSpec(template, entries, params, label=label)
+    return FileSpec(template, entries, params, label=label, explicit=True)
 
 
 def everything(files: list[FileSpec]) -> dict:
@@ -489,20 +508,64 @@ def profile_files(profile: str, ts_info: dict[str, dict] | None = None) -> list[
     return files
 
 
+def file_params(f: FileSpec, fmt: str | None, bit_depth: str | None) -> dict[str, str]:
+    """The format and bit depth one file is written with. A map's own explicit choice wins,
+    then the export-wide ``bit_depth``, then a profile's default (dropped when the format
+    cannot hold it), then the format's first depth. Raises when an explicit depth does not
+    fit the file's format."""
+    own_fmt = f.params.get("fileFormat")
+    the_fmt = own_fmt or fmt or "png"
+    own = f.params.get("bitDepth")
+    if own and own not in FORMATS[the_fmt]:
+        if f.explicit:
+            raise ValueError(f"{f.label}: {the_fmt} cannot be written at {own} bit "
+                             f"(it takes {', '.join(FORMATS[the_fmt])})")
+        own = None
+    if f.explicit and own:
+        bits = own
+    elif bit_depth:
+        if bit_depth not in FORMATS[the_fmt]:
+            raise ValueError(f"{f.label}: {the_fmt} cannot be written at {bit_depth} bit (it "
+                             f"takes {', '.join(FORMATS[the_fmt])}); give that map its own "
+                             "bit_depth or format")
+        bits = bit_depth
+    else:
+        bits = own or FORMATS[the_fmt][0]
+    out = {"bitDepth": bits}
+    if own_fmt or fmt:
+        out["fileFormat"] = the_fmt
+    return out
+
+
+def _shared(maps: list[dict], base: dict) -> dict:
+    """The global ``exportParameters`` entry: ``base``, with format, bit depth and dithering
+    only when every map has the same. Painter lets this entry override each map's own parameters (confirmed
+    live: a global bitDepth "8" turned a 16-bit height into 8 bit), so a value that differs
+    between maps must stay out of it, or one map's choice is lost."""
+    out = dict(base)
+    for key in ("fileFormat", "bitDepth", "dithering"):
+        values = {m["parameters"].get(key) for m in maps}
+        if len(values) == 1 and None not in values:
+            out[key] = values.pop()
+        else:
+            out.pop(key, None)
+    return out
+
+
 def build_config(files: list[FileSpec], ts_info: dict[str, dict], out_dir: str, size: int | None = None,
                  fmt: str | None = "png", padding: str = "infinite", bit_depth: str | None = None,
                  dilation: int | None = None, dithering: bool | None = None, name: str = _PRESET,
                  uv_tiles: list | None = None) -> tuple[dict, list, dict]:
     """Export config writing ``files`` for each texture set in ``ts_info``. A source a texture
     set lacks is left out of its file (listed in ``omitted``); a file left with nothing but
-    alpha is not written. Per-file parameters (a 16-bit height) give way to an explicit
-    ``bit_depth`` and are dropped when ``fmt`` cannot hold them.
+    alpha is not written. Format and bit depth per file: see file_params.
 
     Returns (config, expected [{"texture_set", "file" (stem), "channels"}], omitted)."""
     fmt = norm_format(fmt) if fmt else None
-    bit_depth = norm_bit_depth(bit_depth, fmt)
+    bit_depth = norm_bit_depth(bit_depth)
     padding = norm_padding(padding)
     presets, export_list, expected, omitted = [], [], [], {}
+    all_maps: list[dict] = []
     for i, (ts, info) in enumerate(ts_info.items()):
         maps = []
         for f in files:
@@ -511,22 +574,14 @@ def build_config(files: list[FileSpec], ts_info: dict[str, dict], out_dir: str, 
                 omitted.setdefault(ts, []).extend(missing)
             if not any(c["destChannel"] in "RGBL" for c in chans):
                 continue                      # nothing but (maybe) alpha: skip the file
-            p = _params(size or int(info.get("size") or 2048), fmt=fmt or "png", padding=padding)
+            p = _params(size or int(info.get("size") or 2048), padding=padding)
             if size is None and not info.get("size"):
                 p.pop("sizeLog2")
             p.pop("bitDepth")
-            if fmt is None:
-                p.pop("fileFormat")
-            else:
-                p["bitDepth"] = FORMATS[fmt][0]       # each file states its depth
-            for k, v in f.params.items():
-                if k == "bitDepth":
-                    the_fmt = f.params.get("fileFormat") or fmt or "png"
-                    if v not in FORMATS.get(the_fmt, ()):
-                        continue
-                p[k] = v
-            if bit_depth:
-                p["bitDepth"] = bit_depth
+            p.pop("fileFormat")
+            p.update(file_params(f, fmt, bit_depth))
+            if "dithering" in f.params:
+                p["dithering"] = f.params["dithering"]
             if dilation is not None:
                 p["dilationDistance"] = int(dilation)
             if dithering is not None:
@@ -538,28 +593,24 @@ def build_config(files: list[FileSpec], ts_info: dict[str, dict], out_dir: str, 
                              "channels": used})
         if maps:
             presets.append({"name": f"{name}_{i}", "maps": maps})
+            all_maps += maps
             entry: dict[str, Any] = {"rootPath": ts, "exportPreset": f"{name}_{i}"}
             if uv_tiles and info.get("tiles"):
                 entry["filter"] = {"uvTiles": uv_tiles}
             export_list.append(entry)
-    base = _params(size or 2048, fmt=fmt or "png", padding=padding)
+    base = _params(size or 2048, padding=padding)
     if size is None:
         base.pop("sizeLog2")
-    if fmt is None:
-        base.pop("fileFormat")
-    base.pop("bitDepth")
-    if bit_depth:
-        base["bitDepth"] = bit_depth
     if dilation is not None:
         base["dilationDistance"] = int(dilation)
     if dithering is not None:
         base["dithering"] = bool(dithering)
+    if fmt is None:
+        base.pop("fileFormat")
     cfg = {"exportPath": out_dir, "exportShaderParams": False,
            "defaultExportPreset": presets[0]["name"] if presets else name,
            "exportPresets": presets, "exportList": export_list,
-           # no bitDepth unless asked: the global entry overrides each map's own (confirmed
-           # live: height asked for at 16 bit came out 8 bit while this carried "8")
-           "exportParameters": [{"parameters": base}]}
+           "exportParameters": [{"parameters": _shared(all_maps, base)}]}
     return cfg, expected, omitted
 
 

@@ -35,7 +35,7 @@ import substance_painter.export as export
 import substance_painter.resource as resource
 import substance_painter.textureset as textureset
 
-from . import exportcfg, gltfpack, marshal, spexp
+from . import exportcfg, gltfpack, imagehead, marshal, spexp
 from .ops import _require_project, _texture_set_info, _try
 from .registry import OpError, op, require
 
@@ -296,6 +296,43 @@ def explain_missing(missing: list[str], listed: dict[str, list[str]],
     return still, skipped
 
 
+def asked_depths(config: dict[str, Any], written: dict[str, list[str]],
+                 preset_maps: list[dict[str, Any]] | None = None) -> list[tuple[str, str | None]]:
+    """(path, bit depth the config asked for, or None) for each written file: the global
+    ``exportParameters`` entry's, else the depth of the preset map the file name comes from."""
+    glob: dict[str, Any] = {}
+    for rule in config.get("exportParameters") or []:
+        if not rule.get("filter"):
+            glob.update(rule.get("parameters") or {})
+    inline = {p["name"]: p["maps"] for p in config.get("exportPresets") or []}
+    preset_of = {str(e.get("rootPath", "")).split("/")[0]: e.get("exportPreset")
+                 for e in config.get("exportList") or []}
+    out: list[tuple[str, str | None]] = []
+    for ts, paths in written.items():
+        name = preset_of.get(ts) or config.get("defaultExportPreset")
+        maps = inline.get(name) or preset_maps or []
+        for path in paths:
+            asked = glob.get("bitDepth")
+            if asked is None:
+                stem = os.path.splitext(os.path.basename(path))[0]
+                hits = ([m for m in maps if _template_match(str(m.get("fileName") or ""), ts, stem)]
+                        or [m for m in maps
+                            if _template_match(str(m.get("fileName") or ""), ts, stem, True)])
+                if hits:
+                    best = max(hits, key=lambda m: len(str(m.get("fileName") or "")))
+                    asked = (best.get("parameters") or {}).get("bitDepth")
+            out.append((path, str(asked) if asked else None))
+    return out
+
+
+def depth_report(config: dict[str, Any], written: dict[str, list[str]],
+                 preset_maps: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Read each written file's header and compare its bit depth with what was asked
+    (imagehead.check): {"checked", "mismatches", "warnings"?, "note"?}."""
+    files = [(p, a) for p, a in asked_depths(config, written, preset_maps) if os.path.isfile(p)]
+    return imagehead.check(files)
+
+
 def run_export(built: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
     t0 = time.time()
     config = built["config"]
@@ -339,6 +376,12 @@ def run_export(built: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
     out.update({"status": status, "message": str(_try(lambda: result.message) or ""),
                 "files": written, "written": len(present), "missing_files": missing, "empty_files": empty,
                 "bytes": sum(os.path.getsize(p) for p in present), "seconds": round(time.time() - t0, 2)})
+    depths = depth_report(config, written, built.get("preset_maps"))
+    out["bit_depth_check"] = {k: depths[k] for k in ("checked", "mismatches") if k in depths}
+    if depths.get("warnings"):
+        out.setdefault("warnings", []).extend(depths["warnings"])
+    if depths.get("note"):
+        out["bit_depth_note"] = depths["note"]
     if "cancel" in status.lower():
         out["note"] = "the export was cancelled in Painter; the files listed were written before that"
     return out

@@ -75,6 +75,46 @@ def read_spexp(data: bytes) -> list[dict[str, Any]]:
     return out
 
 
+def _map_for(maps, ts_name, path):
+    stem = os.path.splitext(os.path.basename(path))[0]
+    for m in maps:
+        base = m["fileName"].replace("$textureSet", ts_name).replace("$mesh", "fakemesh")
+        base = base.replace("$colorSpace", "sRGB").replace("(", "").replace(")", "")
+        base = base.replace(".$udim", "").replace("$udim", "")
+        if stem == base or stem.rsplit(".", 1)[0] == base:
+            return m
+    return None
+
+
+def png_header(depth: int, colour_type: int, w: int = 4, h: int = 4) -> bytes:
+    """A PNG signature and IHDR chunk (enough for a header check), then a fake body."""
+    import struct
+    import zlib
+
+    body = b"IHDR" + struct.pack(">IIBBBBB", w, h, depth, colour_type, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + body
+            + struct.pack(">I", zlib.crc32(body)) + b"fake")
+
+
+def exr_header(pixel_type: int, names=("B", "G", "R")) -> bytes:
+    import struct
+
+    chl = b"".join(n.encode() + b"\0" + struct.pack("<iB3xii", pixel_type, 0, 1, 1) for n in names) + b"\0"
+    return (b"\x76\x2f\x31\x01" + struct.pack("<i", 2) + b"channels\0chlist\0"
+            + struct.pack("<i", len(chl)) + chl + b"\0fake")
+
+
+def image_bytes(fmt: str, depth: Any, dests: set) -> bytes:
+    """What the fake Painter writes: a real header with the asked depth, a fake body."""
+    depth = str(depth or "8")
+    if fmt == "png":
+        ctype = (4 if "A" in dests else 0) if "L" in dests or not dests else (6 if "A" in dests else 2)
+        return png_header(16 if depth == "16" else 8, ctype)
+    if fmt == "exr":
+        return exr_header(2 if depth == "32f" else 1)
+    return b"fake " + fmt.encode()
+
+
 def install() -> dict[str, Any]:
     S = F.STATE
     mods = sys.modules
@@ -239,10 +279,22 @@ def install() -> dict[str, Any]:
     def export_textures(config):
         files = listing(config, writing=True)
         S["exports"].append(json.loads(json.dumps(config)))
-        for paths in files.values():
+        glob = {}
+        for rule in config.get("exportParameters") or []:
+            if not rule.get("filter"):
+                glob.update(rule.get("parameters") or {})
+        for (ts_name, _), paths in files.items():
+            entry = next(e for e in config["exportList"] if e["rootPath"] == ts_name)
+            maps, _inline = preset_maps(config, entry)
             for p in paths:
                 Path(p).parent.mkdir(parents=True, exist_ok=True)
-                Path(p).write_bytes(b"\x89PNG fake")
+                m = _map_for(maps, ts_name, p)
+                params = {**((m or {}).get("parameters") or {}), **glob}   # global wins, as live
+                dests = {c["destChannel"] for c in (m or {}).get("channels") or []}
+                render = S.get("render")
+                data = render(ts_name, m, params, p) if render else None
+                Path(p).write_bytes(data if data is not None else image_bytes(
+                    os.path.splitext(p)[1][1:], S.get("written_depth") or params.get("bitDepth"), dests))
         return types.SimpleNamespace(status=ex.ExportStatus.Success, message="", textures=files)
 
     ex.export_project_textures = export_textures
