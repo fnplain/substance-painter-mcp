@@ -3,6 +3,7 @@
 Everything here runs without Painter: the export configs are pure data, and the read-back
 is fed PNGs written by the test instead of ones exported by Painter."""
 import importlib.util
+import json
 import os
 import sys
 from pathlib import Path
@@ -301,3 +302,42 @@ def test_resend_skips_unchanged_masks(tmp_path):
     a, b = res["layers"]
     assert "unchanged" not in a
     assert b["unchanged"] == ["M"] and b["fill_changed"] is True
+
+
+@pytest.mark.parametrize("factor", [2, 0.5])
+def test_readback_at_another_size_than_the_atlas(tmp_path, factor):
+    """painter_surface_readback(size=2048) on a 1024 atlas failed with "index 1066 is out of
+    bounds for axis 0 with size 1024" (the baked occlusion's seam check)."""
+    s = _session(tmp_path)
+    at = s.atlases["M"]
+    size = int(at.res * factor)
+    s.compile({"layers": [{"name": "base", "fill": {"basecolor": "#808080"}, "mask": "all"},
+                          {"name": "red", "fill": {"basecolor": "#ff0000"}, "mask": {"parts": ["Left"]}}]},
+              str(tmp_path / "out"))
+    colour = (np.clip(s.preview["M"][..., :3], 0, 1) * 255 + 0.5).astype(np.uint8)
+    lo, hi = s.mesh.V.min(0), s.mesh.V.max(0)
+    pos = np.stack([at.image(((at.P - lo) / np.maximum(hi - lo, 1e-9))[:, a]) for a in range(3)], -1)
+    ao = at.image(np.full(at.N, 0.8, np.float32))
+    maps = {"basecolor": colour, "mesh:ambient_occlusion": (ao * 255 + 0.5).astype(np.uint8),
+            "mesh:curvature": np.full(ao.shape, 128, np.uint8), "mesh:position": (pos * 255 + 0.5).astype(np.uint8)}
+    files = []
+    for spec, arr in maps.items():
+        img = Image.fromarray(arr).resize((size, size), Image.BILINEAR)
+        files.append({"texture_set": "M", "map": spec,
+                      "files": {"": _png(tmp_path, spec.replace(":", "_") + ".png", np.asarray(img))}})
+    r = s.readback(files)
+    assert sorted(r["maps"]) == sorted(maps)
+    assert r["baked_occlusion_seams"]["M"]["agrees"]
+    assert r["atlas_vs_painter_position"]["M"]["agrees"]
+    assert r["compare"]["M"]["share_off"] < 0.03
+    v = s.view("top", "painter", px=200, labels=False, grid=False)
+    assert os.path.getsize(v["image"]) > 0
+
+
+def test_readback_size_must_be_a_power_of_two():
+    from substance_painter_mcp import server
+
+    fn = getattr(server.painter_surface_readback, "fn", server.painter_surface_readback)
+    for bad in (2000, 0, 16384, True):
+        assert "power of two" in json.loads(fn(size=bad)[0])["error"]
+    assert "power of two" not in json.loads(fn(size=2048)[0])["error"]   # refused later: no mesh loaded

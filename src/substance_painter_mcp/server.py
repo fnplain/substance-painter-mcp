@@ -1553,10 +1553,14 @@ def painter_surface_readback(maps_json: str | list[Any] | None = None, size: int
             normal_base) and converted maps as "virtual:<name>" (Normal_OpenGL, AO_Mixed).
             Default: basecolor, roughness, metallic, height, baked AO and curvature.
             Maps a texture set does not have are skipped and listed.
-        size: export resolution (power of two). 1024 is enough to judge a result.
+        size: export resolution, a power of two from 16 to 8192 (it need not match the
+            texture set's or the engine's resolution). 1024 is enough to judge a result.
         view: render this view of the real base colour straight away (null to skip).
     """
     try:
+        if isinstance(size, bool) or not isinstance(size, int) or not 16 <= size <= 8192 \
+                or size & (size - 1):
+            raise ValueError(f"size must be a power of two from 16 to 8192, not {size!r}")
         S = _surface()
         S.need()
         params: dict[str, Any] = {"size": size}
