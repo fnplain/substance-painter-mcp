@@ -752,3 +752,33 @@ def test_texture_set_names_are_read_as_properties_without_the_deprecated_call(P,
     # older Painter: name is only a method, and it is still called
     monkeypatch.undo()
     assert ops._tsname(F.STATE["sets"][1]) == "Wings"
+
+
+def test_surface_paint_names_its_mask_effect_after_the_mask(P, tmp_path, monkeypatch):
+    """The mask effect of every painter_surface_paint layer was called "lines (bitmap)",
+    also for text and decals. It is now named after what it holds, and a layer is still found
+    by name (server restarted, no uid) whether it was made before or after the change."""
+    from substance_painter_mcp.surface.compose import effect_name
+    from substance_painter_mcp_bridge import panels
+
+    monkeypatch.setattr(panels, "_apply_fill", lambda node, spec: [])   # channels: not under test
+
+    png = tmp_path / "m.png"
+    png.write_bytes(b"\x89PNG")
+    name = effect_name({"text": {"text": "AREA-51 ARMORY", "center": [0, 0, 0], "right": [1, 0, 0],
+                                 "up": [0, 1, 0], "height": 1}})
+    assert name == "text 'AREA-51 ARMORY' (bitmap)"
+    layer = {"name": "Markings", "masks": {"Body": str(png)}, "fill": {"basecolor": "#ffffff"}, "effect_name": name}
+    first = P.call("surface.apply", layers=[layer])["layers"][0]["texture_sets"]["Body"]
+    effects = P.node(first).mask_effects()
+    assert [e.get_name() for e in effects] == [name]
+    # a re-send without the uid finds the same layer, and the effect follows the new mask
+    new = effect_name({"union": [{"text": {"text": "SAFE"}}, {"text": {"text": "SEMI"}}]})
+    again = P.call("surface.apply", layers=[dict(layer, effect_name=new)])["layers"][0]["texture_sets"]["Body"]
+    assert again == first and [e.get_name() for e in P.node(first).mask_effects()] == [new]
+    # a layer painted before the change ("lines (bitmap)") is still recognised as ours
+    P.node(first).mask_effects()[0].set_name("lines (bitmap)")
+    assert P.call("surface.apply", layers=[layer])["layers"][0]["texture_sets"]["Body"] == first
+    # painter_surface_build's layers are not taken over
+    P.node(first).mask_effects()[0].set_name("shape (bitmap)")
+    assert P.call("surface.apply", layers=[layer])["layers"][0]["texture_sets"]["Body"] != first

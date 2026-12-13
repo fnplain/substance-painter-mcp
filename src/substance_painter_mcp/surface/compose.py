@@ -774,7 +774,7 @@ class Compiler:
             (op, a), = node.items()
             narrowed = not stats[i][2]
             where = "its mask" if i == 0 else label
-            out.append(f"'{name}': {where} ({_describe(node)}) covers nothing: {self._term_reason(op, a, narrowed)}")
+            out.append(f"'{name}': {where} ({describe_mask(node)}) covers nothing: {self._term_reason(op, a, narrowed)}")
         if empty and not out:
             out.append(f"'{name}' paints nothing on any texture set (coverage 0): check the mask's coordinates "
                        f"and part names")
@@ -987,7 +987,7 @@ def _short(x, n=40) -> str:
     return x if len(x) <= n else x[:n - 1] + "\u2026"
 
 
-def _describe(expr) -> str:
+def describe_mask(expr) -> str:
     """A short name for a mask expression: "text 'SAFE'", "decal logo.png", "parts [Rail]",
     "union of text 'A', text 'B'". Used in warnings and as the name of the mask effect."""
     if expr == "all" or expr is None:
@@ -1015,15 +1015,21 @@ def _describe(expr) -> str:
     if op == "baked":
         return f"baked {a if isinstance(a, str) else (a or {}).get('map')}"
     if op == "invert":
-        return f"invert of {_describe(a)}"
+        return f"invert of {describe_mask(a)}"
     if op in _SUBEXPR and isinstance(a, list):
         kids = [x for x in a if isinstance(x, (dict, str))]
         if op in ("levels", "scale", "threshold") and kids:
-            return f"{op} of {_describe(kids[0])}"
-        names = [_describe(x) for x in kids]
+            return f"{op} of {describe_mask(kids[0])}"
+        names = [describe_mask(x) for x in kids]
         joined = ", ".join(names)
         return f"{op} of {_short(joined, 60)}"
     return op
+
+
+def effect_name(expr) -> str:
+    """Name of the mask effect that holds a compiled mask in Painter: what it shows, then
+    " (bitmap)" (the plugin recognises the layers it made by that suffix)."""
+    return f"{describe_mask(expr)} (bitmap)"
 
 
 def _depth_arg(a) -> float | None:

@@ -607,6 +607,8 @@ class Session:
         masks_by_name = {L.get("name"): L.get("mask", "all") for L in doc.get("layers", [])}
         for L in res["layers"]:
             L["_mask_expr"] = masks_by_name.get(L["name"], "all")
+            # the mask effect in Painter is named after what it holds: "text 'SAFE' (bitmap)"
+            L["effect_name"] = C.effect_name(L["_mask_expr"])
         if doc.get("preview", True):
             self.preview = C.flatten(res, self.atlases, alpha=True)
             self._diff = None

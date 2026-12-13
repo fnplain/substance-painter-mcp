@@ -326,3 +326,18 @@ def test_fill_only_resend_says_the_fill_was_updated(tmp_path):
     assert c["mask"] == "compiled" and c["painter"] == "mask image replaced"
     assert "painter" not in layer_report(res["layers"][0], False)
     assert "cached" not in a
+
+
+def test_layers_carry_a_mask_effect_name_that_says_what_they_hold(tmp_path):
+    from substance_painter_mcp.surface.compose import describe_mask
+
+    s = _session(tmp_path)
+    doc = {"layers": [{"name": "a", "mask": {"parts": ["Left"]}},
+                      {"name": "b", "mask": {"union": [{"disc": {"center": [5, 0, 5], "radius": 1}},
+                                                       {"text": {"text": "XZ123", "center": [5, 0, 5],
+                                                                 "right": [1, 0, 0], "up": [0, 0, -1], "height": 2}}]}}]}
+    a, b = s.compile(doc, str(tmp_path / "o"))["layers"]
+    assert a["effect_name"] == "parts [Left] (bitmap)"
+    assert b["effect_name"] == "union of disc at [5.0, 0.0, 5.0], text 'XZ123' (bitmap)"
+    assert describe_mask({"invert": {"decal": {"image": "/x/logo.png"}}}) == "invert of decal logo.png"
+    assert describe_mask({"levels": [{"noise": {"scale": 3}}, 0.4, 0.6]}) == "levels of noise"

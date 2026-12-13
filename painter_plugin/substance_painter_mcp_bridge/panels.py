@@ -160,7 +160,10 @@ def _texture_set(name: str):
 
 
 def _install_mask(texture_set: str, png: str, name: str, layer_uid=None, fill_spec=None,
-                  group=None) -> dict:
+                  group=None, effect_name: str | None = None) -> dict:
+    """Fill layer ``name`` whose black mask holds ``png`` in a fill effect named
+    ``effect_name`` (what it shows, ending in " (bitmap)"; "lines (bitmap)" for line work).
+    With ``layer_uid`` the existing layer's mask image is swapped instead."""
     # unique, plain resource name: re-importing under an existing name leaves
     # the layer waiting on the old resource (thumbnail spinner, no update)
     safe = "".join(ch if ch.isalnum() else "_" for ch in f"{name}_{texture_set}").strip("_")
@@ -177,6 +180,11 @@ def _install_mask(texture_set: str, png: str, name: str, layer_uid=None, fill_sp
         if eff is None:
             eff = ls.insert_fill(ls.InsertPosition.inside_node(node, ls.NodeStack.Mask))
         eff.set_source(None, rid)
+        if effect_name:
+            try:
+                eff.set_name(effect_name)
+            except Exception:  # noqa: BLE001 - the name is cosmetic
+                pass
         if fill_spec:
             _apply_fill(node, fill_spec)
         return {"layer_uid": node.uid(), "mask_effect_uid": eff.uid(), "resource": str(rid.url()) if hasattr(rid, "url") else str(rid), "updated": True}
@@ -192,8 +200,8 @@ def _install_mask(texture_set: str, png: str, name: str, layer_uid=None, fill_sp
     eff = ls.insert_fill(ls.InsertPosition.inside_node(fill, ls.NodeStack.Mask))
     eff.set_source(None, rid)
     try:
-        eff.set_name("lines (bitmap)")
-    except Exception:
+        eff.set_name(effect_name or "lines (bitmap)")
+    except Exception:  # noqa: BLE001 - the name is cosmetic
         pass
     return {"layer_uid": fill.uid(), "mask_effect_uid": eff.uid(), "channels": channels, "created": True}
 
