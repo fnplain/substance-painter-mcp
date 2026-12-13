@@ -547,6 +547,23 @@ the rest is deterministic and scriptable.
   Exposure, environment rotation and the renderer settings are only in the Display Settings
   panel; neither Python nor JavaScript exposes them.
 
+## Smart materials on another mesh (Painter 12.2, a rifle smart material on a receiver)
+
+* Painter normalises triplanar fill space and the baked Position map by the mesh's **longest
+  bounding-box side**. `project.get_scene_bounding_box()` returns
+  `BoundingBox(dimensions=[19.73, 103.08, 120.87], center=[...], radius=60.43)` (no min / max).
+  A material made on a 329.6 cm mesh came out 2.73x denser on the 120.9 cm one; multiplying
+  every triplanar fill's `uv_transformation.scale` by 120.87 / 329.58 = 0.36674 restored it.
+  Generators that read the Position map follow the size too and cannot be compensated this way.
+* Projection parameters are dataclasses (`TriplanarProjectionParams(filtering_mode,
+  shape_crop_mode, hardness, uv_transformation=UVTransformationParams(scale_mode=Factors,
+  scale=[12.92, 12.92], rotation, offset), projection_3d=Projection3DParams(offset, rotation,
+  scale))`); `get_projection_parameters()` returns a copy, so a change needs
+  `set_projection_parameters()`. The exec sandbox cannot edit them: `projections.scale` does.
+* A `.spsm` carries no source-mesh information. Painted strokes and polygon-fill selections
+  (all 8 group masks of that material) are stored per face / UV of the source mesh and land on
+  unrelated faces of another mesh.
+
 ## Confirmed live on Painter 12.2 (MCP Pro matching tools, two batches on the F.3 scratch copy)
 
 Every step of both batches was undone through the undo stack afterwards with nothing left over.
