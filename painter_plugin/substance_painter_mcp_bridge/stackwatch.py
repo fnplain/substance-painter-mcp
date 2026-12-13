@@ -29,7 +29,7 @@ WATCHED = frozenset({
     "source.set_parameters", "source.apply_preset",
     "resource.import", "resource.import_shelf", "resource.update_outdated",
     "channels.layer", "channels.set", "textureset.set_channel",
-    "surface.apply", "surface.build_native", "mask.lines", "export.maps",
+    "surface.apply", "surface.build_native", "mask.lines", "export.maps", "export.layer",
 })
 
 #: at most this many removed nodes are listed (the count is always given)

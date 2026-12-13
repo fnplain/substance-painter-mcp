@@ -132,7 +132,7 @@ def test_written_bit_depth_is_checked_against_what_was_asked(P):
     out = P.call("export.run", preset="PBR Metallic Roughness", texture_sets=["Body"],
                  out_dir=str(P.tmp / "c"))
     assert out["bit_depth_check"]["checked"] == len(out["files"]["Body"])
-    del P.state["written_depth"]
+    P.state["written_depth"] = None
     out = P.call("export.run", preset="pbr_metal_rough", out_dir=str(P.tmp / "d"))
     assert out["bit_depth_check"]["checked"] == out["written"] and not out["bit_depth_check"]["mismatches"]
 

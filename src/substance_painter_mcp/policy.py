@@ -647,6 +647,7 @@ PATH_PARAMS: dict[str, dict[str, Access]] = {
     "export.preset_save": {"path": "write"},
     "export.preset_read": {"path": "read"},
     "export.mesh": {"path": "write"},
+    "export.layer": {"out_dir": "write"},
 }
 
 #: (op, parameter) pairs whose op expands a leading "~" itself (os.path.expanduser) before

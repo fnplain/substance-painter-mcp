@@ -122,7 +122,11 @@ def install() -> dict[str, Any]:
     pj = mods["substance_painter.project"]
     rs = mods["substance_painter.resource"]
     S.update({"presets": {}, "exports": [], "triangulated": False, "tessellation": False, "created": None,
-              "open": True, "default_export": None, "gltf_materials": None})
+              "open": True, "default_export": None, "gltf_materials": None,
+              # what written files hold: "render"(ts, map, parameters, path) -> bytes, or a
+              # header with "written_depth" (a Painter that ignores the asked depth), else
+              # the asked one
+              "render": None, "written_depth": None, "mask_value": 255})
     pj.is_open = lambda: S["open"]
     S["dirty"] = False
     S["session_imports"] = []

@@ -184,13 +184,63 @@ def painter_find_layers(name: str | None = None, type: str | None = None,  # noq
     return _call("layers.find", params, timeout=120)
 
 
+def mask_probe(call, uid: int, mask: dict[str, Any]) -> dict[str, Any]:
+    """Render a layer's mask (export.layer into a temp folder, deleted afterwards) and say
+    what it holds: coverage, and for a mask with no effects whether anything is painted."""
+    import shutil
+    import tempfile
+
+    from . import layerimage
+
+    tmp = tempfile.mkdtemp(prefix="substance_painter_mcp_probe_")
+    try:
+        got = call("export.layer", {"uid": uid, "part": "mask", "out_dir": tmp, "format": "png",
+                                    "bit_depth": "16"})
+        stats = layerimage.mask_report(got.get("files") or [])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    out: dict[str, Any] = {"coverage": stats.get("coverage"), "probe": stats,
+                           "probe_restored": (got.get("restore") or {}).get("restored")}
+    bg = str(mask.get("background") or "").lower()
+    plain = 0.0 if bg == "black" else 1.0
+    differs = stats.get("texels", 0) > 0 and max(abs(stats["min"] - plain),
+                                                 abs(stats["max"] - plain)) > 0.5 / 255
+    if mask.get("paint_hint", "").startswith("no effects"):
+        # nothing but the background and strokes: anything else than the background is paint
+        out["painted"] = bool(differs)
+    else:
+        out["differs_from_background"] = bool(differs)
+    out["probe_note"] = ("pixels cannot tell Polygon Fill from brush strokes; both are painted "
+                         "texels stored on this mesh's UVs")
+    return out
+
+
 @mcp.tool()
-def painter_inspect_layer(uid: int, deep: bool = False) -> str:
+def painter_inspect_layer(uid: int, deep: bool = False, probe_mask: bool = False) -> str:
     """Everything about one layer or effect: opacity and blending per channel, mask and
     geometry mask, fill sources (colours as #hex, resources, anchors) with projection and
     symmetry, generator / filter parameters, levels / compare / colour-selection settings,
-    instances. deep: its effects and sub-layers too."""
-    return _call("layers.inspect", {"uid": uid, "deep": deep})
+    instances. deep: its effects and sub-layers too.
+
+    mask.may_hold_paint is a guess (the API cannot read mask pixels). probe_mask=true renders
+    the mask through a temporary probe (undone afterwards) and adds mask.coverage and, for a
+    mask with no effects, mask.painted: true / false."""
+    got, err = _call_raw("layers.inspect", {"uid": uid, "deep": deep})
+    if got is None:
+        return err
+    if probe_mask:
+        if not got.get("mask"):
+            got["probe_error"] = "the layer has no mask"
+        else:
+            try:
+                got["mask"].update(mask_probe(lambda op, p: _bridge.call(op, p, timeout=1800),
+                                                 uid, got["mask"]))
+            except BridgeError as exc:
+                got["probe_error"] = f"{exc.kind}: {exc}"
+            except ImportError as exc:
+                got["probe_error"] = f"probing needs numpy and Pillow (the 'surface' extra): {exc}"
+    return json.dumps(got, indent=2, default=str)
+
 
 
 # ---------------------------------------------------------------------------

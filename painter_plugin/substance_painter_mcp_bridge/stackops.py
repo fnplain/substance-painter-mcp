@@ -1795,7 +1795,8 @@ def _bare_mask_warning(node: Any, background: str) -> str:
 MASK_PAINT_NOTE = (
     "may_hold_paint is a guess: Painter's API cannot read mask pixels, so a mask holding brush "
     "strokes or a Polygon Fill looks like an empty one. Painted masks are stored on this "
-    "mesh's UVs: they land wrong on another mesh and a recipe cannot carry them."
+    "mesh's UVs: they land wrong on another mesh and a recipe cannot carry them. "
+    "painter_inspect_layer(probe_mask=true) renders the mask to check."
 )
 
 

@@ -76,7 +76,8 @@ DEEP_MAPS = {"height", "displacement", "position", "world_space_normals"}
 
 
 def readback_config(ts_info: dict[str, dict], maps: list[str], size: int, out_dir: str,
-                    fmt: str | None = None, bit_depth: str | None = None) -> tuple[dict, list, dict]:
+                    fmt: str | None = None,
+                    bit_depth: str | None = None) -> tuple[dict, list, dict]:
     """Config exporting ``maps`` for each texture set in ``ts_info``
     ({name: {"channels": [srcMapName], "mesh_maps": [srcMapName], "tiles": bool}}).
 
@@ -539,9 +540,9 @@ def file_params(f: FileSpec, fmt: str | None, bit_depth: str | None) -> dict[str
 
 def _shared(maps: list[dict], base: dict) -> dict:
     """The global ``exportParameters`` entry: ``base``, with format, bit depth and dithering
-    only when every map has the same. Painter lets this entry override each map's own parameters (confirmed
-    live: a global bitDepth "8" turned a 16-bit height into 8 bit), so a value that differs
-    between maps must stay out of it, or one map's choice is lost."""
+    only when every map has the same. Painter lets this entry override each map's own
+    parameters (confirmed live: a global bitDepth "8" turned a 16-bit height into 8 bit), so
+    a value that differs between maps must stay out of it, or one map's choice is lost."""
     out = dict(base)
     for key in ("fileFormat", "bitDepth", "dithering"):
         values = {m["parameters"].get(key) for m in maps}
