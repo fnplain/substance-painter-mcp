@@ -644,6 +644,28 @@ class Session:
                 L["fill_changed"] = fill_changed
         return res
 
+    def layer_changes(self, deleted=(), moved=None) -> list[str]:
+        """Layers deleted (uids) or moved ({old uid: new uid}, a move re-creates a layer) in
+        Painter by another tool: keep the layer per name current. Returns the names of layers
+        that now have no layer left in any texture set."""
+        gone, moved = {int(u) for u in deleted}, {int(k): int(v) for k, v in (moved or {}).items()}
+        emptied = []
+        for name, per in list(self.layer_uids.items()):
+            hit = False
+            for ts_name, uid in list(per.items()):
+                if uid is None:
+                    continue
+                if int(uid) in moved:
+                    per[ts_name] = moved[int(uid)]
+                elif int(uid) in gone:
+                    del per[ts_name]
+                    getattr(self, "installed", {}).pop((name, ts_name), None)
+                    hit = True
+            if hit and not per:
+                del self.layer_uids[name]
+                emptied.append(name)
+        return emptied
+
     def remember(self, applied: dict, res: dict | None = None):
         for L in applied.get("layers", []):
             self.layer_uids.setdefault(L["name"], {}).update(L.get("texture_sets", {}))

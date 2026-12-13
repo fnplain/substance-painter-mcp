@@ -51,10 +51,47 @@ def _project_dir() -> str | None:
 safety.P.project_dir_lookup = _project_dir  # for the "<project>" folder, asked only when set
 
 
+def _layer_changes(op: str, params: dict[str, Any], result: Any) -> list[tuple[str, Any]]:
+    """(op, result) of the deletes and moves in a call (the calls of a batch included)."""
+    if op == "bridge.batch" and isinstance(result, dict) and isinstance(result.get("results"), list):
+        if result.get("dry_run"):          # undone again: nothing was kept
+            return []
+        calls = params.get("calls") if isinstance(params.get("calls"), list) else []
+        out = []
+        for call, res in zip(calls, result["results"]):
+            if isinstance(call, dict):
+                out += _layer_changes(str(call.get("op")), call.get("params") or {}, res)
+        return out
+    return [(op, result)] if op in ("layers.delete", "layers.edit") and isinstance(result, dict) else []
+
+
+def _track_layers(op: str, params: dict[str, Any], result: Any) -> None:
+    """Keep the surface engine's layer per name current when a layer it made is deleted or
+    moved (a move re-creates the layer under a new uid) by any other tool."""
+    import sys
+
+    service = sys.modules.get(__name__.rsplit(".", 1)[0] + ".surface.service")
+    if service is None:            # the engine was never used: nothing to keep current
+        return
+    try:
+        deleted, moved = [], {}
+        for name, res in _layer_changes(op, params, result):
+            if name == "layers.delete":
+                deleted += [d.get("uid") for d in res.get("deleted") or [] if isinstance(d, dict)]
+            else:
+                moved.update({e["uid"]: e["new_uid"] for e in res.get("edited") or []
+                              if isinstance(e, dict) and e.get("new_uid") is not None and e.get("uid") is not None})
+        if deleted or moved:
+            service.SESSION.layer_changes([u for u in deleted if u is not None], moved)
+    except Exception:  # noqa: BLE001 - bookkeeping must never fail the call it follows
+        pass
+
+
 def _call(op: str, params: dict[str, Any] | None = None, timeout: float | None = None) -> str:
     """Run an op and render the result as JSON text for the model."""
     try:
         result = _bridge.call(op, params or {}, timeout=timeout)
+        _track_layers(op, params or {}, result)
     except BridgeError as exc:
         payload: dict[str, Any] = {"error": str(exc), "kind": exc.kind}
         if exc.traceback_text:
@@ -1228,6 +1265,7 @@ def painter_line_mask(
 def _call_raw(op: str, params: dict[str, Any], timeout: float | None = None) -> tuple[dict | None, str]:
     try:
         result = _bridge.call(op, params, timeout=timeout)
+        _track_layers(op, params, result)
     except BridgeError as exc:
         payload: dict[str, Any] = {"error": str(exc), "kind": exc.kind}
         if exc.traceback_text:
@@ -1954,8 +1992,9 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
     document: {"layers": [{"name", "fill": {"basecolor": "#rrggbb", "roughness": 0.5,
     "metallic": 0, "height": ..}, "opacity": 1, "texture_sets": [optional filter],
     "mask": <expression>}, ...]}, bottom layer first. Re-sending a layer with the
-    same name updates it in place; the document is kept in the project (painter_surface_document
-    reads it back after a restart). Optional document keys: "mask_bits": 8|16|"auto"
+    same name updates it in place, also after it was moved (a deleted one is made anew; the
+    result says "relinked" / "recreated"); the document is kept in the project
+    (painter_surface_document reads it back after a restart). Optional document keys: "mask_bits": 8|16|"auto"
     (soft masks are 16-bit by default), "expect_symmetry": true.
 
     Every call also self-checks each layer: parts it lands on (catch overspill), anomalies

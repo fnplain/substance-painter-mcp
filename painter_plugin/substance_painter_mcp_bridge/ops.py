@@ -2282,9 +2282,12 @@ def surface_mesh(params: dict[str, Any]) -> dict[str, Any]:
 @op("surface.apply")
 def surface_apply(params: dict[str, Any]) -> dict[str, Any]:
     """Install compiled surface layers (one fill layer + bitmap mask per layer and texture set)."""
-    from . import surfacelayers
+    from . import panels, surfacelayers
 
-    return surfacelayers.apply(params)
+    try:
+        return surfacelayers.apply(params)
+    except panels.PanelError as exc:
+        raise OpError(str(exc), kind="bad_params") from exc
 
 
 @op("surface.build_native")
