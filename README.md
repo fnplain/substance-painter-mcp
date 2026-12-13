@@ -1,94 +1,87 @@
 # substance-painter-mcp
 
-An MCP server that lets Claude (or any MCP client) work in **Adobe Substance 3D Painter**:
-build layer stacks, add wear, paint brush strokes, draw on the model, bake and export.
+Let Claude texture in Substance 3D Painter while you keep modelling.
 
-Written by Claude (Anthropic's AI) in Claude Code, building on
-[jwang47/substance-painter-mcp](https://github.com/jwang47/substance-painter-mcp).
+![From raw mesh to finished, re-marked receiver: the timelapse of one session](docs/media/timelapse.gif)
 
-## How it compares
+This is an MCP server that drives a running copy of Adobe Substance 3D Painter. Claude can
+build and edit layer stacks, apply your own smart materials, paint real brush strokes, add
+wear, bake and export, and then look at the result to check it. It works as a plugin inside
+Painter, so there's no launch flag and no restart.
 
-Compared with the other Painter MCP servers we know of (judged from their READMEs, not run
-here; details in [docs/COMPARISON.md](docs/COMPARISON.md)):
+> "While it applies my pre-made smart material, I keep modelling the next attachment. When I
+> come back the texture is done. I do a few finishing touches and export. That's 20–30
+> minutes saved per model, and every layer is named properly."
 
-What it does that the others don't:
+## A real job
 
-* **It paints.** Real brush strokes and Path-tool paths through Painter's own brush engine.
-  Measured on Painter 12.2, strokes land within about half a texel at 1024 px.
-* **Draw or describe, and it lands on the model.** Draw on a labelled view of the model, or
-  describe layers ("grey above this line, wear on these edges, panel lines here") and they
-  are placed on the mesh without breaks at UV seams.
-* **Wear in one call.** `painter_add_wear` builds edge wear, dirt, rust, dust and so on as a
-  normal Painter layer with its real sliders, instead of raw generator calls.
-* **It checks its own work.** It can read back what Painter actually computed and say which
-  layers don't look as planned.
-* **It finds materials.** Describe a surface and it searches your own library, free CC0
-  libraries (Poly Haven, ambientCG) and Adobe's Substance 3D Assets store inside Painter,
-  shows you pictures to choose from, and puts the pick on the model. Store downloads happen
-  only after you OK that item.
+The brief was one sentence: *apply my `V2_area51(m4a1)` smart material to this new receiver,
+make it match my finished M4A1, and change the marking for an early fixed-carry-handle
+model.*
 
-Where it is behind:
+![Left: the smart material dropped on as-is. Right: after one session.](docs/media/before_after.png)
 
-* MCP Pro (paid) has many more tools (215 by its own count) and needs no plugin.
-* `painter_exec` runs Python in a sandbox by default (Painter's API only, no files or
-  processes), and can be turned off. The sandbox is a strong guard, not a proof; see
-  [SECURITY.md](SECURITY.md).
-* Tested only on Windows with Painter 12.2, on one project. A few features (UDIM tile
-  names, stopping a running bake) are covered by tests but not yet checked in Painter.
+Dropping the smart material on as-is (left) gets you a flat, wrong-looking gun. Here's what
+Claude did instead, without anyone touching Painter:
 
-## Results
+1. **Read the stack before changing it.** The material's masks were Polygon Fill
+   selections, which are stored per face. On a different mesh they land on the wrong parts.
+2. **Rebuilt those masks on the right faces.** It opened a copy of the original project,
+   exported each mask, moved it onto the new mesh by 3D position, and put it back into the
+   same layers under the same names.
+3. **Matched the scale.** Painter sizes triplanar patterns by the mesh's bounding box. The
+   new receiver is 2.7× smaller than the rifle the material was made on, so every grain and
+   checker came out too fine. It measured that and corrected all 20 fills.
+4. **Changed the marking.** `M4A1 CARBINE` became `XM4A1 CARBINE`, reusing the original
+   engraved letters and drawing only the new X.
+5. **Checked its work.** It compared the new texture with the original texel by texel and
+   rendered both guns side by side before saving.
 
-Real outputs from Painter 12.2 on Windows, not mock-ups. Claude drove Painter through this
-server; nothing was painted by hand. Most pictures are Painter's viewport; the livery and
-line-repair pictures are the server's own render of the mesh. The test models were a jet
-(two 2K texture sets) and a steel drum.
+<img src="docs/media/marking_original_vs_new.png" width="700" alt="The engraved marking, original on the left and the new XM4A1 line on the right">
 
-**Steel drum, nine editable layers.** Bare steel, blue paint on the body and lids, sun fade
-on top, chipped edges, rust at the bottom, grime on the lid, a hazard label and a lot number.
-The wear layers use Painter's own generators (edge wear, dirt, gradients), so their sliders
-still work; the label and stencil are bitmap masks. Painter's viewport, captured by
-`painter_capture_views`.
+That session also turned up the bugs and missing tools fixed in the latest release: Polygon
+Fill masks are now flagged when you insert a smart material, the bounding-box scale is
+reported and can be compensated in one call, and a single mask or layer can be exported as
+an image.
 
-<img src="docs/img/results/drum.jpg" width="700" alt="Blue steel drum with chipped paint, rust and a hazard label, in Painter's viewport">
+## What it's good at
 
-**Drawing on a view.** Left: a view of the nose. Right: the same view after drawing shapes on
-the picture with `painter_draw` (outlines, a filled shape, a line with rivets and a brush
-trace); each lands on the surface where it was drawn.
+* **Your materials, on new meshes.** Smart materials go on with warnings for anything tied to
+  the old mesh (painted masks, paint layers) and for a different mesh size. Give it the
+  source mesh's size and `match_scale` rescales the triplanar tiling in the same call.
+* **It sees what it did.** Labelled views of the model, viewport screenshots and read-backs
+  of the textures Painter computed, so it can correct course instead of guessing.
+* **Real painting.** Brush strokes and Path-tool paths through Painter's own brush engine,
+  with pressure. Or draw on a picture of the model, or describe the layer ("panel lines
+  here, grey above this line") and it lands on the mesh without seams.
+* **Wear in one call.** Edge wear, scuffs, dirt, grime, dust, rust, stains and sun fade, as
+  normal generator layers with their real sliders.
+* **Safe to let loose.** Every call is one undo step. `painter_batch` groups many edits into
+  one Ctrl+Z, with a dry run that shows the layer diff first. Closing or switching projects
+  won't throw away unsaved work unless you say so.
+* **Materials from anywhere.** One search across your library, Poly Haven, ambientCG and
+  Adobe's Substance 3D Assets store (downloads only after you approve).
+* **Clean hand-off.** Named layers, audits for leftovers, and exports for Unreal, Unity,
+  Godot, glTF or any Painter preset, with every file checked, bit depth included.
+* **Repeatable.** Record a session as a workflow and replay it on the next model, or run any
+  tool from a script with `painter-cli`.
 
-<img src="docs/img/results/draw-on-view.jpg" width="700" alt="Before and after drawing outlines and filled shapes on the jet's nose">
-
-**Panel lines and rivets on the whole jet in one call** (`painter_line_mask`, about 16 s). The
-lines come from plane sections and part boundaries, so they are tidy but are not the real
-aircraft's panel layout.
-
-<img src="docs/img/results/panel-lines.jpg" width="800" alt="Panel lines and rivet rows on the jet in Painter">
-
-**A full livery from a layer document**: two-tone grey, radome, mottle, sun-faded patches,
-panel lines, rivets, edge wear, dirt, exhaust soot, roundels and a serial number (18
-layers). This is Painter's own computed base colour, exported with
-`painter_surface_readback` and shown on the mesh. It is a plausible scheme, not a match for
-any real aircraft.
-
-<img src="docs/img/results/jet-livery.jpg" width="800" alt="The jet from top, side and bottom with a grey livery, panel lines and roundels">
-
-**Line repair.** Panel lines traced from several views arrive in pieces. Top: before, with
-loose ends circled (134 loose ends, 13 doubled runs). Bottom: after the automatic repair
-(0 and 0).
-
-<img src="docs/img/results/line-repair.jpg" width="600" alt="Tail panel lines before and after repair, loose ends circled in the before image">
-
-**A native brush stroke** with pen pressure, sent to Painter's viewport as tablet input
-(an early test on Painter's material ball).
-
-<img src="docs/img/results/stroke.jpg" width="300" alt="A soft white pressure stroke on Painter's copper material ball">
-
-## Requirements
-
-* Substance 3D Painter 12
-* Python 3.10+
-* Tested on Windows only
+<table>
+<tr>
+<td><img src="docs/img/results/drum.jpg" alt="Blue steel drum with chipped paint, rust and a hazard label"></td>
+<td><img src="docs/img/results/panel-lines.jpg" alt="Panel lines and rivet rows on a jet"></td>
+<td><img src="docs/img/results/draw-on-view.jpg" alt="Shapes drawn on a view of the jet's nose, landing on the surface"></td>
+</tr>
+<tr>
+<td>A steel drum in nine editable layers.</td>
+<td>Panel lines and rivets on a whole jet in one call.</td>
+<td>Drawn on a view, painted on the model.</td>
+</tr>
+</table>
 
 ## Install
+
+You need Substance 3D Painter 12 and Python 3.10+. It's tested on Windows with Painter 12.2.
 
 ```bash
 git clone https://github.com/fnplain/substance-painter-mcp
@@ -119,73 +112,72 @@ For Claude Code:
 
 ## First run
 
-1. Open a project in Painter.
-2. Ask Claude to run `painter_status` to check the connection, or
-   `painter_run_smoke_tests` to check the whole setup (its one test edit is undone).
-3. Ask for something, for example "show me the layer stack" or "add light edge wear to
-   the hull".
+1. Open a project in Painter. It can stay minimised or behind other windows.
+2. Ask Claude to run `painter_status`, or `painter_run_smoke_tests` to check the whole setup
+   (its one test edit is undone again).
+3. Ask for something: "show me the layer stack", "add light edge wear to the hull", "apply
+   my rusty trim smart material to the new mesh".
 
-Each tool call is one undo step, so Ctrl+Z in Painter undoes it.
+Ctrl+Z in Painter undoes any single call.
 
-Painter can stay behind other windows or minimised while it works; it just needs to be
-running with a project open.
+## Tools
 
-## Main tools
+The ones you'll meet most:
 
-| Tool | What it's for |
+| Tool | For |
 | -- | -- |
-| `painter_status` | Check the connection |
-| `painter_layer_tree`, `painter_insert_layer`, `painter_set_fill`, `painter_add_effect` | Read and build layers |
-| `painter_add_wear` | Edge wear, dirt, rust, dust and similar, as editable layers |
-| `painter_events` / `painter_jobs` | Wait for bakes, exports and saves; run long work in the background |
-| `painter_shader`, `painter_color_management`, `painter_viewport_settings` | Shader per texture set; ACES / sRGB view and colour conversion; exposure, environment rotation, post effects |
-| `painter_symmetry`, `painter_selection` | Paint symmetry axis, plane offset and radial; what is selected, and select |
-| `painter_screenshot` | See the result |
-| `painter_paint_stroke`, `painter_paint_path` | Real brush strokes and paths |
-| `painter_capture_views`, `painter_draw` | Draw on a view of the model and it lands on the model |
-| `painter_surface_paint` | Paint from a description ([docs/SURFACE.md](docs/SURFACE.md)) |
-| `painter_bake`, `painter_export` | Bake, and export every texture set with a ready-made profile (metal-rough, spec-gloss, Unreal, Unity, glTF), any Painter preset, or your own maps |
-| `painter_export_presets` | List and read export presets, and save your own as a Painter preset (`.spexp`) on the shelf |
-| `painter_export_mesh` | Export the mesh as FBX, OBJ, glTF / GLB (textures wired into the materials), USD, DAE or PLY |
-| `asset_search`, `asset_apply` | Find a material for a described surface (your library, Poly Haven, ambientCG) and put it on the model |
-| `painter_store_search`, `painter_store_item`, `painter_store_download` | Adobe's Substance 3D Assets store inside Painter: search, read an item and its cost, download only with your own yes in the client's prompt (credits are never spent on the model's say-so) |
-| `painter_capabilities`, `painter_run_smoke_tests`, `painter_verify_undo` | What works on this machine; a test edit that is undone again and checked |
-| `painter_workflow_record`, `painter_workflow_run`, `painter_workflows` | Record what was done as a named workflow and replay it elsewhere, with variables, a dry run, a trial run that undoes itself, and rollback on error |
+| `painter_layer_tree`, `painter_inspect_layer`, `painter_insert_layer`, `painter_set_fill`, `painter_add_effect` | Read and build layers |
+| `painter_insert_smart_material`, `painter_scale_projections` | Apply a smart material; fix triplanar tiling after a mesh change |
+| `painter_add_wear` | Wear and grime as editable layers |
+| `painter_batch`, `painter_undo` | Many edits as one undo step, with a dry run |
+| `painter_screenshot`, `painter_capture_views`, `painter_surface_readback` | See the result |
+| `painter_paint_stroke`, `painter_paint_path`, `painter_draw`, `painter_surface_paint` | Paint strokes, draw on a view, paint from a description ([docs/SURFACE.md](docs/SURFACE.md)) |
+| `painter_bake`, `painter_export`, `painter_export_layer` | Bake; export every set; export one mask or layer as an image |
+| `painter_open_project`, `painter_project_file` | Open, switch and close projects without losing unsaved work |
+| `asset_search`, `asset_apply` | Find a material and put it on the model |
+| `painter_workflow_record`, `painter_workflow_run` | Record and replay a workflow ([docs/WORKFLOWS.md](docs/WORKFLOWS.md)) |
 
-## Tool profiles
-
-Set `PAINTER_MCP_PROFILE` in the server's environment to send fewer tools to the model:
+There are 100 tools in all. To send fewer to the model, set `PAINTER_MCP_PROFILE`:
 
 * `core`: 29 tools (layers, wear, screenshots, export, finding materials, selection)
-* `texturing`: 78 tools (adds baking, channels, strokes, surface tools, export presets, mesh export, Adobe's store, shaders, colour, display, symmetry, workflows, capabilities)
+* `texturing`: 78 tools (adds baking, strokes, surface tools, layer export, presets, store, display, workflows)
 * `full` (default): all 100
 
-## Workflows and the command line
+Everything outside the profile is still reachable through `painter_call`. The full list and
+every setting are in [docs/REFERENCE.md](docs/REFERENCE.md).
 
-Say "record this as *rusty trim*", work as usual, then "replay rusty trim on the Wings
-texture set". Layers made during the recording are linked step to step, existing layers are
-found by their path, and any recorded value can become a variable. A replay can be checked
-first (`dry_run`), or tried and undone (`trial`), and is rolled back if a step fails.
-Forgot to start a recording? "Save the last five calls as a workflow" works too.
+## How it compares
 
-`painter-cli` runs any tool, bridge op or workflow from a terminal or script, without an
-MCP client:
+| | This server | MCP Pro for Painter | Other open-source servers |
+|---|---|---|---|
+| Price | Free, MIT | Paid ($15) | Free |
+| Connects through | Plugin inside Painter | Remote scripting (launch flag) | Mixed |
+| Tools | 100 | 215 | about 30 to 86 |
+| Native brush strokes and paths | ✓ | ✗ | ✗ |
+| Paint by description, seam-free | ✓ | ✗ | ✗ |
+| Wear presets with real sliders | ✓ | ✗ | ✗ |
+| Reads back what Painter computed | ✓ | ✗ | capture only |
+| One undo step per call, batch dry run | ✓ | ✓ | partly |
+| Record and replay workflows | ✓ | ✓ | ✗ |
 
-```bash
-painter-cli insert_layer name=Rust texture_set=Body
-painter-cli run "rusty trim" texture_set=Wings --dry-run
-```
-
-Details, the file format and every option: [docs/WORKFLOWS.md](docs/WORKFLOWS.md).
+MCP Pro covers more of Painter's API; this server goes further on what an agent needs to
+finish a texture alone: seeing the result, painting precisely and undoing safely. The other
+servers were judged from their public pages, not run here. Details and sources are in
+[docs/COMPARISON.md](docs/COMPARISON.md).
 
 ## Safety
 
-`painter_exec` is sandboxed by default and file arguments are checked. Set
-`PAINTER_MCP_EXEC=off` to turn Python off, or `PAINTER_MCP_WRITE_ROOTS` to limit where
-files may be written. Details in [SECURITY.md](SECURITY.md).
+`painter_exec` runs Python in a sandbox by default (Painter's API only, no files or
+processes). File arguments are checked against allowed folders. Set `PAINTER_MCP_EXEC=off`
+to turn Python off, or `PAINTER_MCP_WRITE_ROOTS` to limit where files may be written. The
+sandbox is a strong guard, not a proof; see [SECURITY.md](SECURITY.md).
 
-## More
+## Status
 
-The full tool list, settings and how it works are in [docs/REFERENCE.md](docs/REFERENCE.md).
+Tested on Windows with Painter 12.2, on a handful of projects. A few features (UDIM tile
+names, stopping a running bake, some of the newest export checks) are covered by tests but
+not yet checked in Painter. Bug reports with a repro are very welcome.
 
+Built with Claude Code, starting from
+[jwang47/substance-painter-mcp](https://github.com/jwang47/substance-painter-mcp).
 MIT license, see [LICENSE](LICENSE).
