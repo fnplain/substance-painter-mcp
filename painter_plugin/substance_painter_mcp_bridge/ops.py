@@ -1355,7 +1355,8 @@ def _undo_to(index: int, stack: Any = None, own: Any = None) -> bool:
 def bridge_batch(params: dict[str, Any]) -> dict[str, Any]:
     """Run several ops in one round trip, as one undo step with one texture recompute.
     ``calls``: [{"op", "params"}]; a string "$<i>.<field>" in params is replaced by a field
-    of an earlier call's result (e.g. "$0.uid").
+    of an earlier call's result (e.g. "$0.uid", or "$0.inserted.0.uid" deeper in; see
+    ``exportcfg.substitute``).
 
     All or nothing: if a call fails, the calls before it are undone (``rollback``: false keeps
     them). ``dry_run``: run everything, report the results and what changed in the layer

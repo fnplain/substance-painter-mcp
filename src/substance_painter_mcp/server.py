@@ -1045,9 +1045,13 @@ def painter_get_camera() -> str:
     """Viewport size, the 3D camera and the mesh.
 
     camera: position, rotation [x, y, z] degrees, projection, orthographic_height
-    (Painter's normalised value) and world_height (visible height in mesh units).
-    mesh: bounding box, triangle count, texture sets (materials) and OBJ groups,
-    to pick positions, axes and group names for painter_line_mask.
+    (Painter's normalised value) and world_height (visible height in scene units).
+    mesh: bounding box (bbox_min / bbox_max), triangle count, texture sets (materials)
+    and OBJ groups, to pick positions, axes and group names for painter_line_mask.
+
+    Positions, sizes and world_height are in Painter's scene units, the units the mesh
+    was imported in: centimetres for FBX, so 100 x Blender's metres (a 2 m part spans 200).
+    Read the mesh's bounding box here before choosing a center or world_height.
     """
     return _call("paint.viewport")
 
@@ -1065,6 +1069,8 @@ def painter_set_camera(
 
     rotation is [x, y, z] in degrees, applied as Rx(x) * Ry(y); at [0, 0, 0] the
     camera looks down -Z with +Y up. projection_type: "Perspective" or "Orthographic".
+    position and world_height (visible height, orthographic) are in Painter's scene units
+    (centimetres for FBX meshes); painter_get_camera shows the mesh's bounding box.
     """
     params: dict[str, Any] = {}
     try:
@@ -1111,7 +1117,7 @@ def painter_line_mask(
     Args:
         sources_json: list of line sources. Each is an object with "type":
           - "sections": parallel plane cuts. axis "x"|"y"|"z"|[x,y,z],
-            spacing (world units) or count, optional start/end.
+            spacing (scene units) or count, optional start/end.
             Best for fuselage frames (axis along the length) and stringers.
           - "plane": one cut. origin [x,y,z], normal [x,y,z].
           - "edges": mesh edges. kind "group_boundary" | "material_boundary" |
@@ -1124,7 +1130,8 @@ def painter_line_mask(
           side, value (0..1 grey level), exterior_only, min_sky.
           "rivets": {"spacing": 5, "offset": 2.5 or [2.5,-2.5] (rows either
           side), "diameter": 0.8 or "diameter_px": 2, "shape": "circle"|"square"}.
-        width: default line width in world units (mesh units, e.g. cm).
+        width: default line width in Painter's scene units (centimetres for FBX
+            meshes, so 100 x Blender's metres; see painter_get_camera's mesh bbox).
         width_px: default line width in texels instead (default 2 if neither).
         exterior_only: drop line parts inside the model (cockpit tub, intakes,
             inner faces) using ray-cast sky visibility.
@@ -1215,9 +1222,12 @@ def painter_capture_views(
             bottom), "bottom" looks up +Y. painter_surface_view uses the same views.
             Object form: {"name": "right", "id": "nose_side", "dir": [x,y,z]
             (towards the camera), "center": [x,y,z], "world_height": 400
-            (zoom: visible height in mesh units), "parts": ["Fuselage"],
+            (zoom: visible height), "parts": ["Fuselage"],
             "hide": ["Landing Gear*"], "source": "viewport"|"mesh", "size": 1000}.
             Default: front_right, right, top, front.
+            center and world_height are in Painter's scene units, the units the mesh
+            was imported in: centimetres for FBX, so 100 x Blender's metres (a 2 m wide
+            wing is 200 across). painter_get_camera gives the mesh's bbox_min / bbox_max.
         source: "viewport" = Painter's real render (textures, current layers);
             brings Painter's window to the top for about a second per view.
             "mesh" = built-in render, works even when Painter is hidden,
@@ -1538,9 +1548,14 @@ def painter_batch(calls_json: str | list[Any], name: str = "Claude: batch", dry_
     Args:
         calls_json: [{"op": "<op name from painter_list_ops>", "params": {...}}, ...].
             A string "$<i>.<field>" inside params is replaced with a field of the i-th
-            call's result, e.g. insert a fill then mask it:
+            call's result (counted from 0), e.g. insert a fill then mask it:
             [{"op": "layers.insert_fill", "params": {"name": "Rust"}},
              {"op": "layers.add_mask", "params": {"uid": "$0.uid", "background": "Black"}}]
+            The path can go deeper, a number picking a list item: "$0.inserted.0.uid" is
+            the uid of the first node effects.insert returned. "$<i>" alone is the whole
+            result. The reference must be the whole string ("layer $0.uid" stays text),
+            keeps the value's type, and takes letters, digits and _ only (no negative
+            indexes). A missing field or index fails that call.
             Stops at the first failing call and reports it.
         name: label of the undo entry in Painter's history.
         dry_run: run everything, return the results and "changes" (layer-stack nodes added,
@@ -1888,7 +1903,8 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
     beading, pinholes, stray specks, sub-texel dots, island-gutter faults, posterised
     gradients), and (with "expect_symmetry": true in the document) left/right symmetry.
 
-    Mask expressions (world units, Painter axes; read coordinates from painter_surface_view):
+    Mask expressions (world units = Painter's scene units, cm for FBX meshes; Painter axes;
+    read coordinates from painter_surface_view):
       Selection:  "all" | {"parts": [names]} | {"not_parts": [names]}
       {"box": {"lo": [x,y,z], "hi": [x,y,z], "feather": 0}}   (null = unbounded)
       {"halfspace": {"origin", "normal", "feather"}} | {"gradient": {"start", "end", "ease"}}

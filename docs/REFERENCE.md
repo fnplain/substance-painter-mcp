@@ -125,9 +125,13 @@ Path tool takes about 40 s per metre. Native strokes stay the right tool for
 hand-painted, pressure-driven work; masks of line work should use
 `painter_line_mask`.
 
-Note: Painter's `Camera.orthographic_height` is in units of the scene's
-bounding radius, not world units. `painter_get_camera` reports `world_height`
-and `painter_set_camera` accepts it.
+Note: world units are Painter's scene units, the units the mesh was imported in:
+centimetres for an FBX mesh, so 100 x Blender's metres (a 2 m part spans 200). This
+holds for line widths and spacing, camera positions, and the `center` / `world_height`
+of `painter_capture_views` and `painter_set_camera`. `painter_get_camera` reports the
+mesh's bounding box (`mesh.bbox_min` / `bbox_max`) in the same units. Painter's
+`Camera.orthographic_height` is in units of the scene's bounding radius, not world
+units; `painter_get_camera` reports `world_height` and `painter_set_camera` accepts it.
 
 ## Finding materials: your library, free CC0 libraries, Adobe's store (private fork addition)
 
@@ -470,7 +474,7 @@ build does not have (Painter 12.2.0)"), instead of a bare Python error.
 | `painter_export` | Export every texture set with a profile (metal-rough, spec-gloss, engines), any Painter preset or your own maps; size, format, bit depth, padding, dilation, UDIM tiles; files checked |
 | `painter_export_presets` | List and show export presets; save your own as a Painter `.spexp` on the shelf, verified with Painter's reader |
 | `painter_export_mesh` | Mesh export to FBX, OBJ, glTF / GLB (textures wired in), USD, DAE or PLY |
-| `painter_batch` | Several ops in one round trip, one undo step, one texture recompute; all or nothing, with a dry run that reports what would change |
+| `painter_batch` | Several ops in one round trip, one undo step, one texture recompute; all or nothing, with a dry run that reports what would change. A param string `"$<i>.<path>"` is replaced by part of call `i`'s result: `"$0.uid"`, or deeper with list indexes, `"$0.inserted.0.uid"` |
 | `painter_bake_preflight` | Catch bake settings and UV problems that waste a bake |
 | `painter_texture_sets` / `painter_set_channel` / `painter_set_resolution` | Inspect texture sets; add, change or remove a channel and set the resolution on one set, several or all (`"*"`), resolution also by scale; a dry run names the layers a channel removal would empty |
 | `painter_channels` | Which channels layers use and which none does (with their memory); hide, show or solo channels of layers (the blending they had is remembered); switch the viewport to one channel or one baked map and back to the material |

@@ -3,7 +3,8 @@
 Painting is described, not drawn. Every texel of every texture set knows the 3D point
 it shows (the *geometry atlas*), so each paint operation is a function of world
 position, normal and part name, evaluated per texel. Results are seamless across UV
-seams and texture sets, the same at any resolution, and line widths are in world units.
+seams and texture sets, the same at any resolution, and line widths are in world units
+(Painter's scene units: centimetres for an FBX mesh, so 100 x Blender's metres).
 
 The heavy work runs in the MCP server process (numpy, scipy, pillow:
 `pip install "substance-painter-mcp[surface]"`). Painter only exports its mesh once and
