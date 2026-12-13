@@ -1274,11 +1274,14 @@ def painter_capture_views(
             (screen right = -X), "top" looks down -Y (screen right = +X, front at the
             bottom), "bottom" looks up +Y. painter_surface_view uses the same views.
             Object form: {"name": "right", "id": "nose_side", "dir": [x,y,z]
-            (towards the camera), "center": [x,y,z], "world_height": 400
-            (zoom: visible height), "parts": ["Fuselage"],
+            (towards the camera), "center": [x,y,z], "world_height": 400,
+            "world_width": 600 (zoom: the area to show, whole; a side not given equals
+            the other, and the image's aspect decides which side is exact: Painter's
+            viewport may be portrait), "parts": ["Fuselage"],
             "hide": ["Landing Gear*"], "source": "viewport"|"mesh", "size": 1000}.
-            Default: front_right, right, top, front.
-            center and world_height are in Painter's scene units, the units the mesh
+            Default: front_right, right, top, front. Each view reports visible_world
+            (the width, height and centre it shows).
+            center and world sizes are in Painter's scene units, the units the mesh
             was imported in: centimetres for FBX, so 100 x Blender's metres (a 2 m wide
             wing is 200 across). painter_get_camera gives the mesh's bbox_min / bbox_max.
         source: "viewport" = Painter's real render (textures, current layers);

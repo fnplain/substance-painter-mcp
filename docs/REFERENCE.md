@@ -132,6 +132,11 @@ of `painter_capture_views` and `painter_set_camera`. `painter_get_camera` report
 mesh's bounding box (`mesh.bbox_min` / `bbox_max`) in the same units. Painter's
 `Camera.orthographic_height` is in units of the scene's bounding radius, not world
 units; `painter_get_camera` reports `world_height` and `painter_set_camera` accepts it.
+In `painter_capture_views`, `world_height` / `world_width` name the area to show whole:
+Painter's viewport can be portrait (e.g. 840 x 1281), where the width is the limiting side,
+so the view zooms out until the width fits too. Each view reports `visible_world`, and
+`camera_adjusted` when Painter applied the camera differently (pitch limited, zoom
+clamped); the view then follows what Painter shows, so picks still match the image.
 
 ## Finding materials: your library, free CC0 libraries, Adobe's store (private fork addition)
 
