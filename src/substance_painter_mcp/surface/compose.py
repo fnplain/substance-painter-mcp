@@ -1032,6 +1032,13 @@ def effect_name(expr) -> str:
     return f"{describe_mask(expr)} (bitmap)"
 
 
+def build_effect_name(expr) -> str:
+    """Name of the bitmap effect painter_surface_build installs for the part of a mask that has
+    no native effect: what it shows, then " (build bitmap)". The different suffix keeps build
+    layers apart from painter_surface_paint's: the plugin never relinks to or overwrites them."""
+    return f"{describe_mask(expr)} (build bitmap)"
+
+
 def _depth_arg(a) -> float | None:
     d = a.get("depth") if isinstance(a, dict) else None
     return None if d is None else float(d)

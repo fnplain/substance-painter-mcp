@@ -739,21 +739,39 @@ class Session:
 SESSION = Session()
 
 
-def layer_report(L: dict, applied: bool) -> dict:
+def layer_report(L: dict, applied: bool, painter: dict | None = None) -> dict:
     """What happened to one document layer, in words that keep the two caches apart: "mask"
     says whether the mask was compiled or reused from the compile cache; "painter" (after an
     install) says what changed in Painter, per texture set when they differ. A re-send that
-    changes only the fill reuses the mask and updates the fill: it is not "nothing changed"."""
+    changes only the fill reuses the mask and updates the fill: it is not "nothing changed".
+
+    ``painter`` is the plugin's answer for this layer (surface.apply): a layer it had to make
+    anew (deleted in Painter, or several of that name) or found under another uid (moved in
+    Painter) is reported as such, not as the "unchanged" planned from the session's records."""
     out = {"name": L["name"], "coverage": L["coverage"],
            "mask": "reused (same mask as before, not recompiled)" if L.get("cached") else "compiled"}
     if applied:
-        upd = L.get("update") or {}
+        upd = dict(L.get("update") or {})
+        p = painter if isinstance(painter, dict) and painter.get("name") == L["name"] else {}
+        recreated = p.get("recreated") if isinstance(p.get("recreated"), dict) else {}
+        relinked = p.get("relinked") if isinstance(p.get("relinked"), dict) else {}
+        kept = set(p.get("mask_image_kept") or ())
+        for ts_name in list(upd):
+            if ts_name in recreated:
+                upd[ts_name] = f"installed anew ({recreated[ts_name]})"
+            elif p and ts_name in (L.get("unchanged") or ()) and ts_name not in kept:
+                # planned as unchanged, but the plugin found no layer to keep and made one
+                upd[ts_name] = "installed anew (the layer was no longer in Painter)"
+            if ts_name in relinked:
+                r = relinked[ts_name] if isinstance(relinked[ts_name], dict) else {}
+                upd[ts_name] += (f"; relinked: layer {r.get('from')} is now layer {r.get('to')} "
+                                 "(moved or re-made in Painter)")
         if not upd:
             out["painter"] = "nothing installed (the mask covers nothing)"
         elif len(set(upd.values())) == 1:
             out["painter"] = next(iter(upd.values()))
         else:
-            out["painter"] = dict(upd)
+            out["painter"] = upd
     return out
 
 

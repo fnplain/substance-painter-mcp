@@ -330,6 +330,43 @@ def test_fill_only_resend_says_the_fill_was_updated(tmp_path):
     assert "cached" not in a
 
 
+def test_painter_report_says_when_the_plugin_relinked_or_remade_the_layer(tmp_path):
+    """The "painter" report came from the session's records alone: a layer deleted or moved in
+    Painter's UI was re-made or relinked by the plugin, yet reported "unchanged"."""
+    from substance_painter_mcp.surface.service import layer_report
+
+    s = _session(tmp_path)
+    doc = {"layers": [{"name": "a", "fill": {"basecolor": "#808080"}, "mask": {"parts": ["Left"]}},
+                      {"name": "b", "fill": {"basecolor": "#ff0000"}, "mask": {"parts": ["Right"]}},
+                      {"name": "c", "fill": {"basecolor": "#0000ff"}, "mask": {"not_parts": ["Right"]}},
+                      {"name": "d", "fill": {"basecolor": "#00ff00"}, "mask": "all"}]}
+    res = s.plan_apply(s.compile(doc, str(tmp_path / "o1")))
+    s.remember({"layers": [{"name": L["name"], "texture_sets": {"M": 10 + i}}
+                           for i, L in enumerate(res["layers"])]}, res)
+    doc["layers"][1]["fill"]["basecolor"] = "#00ff00"                   # b: colour only
+    res = s.plan_apply(s.compile(doc, str(tmp_path / "o2")))
+    assert [L.get("unchanged") for L in res["layers"]] == [["M"]] * 4
+    painter = [  # what surface.apply answers when a was deleted, b and c moved, d left alone
+        {"name": "a", "texture_sets": {"M": 30},
+         "recreated": {"M": "layer 10 no longer exists: a new layer was made"}},
+        {"name": "b", "texture_sets": {"M": 31}, "relinked": {"M": {"from": 11, "to": 31}},
+         "fill_updated": ["M"], "mask_image_kept": ["M"]},
+        {"name": "c", "texture_sets": {"M": 32}, "relinked": {"M": {"from": 12, "to": 32}},
+         "mask_image_kept": ["M"]},
+        {"name": "d", "texture_sets": {"M": 13}, "mask_image_kept": ["M"]}]
+    a, b, c, d = (layer_report(L, True, e)["painter"] for L, e in zip(res["layers"], painter, strict=True))
+    assert a == "installed anew (layer 10 no longer exists: a new layer was made)"
+    assert b == ("fill updated, mask image unchanged (not re-imported); relinked: layer 11 is now "
+                 "layer 31 (moved or re-made in Painter)")
+    assert c.startswith("unchanged") and c.endswith("relinked: layer 12 is now layer 32 (moved or re-made in Painter)")
+    assert d.startswith("unchanged") and "relinked" not in d
+    # a layer planned unchanged that the plugin did not keep (no uid to follow) was made anew
+    assert layer_report(res["layers"][3], True, {"name": "d", "texture_sets": {"M": 40}})["painter"] == \
+        "installed anew (the layer was no longer in Painter)"
+    # another layer's answer is never used
+    assert layer_report(res["layers"][3], True, painter[0])["painter"].startswith("unchanged")
+
+
 def test_layers_carry_a_mask_effect_name_that_says_what_they_hold(tmp_path):
     from substance_painter_mcp.surface.compose import describe_mask
 

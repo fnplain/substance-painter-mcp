@@ -51,8 +51,8 @@ def _project_dir() -> str | None:
 safety.P.project_dir_lookup = _project_dir  # for the "<project>" folder, asked only when set
 
 
-def _layer_changes(op: str, params: dict[str, Any], result: Any) -> list[tuple[str, Any]]:
-    """(op, result) of the deletes and moves in a call (the calls of a batch included)."""
+def _layer_changes(op: str, params: dict[str, Any], result: Any) -> list[tuple[str, dict, Any]]:
+    """(op, params, result) of the deletes and edits in a call (the calls of a batch included)."""
     if op == "bridge.batch" and isinstance(result, dict) and isinstance(result.get("results"), list):
         if result.get("dry_run"):          # undone again: nothing was kept
             return []
@@ -60,14 +60,23 @@ def _layer_changes(op: str, params: dict[str, Any], result: Any) -> list[tuple[s
         out = []
         for call, res in zip(calls, result["results"]):
             if isinstance(call, dict):
-                out += _layer_changes(str(call.get("op")), call.get("params") or {}, res)
+                sub = call.get("params") if isinstance(call.get("params"), dict) else {}
+                out += _layer_changes(str(call.get("op")), sub, res)
         return out
-    return [(op, result)] if op in ("layers.delete", "layers.edit") and isinstance(result, dict) else []
+    if op in ("layers.delete", "layers.edit") and isinstance(result, dict):
+        return [(op, params if isinstance(params, dict) else {}, result)]
+    return []
 
 
 def _track_layers(op: str, params: dict[str, Any], result: Any) -> None:
     """Keep the surface engine's layer per name current when a layer it made is deleted or
-    moved (a move re-creates the layer under a new uid) by any other tool."""
+    moved (a move re-creates the layer under a new uid) by any other tool. A copy also comes
+    back with a new uid, but the original stays: the layer per name keeps the original.
+
+    The paint document kept in the project is left as it is: a delete can be undone
+    (painter_undo, a workflow trial) and the server may not know the layer at all after a
+    restart. Deleted layers are handled when read: the read-back's compare leaves them out,
+    painter_surface_document lists them as "not_in_painter", remove_json drops them."""
     import sys
 
     service = sys.modules.get(__name__.rsplit(".", 1)[0] + ".surface.service")
@@ -75,40 +84,18 @@ def _track_layers(op: str, params: dict[str, Any], result: Any) -> None:
         return
     try:
         deleted, moved = [], {}
-        for name, res in _layer_changes(op, params, result):
+        for name, call_params, res in _layer_changes(op, params, result):
             if name == "layers.delete":
                 for d in res.get("deleted") or []:
                     if isinstance(d, dict):
                         deleted += [d.get("uid"), *(d.get("layers_inside") or [])]
-            else:
+            elif call_params.get("move") and not call_params.get("copy"):
                 moved.update({e["uid"]: e["new_uid"] for e in res.get("edited") or []
                               if isinstance(e, dict) and e.get("new_uid") is not None and e.get("uid") is not None})
-        if not (deleted or moved):
-            return
-        emptied = service.SESSION.layer_changes([u for u in deleted if u is not None], moved)
-        if emptied and isinstance(result, dict):
-            note = _forget_deleted_layers(emptied)
-            if note:
-                result["surface_document"] = note
+        if deleted or moved:
+            service.SESSION.layer_changes([u for u in deleted if u is not None], moved)
     except Exception:  # noqa: BLE001 - bookkeeping must never fail the call it follows
         pass
-
-
-def _forget_deleted_layers(names: list[str]) -> dict | None:
-    """Painted layers whose last Painter layer was just deleted leave the kept paint document,
-    unless a layer of that name is still in some texture set."""
-    got, _ = _call_raw("surface.find", {"layers": [{"name": n} for n in names]}, timeout=60)
-    if got is None:
-        return None
-    gone = [e["name"] for e in got.get("layers") or [] if not e.get("found")]
-    if not gone:
-        return None
-    r = _remove_from_surface_document("paint", gone)
-    if not r.get("removed"):
-        return None
-    return {"removed_layers": r["removed"],
-            "note": "removed from the paint document kept in the project; painter_undo does not put "
-                    "them back there (re-send the layer to keep it again)"}
 
 
 def _call(op: str, params: dict[str, Any] | None = None, timeout: float | None = None) -> str:
@@ -749,7 +736,9 @@ def painter_add_mask(uid: int, background: str = "Black") -> str:
 @mcp.tool()
 def painter_delete_layer(uid: int) -> str:
     """Delete a layer or effect node. Deleting a group also removes its contents. A layer
-    painter_surface_paint made leaves the paint document kept in the project with it."""
+    painter_surface_paint made stays in the paint document kept in the project (painter_undo
+    can bring the layer back): painter_surface_document lists it as "not_in_painter", and its
+    remove_json drops it from the document."""
     return _call("layers.delete", {"uid": uid})
 
 
@@ -2072,10 +2061,11 @@ def painter_surface_document(kind: str = "paint", remove_json: str | list[str] |
     used (chains JSON, decal images) are restored to disk and the paths point at them.
     Edit a layer and send the document (or just that layer) to the same tool again.
 
-    A paint layer deleted with painter_delete_layer leaves the document by itself; layers
-    with no layer in Painter (deleted there, or painting nothing) are listed as
-    "not_in_painter". remove_json: ["<layer name>", ...] drops layers from the kept document
-    (their Painter layers stay; delete those with painter_delete_layer)."""
+    Deleting a paint layer in Painter (painter_delete_layer or by hand) leaves it in the
+    document, as a delete can be undone; layers with no layer in Painter (deleted there, or
+    painting nothing) are listed as "not_in_painter". remove_json: ["<layer name>", ...]
+    drops layers from the kept document (their Painter layers stay; delete those with
+    painter_delete_layer)."""
     from .surface import saved as SV
 
     key = f"{kind}_document"
@@ -2206,7 +2196,10 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
         if applied is None:
             summary["apply_error"] = json.loads(err)
         else:
-            summary["layers"] = [layer_report(L, True) for L in res["layers"]]
+            # the plugin answers one entry per layer sent, in order (layer_report checks the name)
+            got = applied.get("layers") if isinstance(applied.get("layers"), list) else []
+            got = got if len(got) == len(res["layers"]) else [None] * len(res["layers"])
+            summary["layers"] = [layer_report(L, True, e) for L, e in zip(res["layers"], got, strict=True)]
             S.remember(applied, res)
             summary["painter"] = applied
             summary["kept_in_project"] = _save_surface_document(

@@ -90,8 +90,14 @@ def find(params: dict[str, Any]) -> dict[str, Any]:
     from .ops import _tsname
 
     out = []
-    for layer in params.get("layers") or []:
-        name, uids = str(layer["name"]), layer.get("layer_uids") or {}
+    layers = [(str(layer["name"]), layer.get("layer_uids") or {}, layer) for layer in params.get("layers") or []]
+    # layers given by name only: each texture set's stack is walked once for all of them
+    bare = {name for name, uids, layer in layers if not (layer.get("texture_sets") or uids)}
+    anywhere = {}
+    if bare:
+        for s in ts.all_texture_sets():
+            anywhere[_tsname(s)] = _anywhere_many(_tsname(s), bare)
+    for name, uids, layer in layers:
         keys = list(layer.get("texture_sets") or uids)
         entry: dict[str, Any] = {"name": name, "found": {}, "missing": [], "ambiguous": []}
         if keys:
@@ -102,10 +108,10 @@ def find(params: dict[str, Any]) -> dict[str, Any]:
                 else:
                     entry["ambiguous" if how == "ambiguous" else "missing"].append(key)
         else:
-            for s in ts.all_texture_sets():
-                hits = _anywhere(_tsname(s), name)
+            for ts_name, per_name in anywhere.items():
+                hits = per_name.get(name)
                 if hits:
-                    entry["found"][_tsname(s)] = hits[0].uid() if len(hits) == 1 else [h.uid() for h in hits]
+                    entry["found"][ts_name] = hits[0].uid() if len(hits) == 1 else [h.uid() for h in hits]
         out.append(entry)
     return {"layers": out}
 
@@ -113,24 +119,36 @@ def find(params: dict[str, Any]) -> dict[str, Any]:
 def _anywhere(ts_name: str, name: str) -> list:
     """Layers this tool made for ``name`` in a texture set: the layer itself, or its UDIM tile
     layers ("<name> 1002")."""
+    return _anywhere_many(ts_name, {name}).get(name, [])
+
+
+def _anywhere_many(ts_name: str, names) -> dict[str, list]:
+    """{name: layers this tool made for it} in a texture set, for every name in ``names``, in one
+    walk of the stack: the layer itself, or its UDIM tile layers ("<name> 1002")."""
     import re
 
     import substance_painter.layerstack as ls
     import substance_painter.textureset as ts
 
-    tiled = re.compile(re.escape(name) + r" \d{4}")
+    names = set(names)
+    tiled = re.compile(r"(.*) \d{4}", re.DOTALL)
     try:
         todo = list(ls.get_root_layer_nodes(ts.TextureSet.from_name(ts_name).get_stack()))
     except Exception:  # noqa: BLE001
-        return []
-    hits = []
+        return {}
+    hits: dict[str, list] = {}
     while todo:
         n = todo.pop()
         try:
             if n.get_type() == ls.NodeType.GroupLayer:
                 todo += list(n.sub_layers())
-            elif (n.get_name() == name or tiled.fullmatch(n.get_name() or "")) and _ours(n):
-                hits.append(n)
+                continue
+            label = n.get_name()
+            m = tiled.fullmatch(label or "")
+            wanted = names & {label, m.group(1) if m else label}
+            if wanted and _ours(n):
+                for name in wanted:
+                    hits.setdefault(name, []).append(n)
         except Exception:  # noqa: BLE001
             continue
     return hits
@@ -201,8 +219,9 @@ def _by_name(ts_key: str, name: str) -> list:
 
 def _our_effect(name) -> bool:
     """A mask effect this tool installs: named after its mask, "text 'SAFE' (bitmap)" (or
-    "lines (bitmap)", the one name used before). painter_surface_build's "shape (bitmap)" is
-    another tool's."""
+    "lines (bitmap)", the one name used before). painter_surface_build's bitmap effects are
+    another tool's: "text 'SAFE' (build bitmap)" (no " (bitmap)" suffix), "shape (bitmap)"
+    before that."""
     name = str(name or "")
     return name.endswith(" (bitmap)") and name != "shape (bitmap)"
 

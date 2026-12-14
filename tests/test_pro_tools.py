@@ -840,3 +840,40 @@ def test_surface_paint_names_its_mask_effect_after_the_mask(P, tmp_path, monkeyp
     # painter_surface_build's layers are not taken over
     P.node(first).mask_effects()[0].set_name("shape (bitmap)")
     assert P.call("surface.apply", layers=[layer])["layers"][0]["texture_sets"]["Body"] != first
+
+
+def test_surface_paint_never_relinks_to_a_build_layer_of_the_same_name(P, tmp_path, monkeypatch):
+    """painter_surface_build named its leftover bitmap effect like painter_surface_paint's
+    ("text 'X' (bitmap)"), so a paint re-send (no uid) with a build layer's name relinked to the
+    build layer inside "Claude stack" and overwrote its bitmap, and surface.find counted it."""
+    from substance_painter_mcp_bridge import panels, surfacelayers
+
+    from substance_painter_mcp.surface import native
+
+    monkeypatch.setattr(panels, "_apply_fill", lambda node, spec: [])   # channels: not under test
+    png = tmp_path / "m.png"
+    png.write_bytes(b"\x89PNG")
+    text = {"text": {"text": "X", "center": [0, 0, 0], "right": [1, 0, 0], "up": [0, 1, 0], "height": 1}}
+    plan, residual = native.plan_layer({"name": "Markings", "mask": text}, native.SceneFrame([0, 0, 0], 1.0),
+                                       {"Body": ["Body"]})
+    assert residual == text
+    bitmap = plan["effects"][0]
+    assert bitmap["kind"] == "bitmap" and bitmap["name"] == "text 'X' (build bitmap)"
+    assert not surfacelayers._our_effect(bitmap["name"])
+    assert surfacelayers._our_effect("text 'X' (bitmap)") and not surfacelayers._our_effect("shape (bitmap)")
+    bitmap["png"] = {"Body": str(png)}
+    plan["texture_sets"] = ["Body"]
+    built = P.call("surface.build_native", layers=[plan])["layers"][0]["layers"]["Body"]
+    assert [e.get_name() for e in P.node(built).mask_effects()] == ["text 'X' (build bitmap)"]
+    # a nameless build effect (no name sent) is a build effect too
+    assert not surfacelayers._our_effect("shape (build bitmap)")
+    # surface.find does not count the build layer, and a paint re-send makes its own layer
+    found = P.call("surface.find", layers=[{"name": "Markings"}])["layers"][0]
+    assert found["found"] == {}
+    found = P.call("surface.find", layers=[{"name": "Markings", "texture_sets": ["Body"]}])["layers"][0]
+    assert found["found"] == {} and found["missing"] == ["Body"]
+    layer = {"name": "Markings", "masks": {"Body": str(png)}, "fill": {"basecolor": "#ffffff"},
+             "effect_name": "text 'X' (bitmap)"}
+    r = P.call("surface.apply", layers=[layer])["layers"][0]
+    assert r["texture_sets"]["Body"] != built and "recreated" not in r
+    assert [e.get_name() for e in P.node(built).mask_effects()] == ["text 'X' (build bitmap)"]
