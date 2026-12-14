@@ -120,6 +120,26 @@ def delete(node: Any) -> dict[str, Any]:
     return info
 
 
+def moved(old: int, new: int) -> None:
+    """A move re-created node ``old`` as ``new`` (Painter's API has no move). Kept for callers
+    that still hold the old uid, such as the surface engine's layer per name."""
+    m = _state.setdefault("moved", {})
+    m[int(old)] = int(new)
+    while len(m) > 4096:
+        m.pop(next(iter(m)))
+
+
+def moved_to(uid: int) -> int | None:
+    """The uid that node ``uid`` has after the moves made since the plugin loaded; None if it
+    was not moved."""
+    m = _state.get("moved") or {}
+    u, seen = int(uid), set()
+    while u in m and u not in seen:
+        seen.add(u)
+        u = m[u]
+    return None if u == int(uid) else u
+
+
 def removed(before: dict[int, dict[str, Any]] | None,
             after: dict[int, dict[str, Any]] | None, expected: set[int]) -> list[dict[str, Any]]:
     if before is None or after is None:

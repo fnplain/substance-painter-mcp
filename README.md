@@ -13,7 +13,9 @@ Painter, so there's no launch flag and no restart.
 > come back the texture is done. I do a few finishing touches and export. That's 20–30
 > minutes saved per model, and every layer is named properly."
 
-## A real job
+## Real jobs
+
+### Your smart material, on a different gun
 
 The brief was one sentence: *apply my `V2_area51(m4a1)` smart material to this new receiver,
 make it match my finished M4A1, and change the marking for an early fixed-carry-handle
@@ -39,10 +41,45 @@ Claude did instead, without anyone touching Painter:
 
 <img src="docs/media/marking_original_vs_new.png" width="700" alt="The engraved marking, original on the left and the new XM4A1 line on the right">
 
-That session also turned up the bugs and missing tools fixed in the latest release: Polygon
-Fill masks are now flagged when you insert a smart material, the bounding-box scale is
-reported and can be compensated in one call, and a single mask or layer can be exported as
-an image.
+### Two receivers, new markings, no hand painting
+
+![Timelapse: the material dropped on, world-space region masks, the result on both receivers](docs/media/timelapse_receivers.gif)
+
+Next up, one mesh holding two receivers: a 7.62×39 build and a skeletonised lower. Same smart
+material, whose masks were hand-painted on another model. About 75 calls, fully automated:
+
+* **Masks rebuilt from where things are.** The eight hand-painted group masks were cleared
+  and refilled with world-space region masks (a box plus a facing direction): the bolt
+  channel under the ejection port, the knurled forward-assist button, the rail lug tops,
+  the steel parts. The darker anodize became Painter's own ambient-occlusion generator, so
+  it follows this mesh and any later one.
+* **The user's material kept, not replaced.** The new masks went into the existing layers,
+  so every slider still works.
+* **Markings laid out like the real thing.** An engraved roll mark on each lower, selector
+  marks on the 7.62, and white 1–13 numbers on both rails, placed from research on real
+  receivers.
+* **It caught its own mistake.** The skeleton's pockets and parting lines exist only in the
+  baked normal map, so the first text block ran across them. Reading back the baked
+  curvature showed where they were, and the text was moved into the clean area.
+* **Nothing overwritten.** It backed up the start, saved to a new file and left a workflow
+  that replays the markings.
+
+![Before and after on the skeleton receiver: engraved marking, steel trigger and selector](docs/media/before_after_receivers.png)
+
+The run also turned up 17 bugs, from text that silently painted nothing to recordings that
+kept failed steps. They're fixed in this release.
+
+### A Tornado F3 from reference drawings
+
+Panel lines traced from real reference drawings by several Claude agents in parallel, then
+drawn onto both texture sets in one call (254 shapes, under 8 seconds). The same jet also
+got a full livery from a single layer document: two-tone grey, radome, mottle, sun-faded
+patches, rivets, edge wear, exhaust soot, roundels and the serial ZE961, in 18 editable
+layers.
+
+![Panel lines traced from reference drawings, on the whole jet and in close-up](docs/media/f3_panel_lines.jpg)
+
+<img src="docs/img/results/jet-livery.jpg" width="800" alt="The jet from top, side and bottom with a grey livery, panel lines and roundels">
 
 ## What it's good at
 
@@ -50,10 +87,11 @@ an image.
   the old mesh (painted masks, paint layers) and for a different mesh size. Give it the
   source mesh's size and `match_scale` rescales the triplanar tiling in the same call.
 * **It sees what it did.** Labelled views of the model, viewport screenshots and read-backs
-  of the textures Painter computed, so it can correct course instead of guessing.
+  of the textures Painter computed, baked detail included, so it can correct course instead
+  of guessing.
 * **Real painting.** Brush strokes and Path-tool paths through Painter's own brush engine,
-  with pressure. Or draw on a picture of the model, or describe the layer ("panel lines
-  here, grey above this line") and it lands on the mesh without seams.
+  with pressure. Or describe the layer ("panel lines here, this text on that face, grey
+  above this line") and it lands on the mesh without seams.
 * **Wear in one call.** Edge wear, scuffs, dirt, grime, dust, rust, stains and sun fade, as
   normal generator layers with their real sliders.
 * **Safe to let loose.** Every call is one undo step. `painter_batch` groups many edits into
@@ -66,18 +104,10 @@ an image.
 * **Repeatable.** Record a session as a workflow and replay it on the next model, or run any
   tool from a script with `painter-cli`.
 
-<table>
-<tr>
-<td><img src="docs/img/results/drum.jpg" alt="Blue steel drum with chipped paint, rust and a hazard label"></td>
-<td><img src="docs/img/results/panel-lines.jpg" alt="Panel lines and rivet rows on a jet"></td>
-<td><img src="docs/img/results/draw-on-view.jpg" alt="Shapes drawn on a view of the jet's nose, landing on the surface"></td>
-</tr>
-<tr>
-<td>A steel drum in nine editable layers.</td>
-<td>Panel lines and rivets on a whole jet in one call.</td>
-<td>Drawn on a view, painted on the model.</td>
-</tr>
-</table>
+<img src="docs/img/results/drum.jpg" width="700" alt="Blue steel drum with chipped paint, rust and a hazard label">
+
+A steel drum in nine editable layers: paint, sun fade, chipped edges, rust, grime, a hazard
+label and a lot number.
 
 ## Install
 

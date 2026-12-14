@@ -50,3 +50,5 @@ __pycache__/
 
 # README pictures
 !docs/img/**/*.jpg
+!docs/media/*.png
+!docs/media/*.jpg

@@ -127,8 +127,11 @@ def seams(mesh: Mesh, masks: dict, samples: int = 5, inset: float = 0.25, res: i
             q0 = pts[sel] - np.floor(mesh.tri_uv[f[sel]].mean(1))[:, None, :]
             v0[sel] = _bilinear(img, q0.reshape(-1, 2)).reshape(-1, samples)
             if at is not None:
-                x = np.clip((q[..., 0] * R).astype(int), 0, R - 1)
-                y = np.clip(((1 - q[..., 1]) * R).astype(int), 0, R - 1)
+                # the atlas has its own resolution: a read-back exported at another size than
+                # the atlas is sampled in image texels but looked up in atlas texels
+                Ha, Wa = at.pos.shape[:2]
+                x = np.clip((q[..., 0] * Wa).astype(int), 0, Wa - 1)
+                y = np.clip(((1 - q[..., 1]) * Ha).astype(int), 0, Ha - 1)
                 pos = at.pos[y, x]
                 tex = at.texel[y, x]
                 far = ~(np.linalg.norm(pos - P3[sel], axis=-1) <= 2.0 * np.minimum(tex, 1e30))

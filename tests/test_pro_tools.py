@@ -363,6 +363,64 @@ def test_compact_capture_is_smaller_and_applies_the_same(P):
         P.call("stack.apply", recipe=compact["recipe"])
 
 
+def _realistic_stack(P):
+    """What a textured asset looks like: three smart materials (groups of triplanar / planar /
+    UV fills, masks with generators and fill effects, paint layers) and a hand-built look."""
+    import sys
+
+    rs = sys.modules["substance_painter.resource"]
+    F.STATE["shelf"].append(rs.Resource(rs.ResourceID("user", "Gun Metal"), rs.Usage.SMART_MATERIAL))
+    for _ in range(3):
+        P.call("layers.insert_smart_material", material_name="Gun Metal")
+    _big_look(P)
+
+
+def _count(nodes):
+    return sum(1 + _count(n.get("layers", []) + n.get("content", []) + n.get("mask_effects", []))
+               for n in nodes)
+
+
+def test_summary_capture_is_genuinely_compact(P):
+    """Seen on Painter 12.2: detail=summary still returned ~30 KB, every projection block and
+    channel list of every layer. A summary keeps uids, names, kinds, sources, masks and
+    warnings (each once), and stays within a small budget per node."""
+    _realistic_stack(P)
+    full = P.call("stack.capture", texture_set="Body")
+    summary = P.call("stack.capture", texture_set="Body", detail="summary")
+    full_text = json.dumps(full, separators=(",", ":"))
+    text = json.dumps(summary, separators=(",", ":"))
+    nodes = _count(summary["recipe"])
+    assert nodes == _count(full["recipe"]) > 40
+    assert len(text) < 0.5 * len(full_text), (len(text), len(full_text))   # was 96 %
+    assert len(json.dumps(summary["recipe"], separators=(",", ":"))) < 110 * nodes
+    assert len(summary["warnings"]) == len(set(full["warnings"])) < len(full["warnings"])
+    assert any(w.endswith("(3 times)") for w in summary["warnings"])
+
+    def walk(ns):
+        for n in ns:
+            yield n
+            yield from walk(n.get("layers", []) + n.get("content", []) + n.get("mask_effects", []))
+
+    every = list(walk(summary["recipe"]))
+    assert all(isinstance(n["uid"], int) and n["kind"] and "name" in n for n in every)
+    assert not any("active_channels" in n or isinstance(n.get("projection"), dict) for n in every)
+    look = next(n for n in summary["recipe"] if n["name"] == "Painted metal")
+    by_name = {n["name"]: n for n in walk([look])}
+    assert by_name["Base"]["sources"] == {"BaseColor": "#5a6a50", "SpecularRoughness": 0.45}
+    assert by_name["Base"]["projection"] == "Triplanar" and by_name["Wear"]["material"] == "Iron Raw"
+    assert by_name["Dirt"]["sources"]["Height"] == "anchor:WearMask"
+    assert by_name["Grunge 3"]["sources"]["Height"] == "Grunge Map 003"
+    assert look["geometry_mask"] == {"exclude_meshes": ["Canopy"]}
+    gen = by_name["Wear"]["mask_effects"][1]
+    assert (gen["kind"], gen["resource"], gen["parameters"]) == ("generator", "Metal Edge Wear",
+                                                                  "omitted (3)")
+    assert P.node(gen["uid"]).get_name() == gen["name"]          # the uids are real
+    # a summary is never applied, even as a bare list with no parameters in it
+    for recipe in (summary, summary["recipe"], [{k: v for k, v in by_name["Base"].items()}]):
+        with pytest.raises(P.OpError, match="summary capture"):
+            P.call("stack.apply", recipe=recipe)
+
+
 def test_summary_capture_reads_small_and_cannot_be_applied(P):
     g = _big_look(P)
     summary = P.call("stack.capture", uids=[g], detail="summary")
@@ -752,3 +810,70 @@ def test_texture_set_names_are_read_as_properties_without_the_deprecated_call(P,
     # older Painter: name is only a method, and it is still called
     monkeypatch.undo()
     assert ops._tsname(F.STATE["sets"][1]) == "Wings"
+
+
+def test_surface_paint_names_its_mask_effect_after_the_mask(P, tmp_path, monkeypatch):
+    """The mask effect of every painter_surface_paint layer was called "lines (bitmap)",
+    also for text and decals. It is now named after what it holds, and a layer is still found
+    by name (server restarted, no uid) whether it was made before or after the change."""
+    from substance_painter_mcp.surface.compose import effect_name
+    from substance_painter_mcp_bridge import panels
+
+    monkeypatch.setattr(panels, "_apply_fill", lambda node, spec: [])   # channels: not under test
+
+    png = tmp_path / "m.png"
+    png.write_bytes(b"\x89PNG")
+    name = effect_name({"text": {"text": "AREA-51 ARMORY", "center": [0, 0, 0], "right": [1, 0, 0],
+                                 "up": [0, 1, 0], "height": 1}})
+    assert name == "text 'AREA-51 ARMORY' (bitmap)"
+    layer = {"name": "Markings", "masks": {"Body": str(png)}, "fill": {"basecolor": "#ffffff"}, "effect_name": name}
+    first = P.call("surface.apply", layers=[layer])["layers"][0]["texture_sets"]["Body"]
+    effects = P.node(first).mask_effects()
+    assert [e.get_name() for e in effects] == [name]
+    # a re-send without the uid finds the same layer, and the effect follows the new mask
+    new = effect_name({"union": [{"text": {"text": "SAFE"}}, {"text": {"text": "SEMI"}}]})
+    again = P.call("surface.apply", layers=[dict(layer, effect_name=new)])["layers"][0]["texture_sets"]["Body"]
+    assert again == first and [e.get_name() for e in P.node(first).mask_effects()] == [new]
+    # a layer painted before the change ("lines (bitmap)") is still recognised as ours
+    P.node(first).mask_effects()[0].set_name("lines (bitmap)")
+    assert P.call("surface.apply", layers=[layer])["layers"][0]["texture_sets"]["Body"] == first
+    # painter_surface_build's layers are not taken over
+    P.node(first).mask_effects()[0].set_name("shape (bitmap)")
+    assert P.call("surface.apply", layers=[layer])["layers"][0]["texture_sets"]["Body"] != first
+
+
+def test_surface_paint_never_relinks_to_a_build_layer_of_the_same_name(P, tmp_path, monkeypatch):
+    """painter_surface_build named its leftover bitmap effect like painter_surface_paint's
+    ("text 'X' (bitmap)"), so a paint re-send (no uid) with a build layer's name relinked to the
+    build layer inside "Claude stack" and overwrote its bitmap, and surface.find counted it."""
+    from substance_painter_mcp_bridge import panels, surfacelayers
+
+    from substance_painter_mcp.surface import native
+
+    monkeypatch.setattr(panels, "_apply_fill", lambda node, spec: [])   # channels: not under test
+    png = tmp_path / "m.png"
+    png.write_bytes(b"\x89PNG")
+    text = {"text": {"text": "X", "center": [0, 0, 0], "right": [1, 0, 0], "up": [0, 1, 0], "height": 1}}
+    plan, residual = native.plan_layer({"name": "Markings", "mask": text}, native.SceneFrame([0, 0, 0], 1.0),
+                                       {"Body": ["Body"]})
+    assert residual == text
+    bitmap = plan["effects"][0]
+    assert bitmap["kind"] == "bitmap" and bitmap["name"] == "text 'X' (build bitmap)"
+    assert not surfacelayers._our_effect(bitmap["name"])
+    assert surfacelayers._our_effect("text 'X' (bitmap)") and not surfacelayers._our_effect("shape (bitmap)")
+    bitmap["png"] = {"Body": str(png)}
+    plan["texture_sets"] = ["Body"]
+    built = P.call("surface.build_native", layers=[plan])["layers"][0]["layers"]["Body"]
+    assert [e.get_name() for e in P.node(built).mask_effects()] == ["text 'X' (build bitmap)"]
+    # a nameless build effect (no name sent) is a build effect too
+    assert not surfacelayers._our_effect("shape (build bitmap)")
+    # surface.find does not count the build layer, and a paint re-send makes its own layer
+    found = P.call("surface.find", layers=[{"name": "Markings"}])["layers"][0]
+    assert found["found"] == {}
+    found = P.call("surface.find", layers=[{"name": "Markings", "texture_sets": ["Body"]}])["layers"][0]
+    assert found["found"] == {} and found["missing"] == ["Body"]
+    layer = {"name": "Markings", "masks": {"Body": str(png)}, "fill": {"basecolor": "#ffffff"},
+             "effect_name": "text 'X' (bitmap)"}
+    r = P.call("surface.apply", layers=[layer])["layers"][0]
+    assert r["texture_sets"]["Body"] != built and "recreated" not in r
+    assert [e.get_name() for e in P.node(built).mask_effects()] == ["text 'X' (build bitmap)"]

@@ -51,6 +51,8 @@ def test_paint_and_build_tools_keep_the_document_in_the_project(tmp_path, monkey
     meta: dict = {}
 
     def fake_raw(op, params, timeout=None):
+        if op == "surface.find":                 # every layer is still in Painter
+            return {"layers": [{"name": L["name"], "found": {"Body": 1}} for L in params["layers"]]}, ""
         assert op == "project.metadata" and params.get("context") == SV.CONTEXT
         meta.update(params.get("set") or {})
         if params.get("list_only"):

@@ -134,7 +134,9 @@ def plan_layer(layer: dict, frame: SceneFrame, mesh_by_ts: dict[str, list[str]],
     res_expr = None
     if residual:
         res_expr = residual[0] if len(residual) == 1 else {combine: residual}
-        effects.insert(0, {"kind": "bitmap"})
+        from .compose import build_effect_name
+
+        effects.insert(0, {"kind": "bitmap", "name": build_effect_name(res_expr)})
     for i, e in enumerate(effects):
         e["blend"] = "Normal" if i == 0 else BLEND[combine]
     plan["effects"] = effects

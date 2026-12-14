@@ -139,8 +139,26 @@ def view_basis(d):
     return pitch, yaw, right, up, fwd
 
 
+def frame_height(W: int, H: int, world_height: float | None = None, world_width: float | None = None,
+                 extent: tuple[float, float] | None = None, margin: float = 1.08) -> float:
+    """The visible world height of a W x H view that shows the requested area whole.
+
+    The area is ``world_width`` (along screen right) by ``world_height`` (along screen up);
+    a side not given is taken equal to the other, so a height alone asks for that much in
+    both directions. Whichever side the image's aspect limits decides the zoom: a landscape
+    view shows ``world_height`` exactly (and more width), a portrait one (Painter's viewport
+    can be 840 x 1281) zooms out until the width fits too. With neither given, the area is
+    ``extent`` (width, height) times ``margin``."""
+    if world_height or world_width:
+        area_h = float(world_height or world_width)
+        area_w = float(world_width or world_height)
+    else:
+        area_w, area_h = (float(e) * margin for e in extent)
+    return max(area_h, area_w * H / W)
+
+
 def define_view(spec: dict, idx, W: int, H: int) -> dict:
-    """spec: {name | dir, center?, world_height?, parts?, materials?, hide?, margin?}"""
+    """spec: {name | dir, center?, world_height?, world_width?, parts?, materials?, hide?, margin?}"""
     name = spec.get("name") or "custom"
     d = spec.get("dir")
     if d is None:
@@ -164,12 +182,11 @@ def define_view(spec: dict, idx, W: int, H: int) -> dict:
         uc = (min(pu) + max(pu)) / 2
         fc = (min(pf) + max(pf)) / 2
         c = tuple(right[k] * rc + up[k] * uc + fwd[k] * fc for k in range(3))
-    if spec.get("world_height"):
-        wh = float(spec["world_height"])
-    else:
-        ext_r = max(pr) - min(pr)
-        ext_u = max(pu) - min(pu)
-        wh = max(ext_u, ext_r * H / W) * float(spec.get("margin", 1.08))
+    for k in ("world_height", "world_width"):
+        if spec.get(k) is not None and not float(spec[k]) > 0:
+            raise ViewError(f"{k} must be a positive size in scene units, got {spec[k]!r}")
+    wh = frame_height(W, H, spec.get("world_height"), spec.get("world_width"),
+                      (max(pr) - min(pr), max(pu) - min(pu)), float(spec.get("margin", 1.08)))
     _COUNTER[0] += 1
     vid = spec.get("id") or f"v{_COUNTER[0]}"
     view = {
@@ -452,6 +469,56 @@ def occlusion(img, ids, step: int = 4) -> float:
 LAST_GRAB: dict = {}
 
 
+def sync_view(view: dict, rotation, position, world_height: float | None) -> list[str]:
+    """Make ``view`` describe the camera Painter actually applied (it may turn, move or zoom
+    the camera differently from what was set, e.g. limit the pitch of a straight top view or
+    the zoom), so the id buffer, picks and drawings match the viewport image. Turns that look
+    the same way are not changes. Returns what was changed."""
+    notes = []
+    right, up, fwd = mi.camera_basis(float(rotation[0]), float(rotation[1]))
+    if mi._dot(fwd, view["fwd"]) < 1 - 1e-10 or mi._dot(up, view["up"]) < 1 - 1e-10:
+        notes.append(f"Painter turned the camera to pitch {float(rotation[0]):.4f}, yaw {float(rotation[1]):.4f} "
+                     f"(asked {view['pitch']:.4f}, {view['yaw']:.4f})")
+        view.update(pitch=float(rotation[0]), yaw=float(rotation[1]), right=right, up=up, fwd=fwd)
+    if len(rotation) > 2 and abs(float(rotation[2])) > 1e-3:
+        notes.append(f"Painter reports a camera roll of {float(rotation[2]):.4f} degrees (not modelled)")
+    # in an orthographic view the image centre is the camera's axis: the point of that line
+    # nearest the requested centre
+    c, f = view["center"], view["fwd"]
+    d = mi._dot(tuple(c[k] - position[k] for k in range(3)), f)
+    seen = tuple(float(position[k]) + f[k] * d for k in range(3))
+    px = view["world_height"] / view["H"]
+    if math.dist(seen, c) > 0.01 * px:
+        notes.append(f"the image centre is {math.dist(seen, c):.4g} units from the requested centre: "
+                     "the view uses the real one")
+        view["center"] = seen
+    if world_height and abs(world_height - view["world_height"]) > 1e-4 * view["world_height"]:
+        notes.append(f"Painter zoomed to a visible height of {world_height:.5g} (asked {view['world_height']:.5g})")
+        view["world_height"] = float(world_height)
+    return notes
+
+
+def aim_camera(view: dict) -> list[str]:
+    """Put Painter's camera on the view, then read back what Painter applied and make the
+    view match it (sync_view). Returns the differences, also kept in view["camera_notes"]."""
+    import substance_painter.display as display
+
+    unit = native.ortho_unit()
+    cam = display.Camera.get_default_camera()
+    cam.projection_type = display.CameraProjectionType.Orthographic
+    cam.orthographic_height = view["world_height"] / unit
+    cam.rotation = [view["pitch"], view["yaw"], 0.0]
+    c = view["center"]
+    rot = list(cam.rotation)
+    f = mi.camera_basis(float(rot[0]), float(rot[1]))[2]
+    cam.position = [c[k] - f[k] * view["depth"] for k in range(3)]   # along the applied direction
+    notes = sync_view(view, rot, list(cam.position), float(cam.orthographic_height) * unit)
+    if notes:
+        view["camera_notes"] = notes
+        _save_views()
+    return notes
+
+
 def grab_viewport(view: dict, settle_ms: float = 700):
     """Put Painter's camera on the view and grab the viewport pixels."""
     from PySide6 import QtGui
@@ -459,14 +526,7 @@ def grab_viewport(view: dict, settle_ms: float = 700):
     v = native.viewer()
     if (v.width(), v.height()) != (view["W"], view["H"]):
         raise ViewError("viewport size changed since the view was defined")
-    import substance_painter.display as display
-
-    cam = display.Camera.get_default_camera()
-    cam.projection_type = display.CameraProjectionType.Orthographic
-    cam.orthographic_height = view["world_height"] / native.ortho_unit()
-    cam.rotation = [view["pitch"], view["yaw"], 0.0]
-    c, f = view["center"], view["fwd"]
-    cam.position = [c[k] - f[k] * view["depth"] for k in range(3)]
+    aim_camera(view)
     # Painter may be covered or minimised while the person works in other apps: the window
     # renders itself into our bitmap (wincap.widget_image); a minimised one is restored
     # behind every other window for the grab. The screen is read only when nothing covers
@@ -620,11 +680,16 @@ def capture(params: dict[str, Any]) -> dict[str, Any]:
             else:
                 W = H = int(spec.get("size", params.get("size", 1000)))
             view = define_view(spec, idx, W, H)
+            warn = None
+            if use_vp:
+                try:   # first, so the id buffer is rendered with the camera Painter really uses
+                    aim_camera(view)
+                except Exception as exc:  # noqa: BLE001 - reported as a warning
+                    warn = f"could not set Painter's camera ({exc}); used the mesh render"
             _img, ids = render_mesh(view, mode, idx)
             img = _img
             got = "mesh"
-            warn = None
-            if use_vp:
+            if use_vp and warn is None:
                 try:
                     grabbed = grab_viewport(view)
                     occ = occlusion(grabbed, ids)
@@ -635,9 +700,10 @@ def capture(params: dict[str, Any]) -> dict[str, Any]:
                         img, got = grabbed, "viewport"
                 except Exception as exc:  # noqa: BLE001
                     warn = f"viewport grab failed ({exc}); used the mesh render"
-            labels = _visible_parts(view, ids, idx) if want_labels else None
+            # from the id buffer of the same camera, so also for viewport images and without labels
+            seen = _visible_parts(view, ids, idx)
             scale = min(1.0, max_px / max(W, H))
-            ann = annotate(img, view, labels, scale=scale)
+            ann = annotate(img, view, seen if want_labels else None, scale=scale)
             path = os.path.join(_out_dir(), f"view_{view['id']}_{int(time.time() * 1000)}.png")
             ann.save(path, "PNG")
             out_imgs.append(ann)
@@ -645,12 +711,16 @@ def capture(params: dict[str, Any]) -> dict[str, Any]:
                 "view_id": view["id"], "name": view["name"], "source": got, "image": path,
                 **({"warning": warn} if warn else {}),
                 **({"hud_hidden": LAST_GRAB.get("hud_hidden")} if got == "viewport" else {}),
+                **({"camera_adjusted": view["camera_notes"]} if view.get("camera_notes") else {}),
                 "pixel_size_world": round(view["world_height"] / H, 5),
+                "visible_world": {"width": round(view["world_height"] * W / H, 4),
+                                  "height": round(view["world_height"], 4),
+                                  "center": [round(c, 4) for c in view["center"]]},
                 "screen_right": [round(c, 4) for c in view["right"]],
                 "screen_up": [round(c, 4) for c in view["up"]],
                 "looking_along": [round(c, 4) for c in view["fwd"]],
                 "visible_parts": [{"part": d["part"], "share": round(d["pixels"] / (W * H), 4)}
-                                  for d in (labels or [])[:25]],
+                                  for d in seen[:25]],
             })
     finally:
         native.restore_camera(saved_cam)
@@ -775,15 +845,8 @@ def draw_brush(view_id: str, shapes: list[dict], params: dict) -> dict:
         strokes.append(pts)
     p = {k: params[k] for k in ("layer_uid", "target", "brush", "tool", "pressure", "smooth") if k in params}
     if (v.width(), v.height()) == (view["W"], view["H"]):
-        import substance_painter.display as display
-
         saved = native.camera_state()
-        cam = display.Camera.get_default_camera()
-        cam.projection_type = display.CameraProjectionType.Orthographic
-        cam.orthographic_height = view["world_height"] / native.ortho_unit()
-        cam.rotation = [view["pitch"], view["yaw"], 0.0]
-        c, f = view["center"], view["fwd"]
-        cam.position = [c[k] - f[k] * view["depth"] for k in range(3)]
+        aim_camera(view)
         native.pump(250)
         try:
             p.update({"space": "screen", "normalized": True, "strokes": strokes, "restore_camera": False})

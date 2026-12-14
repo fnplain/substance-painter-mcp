@@ -27,7 +27,7 @@ import substance_painter.textureset as textureset
 import substance_painter.ui as spui
 
 from . import marshal
-from . import exportcfg, projectsettings, review, scope, stackwatch  # noqa: F401  (stackwatch: installs the watch)
+from . import exportcfg, painterlog, projectsettings, review, scope, stackwatch  # noqa: F401  (stackwatch: installs the watch)
 from .registry import OpError, _missing_painter_api, dispatch, op, op_names, require
 
 # ---------------------------------------------------------------------------
@@ -324,10 +324,13 @@ def _log_warning(message: str) -> None:
 
 @op("app.info")
 def app_info(params: dict[str, Any]) -> dict[str, Any]:
+    """Versions, whether a project is open, and Painter's recent warnings and errors (read
+    from its log file, since the project began opening; painterlog)."""
     return {
         "painter_version": marshal.value(application.version()),
         "api_version": marshal.value(application.version_info()),
         "project_open": project.is_open(),
+        **painterlog.summary(),
     }
 
 
@@ -377,7 +380,7 @@ def project_info(params: dict[str, Any]) -> dict[str, Any]:
     """The open project. file_path is the .spp it is saved as: null (never_saved) for a project
     not saved yet, whose template is reported separately and whose name is null until saved."""
     if not project.is_open():
-        return {"open": False}
+        return {"open": False, **painterlog.summary()}
 
     saved, template = _project_file()
     info: dict[str, Any] = {
@@ -397,6 +400,7 @@ def project_info(params: dict[str, Any]) -> dict[str, Any]:
         }
         for ts in textureset.all_texture_sets()
     ]
+    info.update(painterlog.summary())     # e.g. a mesh polygon Painter could not triangulate
     return info
 
 
@@ -548,6 +552,7 @@ def project_create(params: dict[str, Any]) -> dict[str, Any]:
         raise OpError(f"Mesh map files not found: {missing}", kind="bad_params")
 
     closed = _make_room(params.get("close_current"))
+    _try(lambda: painterlog.mark(f"the bridge began creating this project from {Path(mesh).name}"))
     project.create(
         mesh_file_path=mesh,
         mesh_map_file_paths=maps,
@@ -571,6 +576,7 @@ def project_open(params: dict[str, Any]) -> dict[str, Any]:
     native.invalidate_mesh()
     path = _require_file(require(params, "file_path"), "Project file")
     closed = _make_room(params.get("close_current"))
+    _try(lambda: painterlog.mark(f"the bridge began opening {Path(path).name}"))
     project.open(path)
     _session["template"] = None
     out = project_info({})
@@ -677,13 +683,29 @@ def _leave_baking_mode() -> None:
     _bake_state["ui_mode"] = return_ui_mode(_bake_ui_mode.pop("before", None))
 
 
+def _close_event() -> Any:
+    """The event Painter sends when a project closes: ProjectClosed if this Painter has it,
+    else ProjectAboutToClose."""
+    return getattr(spevent, "ProjectClosed", None) or getattr(spevent, "ProjectAboutToClose", None)
+
+
+def _on_project_closed(_evt: Any) -> None:
+    """Lines Painter logs from now on belong to the next project (painterlog)."""
+    _try(lambda: painterlog.mark("the previous project was closed"))
+
+
 def connect_events() -> None:
-    """Subscribe to Painter's baking events. Called once at plugin start."""
+    """Subscribe to Painter's baking events and project closes. Called once at plugin start."""
     global _events_connected
     if _events_connected:
         return
     spevent.DISPATCHER.connect_strong(spevent.BakingProcessProgress, _on_bake_progress)
     spevent.DISPATCHER.connect_strong(spevent.BakingProcessEnded, _on_bake_ended)
+    closed = _close_event()
+    if closed is not None:
+        spevent.DISPATCHER.connect_strong(closed, _on_project_closed)
+    if not painterlog.has_mark() and not _try(project.is_open):
+        _try(lambda: painterlog.mark("the bridge started (no project was open)"))
     _events_connected = True
 
 
@@ -693,6 +715,9 @@ def disconnect_events() -> None:
         return
     spevent.DISPATCHER.disconnect(spevent.BakingProcessProgress, _on_bake_progress)
     spevent.DISPATCHER.disconnect(spevent.BakingProcessEnded, _on_bake_ended)
+    closed = _close_event()
+    if closed is not None:
+        _try(lambda: spevent.DISPATCHER.disconnect(closed, _on_project_closed))
     _events_connected = False
 
 
@@ -1024,9 +1049,25 @@ def layers_delete(params: dict[str, Any]) -> dict[str, Any]:
     for uid in uids:
         node = _node(uid)
         name = str(_try(node.get_name))
+        entry: dict[str, Any] = {"uid": int(uid), "name": name}
+        inner = _sub_layer_uids(node)
+        if inner:
+            entry["layers_inside"] = inner      # gone with the group (the server tracks some)
         stackwatch.delete(node)
-        deleted.append({"uid": int(uid), "name": name})
+        deleted.append(entry)
     return {"deleted": deleted}
+
+
+def _sub_layer_uids(node: Any) -> list[int]:
+    """uids of every layer inside a group, at any depth."""
+    out: list[int] = []
+    todo = list(_try(node.sub_layers) or []) if isinstance(node, layerstack.GroupLayerNode) else []
+    while todo:
+        n = todo.pop()
+        out.append(int(n.uid()))
+        if isinstance(n, layerstack.GroupLayerNode):
+            todo += list(_try(n.sub_layers) or [])
+    return sorted(out)
 
 
 @op("layers.set")
@@ -1932,6 +1973,30 @@ def history_redo(params: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _make_parent(path: str, what: str) -> None:
+    """Create the folder ``path`` goes in, or say why it cannot be made."""
+    parent = Path(path).parent
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise OpError(f"Could not create the folder {parent} for the {what}: "
+                      f"{exc.strerror or exc}", kind=f"{what}_failed") from exc
+
+
+def _why_unwritable(path: str) -> str:
+    """The likely reason a file could not be written at ``path`` (Qt only says it failed)."""
+    target = Path(path)
+    if target.is_dir():
+        return "that path is a folder; give a file name such as shot.png"
+    if not target.parent.is_dir():
+        return f"the folder {target.parent} does not exist"
+    if not os.access(target.parent, os.W_OK):
+        return f"no permission to write in {target.parent}"
+    if target.exists() and not os.access(target, os.W_OK):
+        return "the file exists and is read-only"
+    return "the image could not be saved (disk full, or the file is open in another program?)"
+
+
 @op("ui.screenshot")
 def ui_screenshot(params: dict[str, Any]) -> dict[str, Any]:
     """Capture Painter's window to a PNG so the caller can see the result.
@@ -1950,6 +2015,7 @@ def ui_screenshot(params: dict[str, Any]) -> dict[str, Any]:
     path = params.get("file_path") or str(
         Path(tempfile.gettempdir()) / "substance_painter_mcp_screenshot.png"
     )
+    _make_parent(path, "screenshot")         # the path policy has already allowed this path
     pixmap, method = None, None
     with capture.behind(window, native.pump):
         native.pump(150)
@@ -1978,7 +2044,8 @@ def ui_screenshot(params: dict[str, Any]) -> dict[str, Any]:
         )
 
     if not pixmap.save(path, "PNG"):
-        raise OpError(f"Could not write screenshot to {path}", kind="screenshot_failed")
+        raise OpError(f"Could not write the screenshot to {path}: {_why_unwritable(path)}",
+                      kind="screenshot_failed")
 
     QtWidgets.QApplication.processEvents()
     return {
@@ -2282,9 +2349,21 @@ def surface_mesh(params: dict[str, Any]) -> dict[str, Any]:
 @op("surface.apply")
 def surface_apply(params: dict[str, Any]) -> dict[str, Any]:
     """Install compiled surface layers (one fill layer + bitmap mask per layer and texture set)."""
+    from . import panels, surfacelayers
+
+    try:
+        return surfacelayers.apply(params)
+    except panels.PanelError as exc:
+        raise OpError(str(exc), kind="bad_params") from exc
+
+
+@op("surface.find")
+def surface_find(params: dict[str, Any]) -> dict[str, Any]:
+    """Which painted surface layers are still in Painter (by uid, moves, then name); read only."""
     from . import surfacelayers
 
-    return surfacelayers.apply(params)
+    _require_project()
+    return surfacelayers.find(params)
 
 
 @op("surface.build_native")

@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import math
 import os
+import threading
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -463,8 +465,170 @@ def decal_coverage(im) -> tuple[np.ndarray, str]:
     return np.asarray(g, np.float32) / 255.0, "luminance"
 
 
-def decal_v(at: Atlas, dom, image, center, right, up, size, max_angle: float = 70.0, two_sided: bool = False):
-    """Planar box projector over dom. Returns (coverage, rgb or None) for dom."""
+class Projector:
+    """Where a planar decal / text projector lands on the mesh.
+
+    The projector covers the ``size`` rectangle spanned by ``right`` and ``up`` around
+    ``center`` and looks along ``-(right x up)``. ``center`` need not lie on the surface:
+    the projector snaps to the surface nearest to ``center`` along that axis (in front of
+    it or behind it) that faces the projector within ``max_angle``; when nothing under
+    ``center`` qualifies (a hole), the nearest such surface anywhere under the rectangle.
+    From there it reaches ``depth`` world units forwards and backwards (default: half the
+    rectangle's diagonal) and paints, along each ray, only the first surface it meets: a
+    surface hidden behind another (the far wall of a hollow part, an inner face) stays clean.
+
+    The old rule took surfaces within half the rectangle's longer side of ``center`` itself,
+    so text placed a little off the surface painted or vanished depending on its length."""
+
+    RASTER = 768          # depth-buffer pixels along the rectangle's longer side
+
+    def __init__(self, mesh, center, right, up, size, max_angle: float = 70.0, two_sided: bool = False,
+                 depth: float | None = None):
+        r = np.asarray(right, np.float64)
+        r = r / max(np.linalg.norm(r), 1e-12)
+        u = np.asarray(up, np.float64)
+        u = u - r * (u @ r)
+        if np.linalg.norm(u) < 1e-9:
+            raise ValueError("decal/text 'up' must not be parallel to 'right'")
+        u = u / np.linalg.norm(u)
+        self.r, self.u, self.fwd = r, u, np.cross(r, u)       # the projector looks along -fwd
+        self.c0 = np.asarray(center, np.float64).reshape(3)
+        self.size = (float(size[0]), float(size[1]))
+        if min(self.size) <= 0:
+            raise ValueError(f"decal/text size must be positive, got {list(size)}")
+        self.max_angle, self.two_sided = float(max_angle), bool(two_sided)
+        self.reach = float(depth) if depth is not None else 0.5 * math.hypot(*self.size)
+        if self.reach <= 0:
+            raise ValueError(f"decal/text 'depth' must be positive, got {depth}")
+        hw, hh = 0.5 * self.size[0], 0.5 * self.size[1]
+        rel = mesh.V.astype(np.float64) - self.c0
+        sv, tv, dv = rel @ r, rel @ u, rel @ self.fwd
+        Fv = mesh.F_v
+        ts, tt = sv[Fv], tv[Fv]
+        over = (ts.max(1) >= -hw) & (ts.min(1) <= hw) & (tt.max(1) >= -hh) & (tt.min(1) <= hh)
+        fn = mesh.F_normal
+        if mesh.N is not None and mesh.F_n is not None and len(mesh.F_n) and not (mesh.F_n < 0).any():
+            # the winding may disagree with the mesh's own normals: they decide what faces where
+            fn = fn * np.where(np.einsum("fc,fc->f", fn, mesh.N[mesh.F_n].sum(1)) < 0, -1.0, 1.0)[:, None]
+        c = fn @ self.fwd
+        if two_sided:
+            c = np.abs(c)
+        # snap on faces the gate paints at all (its ramp runs 2 degrees past max_angle)
+        facing = c > math.cos(math.radians(min(self.max_angle + 2.0, 89.9)))
+        cand = np.nonzero(over & facing)[0]
+        self.n_facing = int(len(cand))
+        self.d0 = None
+        self.snapped = None          # "center" or "rectangle"
+        if len(cand):
+            T2 = np.stack([ts[cand], tt[cand]], -1)
+            D = dv[Fv[cand]]
+            hit = self._hits(T2, D, np.zeros((1, 2)))
+            self.snapped = "center"
+            if hit is None:
+                gs, gt = np.meshgrid(np.linspace(-hw, hw, 17), np.linspace(-hh, hh, 9))
+                hit = self._hits(T2, D, np.stack([gs.ravel(), gt.ravel()], -1))
+                self.snapped = "rectangle"
+            if hit is not None:
+                self.d0 = hit
+            else:
+                self.snapped = None
+        self.zbuf = None
+        if self.d0 is None:
+            return
+        # first-surface test: a depth buffer of everything facing the projector inside the slab
+        from types import SimpleNamespace
+
+        from .occlusion import depth_map
+        from .render import Camera
+
+        occ = np.nonzero(over & ((fn @ self.fwd > 0) if not two_sided else True))[0]
+        px = max(self.size) / self.RASTER
+        W, H = max(1, int(math.ceil(self.size[0] / px))), max(1, int(math.ceil(self.size[1] / px)))
+        self.cam = Camera.ortho(-self.fwd, u, self.c0, H * px, W, H, name="projector")
+        self.px = px
+        z0 = -self.d0                                  # camera depth of the snapped surface
+        self.zbuf = depth_map(SimpleNamespace(V=mesh.V, F_v=Fv[occ]), self.cam,
+                              clip=(z0 - self.reach, z0 + self.reach))
+
+    @staticmethod
+    def _hits(T2, D, Q):
+        """Depth (along fwd, from center) of the facing surface nearest to the centre plane
+        under any of the 2D points Q, or None."""
+        a, b, c = T2[:, 0], T2[:, 1], T2[:, 2]
+        area = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])
+        ok = np.abs(area) > 1e-20
+        a, b, c, D, area = a[ok], b[ok], c[ok], D[ok], area[ok]
+        best = None
+        step = max(1, int(1_000_000 // max(len(a), 1)))
+        for i in range(0, len(Q), step):
+            q = Q[i:i + step, None, :]
+            w1 = ((q[..., 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (q[..., 1] - a[:, 1]) * (c[:, 0] - a[:, 0])) / area
+            w2 = ((b[:, 0] - a[:, 0]) * (q[..., 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (q[..., 0] - a[:, 0])) / area
+            w0 = 1.0 - w1 - w2
+            ins = (w0 >= -1e-9) & (w1 >= -1e-9) & (w2 >= -1e-9)
+            if not ins.any():
+                continue
+            d = (w0 * D[:, 0] + w1 * D[:, 1] + w2 * D[:, 2])[ins]
+            k = d[np.argmin(np.abs(d))]
+            if best is None or abs(k) < abs(best):
+                best = float(k)
+        return best
+
+    def box(self):
+        """World AABB of the slab the projector reaches (None when it lands nowhere)."""
+        if self.d0 is None:
+            return None
+        hw, hh = 0.5 * self.size[0], 0.5 * self.size[1]
+        corners = np.array([self.c0 + sx * hw * self.r + sy * hh * self.u + (self.d0 + sz * self.reach) * self.fwd
+                            for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)])
+        return corners.min(0) - 1e-6, corners.max(0) + 1e-6
+
+    def visible(self, P, texel):
+        """For world points P on the surface: (s, t) in the rectangle (0..1, t down) and
+        whether the projector reaches them first (inside the slab, nothing in front)."""
+        rel = P.astype(np.float64) - self.c0
+        s = (rel @ self.r) / self.size[0] + 0.5
+        t = 0.5 - (rel @ self.u) / self.size[1]
+        d = rel @ self.fwd
+        ok = (s >= 0) & (s < 1) & (t >= 0) & (t < 1) & (np.abs(d - self.d0) <= self.reach)
+        if self.zbuf is not None and ok.any():
+            k = np.nonzero(ok)[0]
+            x, y, z = self.cam.project(P[k].astype(np.float64))
+            H, W = self.zbuf.shape
+            xi = np.clip(np.floor(x).astype(np.int64), 0, W - 1)
+            yi = np.clip(np.floor(y).astype(np.int64), 0, H - 1)
+            tol = 3.0 * self.px + 2.0 * np.asarray(texel, np.float64)[k]
+            ok[k] = (z - self.zbuf[yi, xi]) <= tol           # empty pixels (inf) never hide
+        return s, t, ok
+
+
+_PROJECTORS = weakref.WeakKeyDictionary()      # mesh -> {arguments: Projector}
+_PROJ_LOCK = threading.Lock()
+
+
+def projector(mesh, center, right, up, size, max_angle: float = 70.0, two_sided: bool = False,
+              depth: float | None = None) -> Projector:
+    """The (cached) Projector of these arguments on this mesh: every texture set and every
+    sub-domain of one compile shares the same snap and depth buffer."""
+    key = (tuple(np.asarray(center, float).ravel()), tuple(np.asarray(right, float).ravel()),
+           tuple(np.asarray(up, float).ravel()), tuple(float(x) for x in size), float(max_angle), bool(two_sided),
+           None if depth is None else float(depth), len(mesh.V), len(mesh.F_v))
+    with _PROJ_LOCK:
+        per = _PROJECTORS.setdefault(mesh, {})
+        pj = per.get(key)
+    if pj is None:
+        pj = Projector(mesh, center, right, up, size, max_angle, two_sided, depth)
+        with _PROJ_LOCK:
+            if len(per) > 64:
+                per.clear()
+            per[key] = pj
+    return pj
+
+
+def decal_v(at: Atlas, dom, image, center, right, up, size, max_angle: float = 70.0, two_sided: bool = False,
+            depth: float | None = None):
+    """Planar projector over dom (see Projector for where it lands). Returns (coverage, rgb
+    or None) for dom."""
     dom = _dom(at, dom)
     img = np.asarray(image, np.float32)
     if img.ndim == 2:
@@ -480,29 +644,21 @@ def decal_v(at: Atlas, dom, image, center, right, up, size, max_angle: float = 7
                         for c in range(img.shape[2])], -1)
     H, W = img.shape[:2]
     C = img.shape[2]
-    r = np.asarray(right, np.float64)
-    r /= np.linalg.norm(r)
-    u = np.asarray(up, np.float64)
-    u -= r * (u @ r)
-    u /= np.linalg.norm(u)
-    fwd = np.cross(r, u)  # projector looks along -fwd onto the surface
-    c0 = np.asarray(center, np.float64)
-    half = 0.5 * math.sqrt(size[0] ** 2 + size[1] ** 2 + max(size) ** 2) + 1e-6
-    sub = _in_box(at, dom, c0 - half, c0 + half)
+    pj = projector(at.mesh, center, right, up, size, max_angle, two_sided, depth)
     cov = np.zeros(len(dom), np.float32)
     rgb_out = None if C in (1,) or (C == 2) else np.zeros((len(dom), C - (1 if C == 4 else 0)), np.float32)
+    box = pj.box()
+    if box is None:
+        return cov, rgb_out
+    sub = _in_box(at, dom, *box)
     if not len(sub):
         return cov, rgb_out
-    rel = at.P[sub].astype(np.float64) - c0
-    s = (rel @ r) / size[0] + 0.5
-    t = 0.5 - (rel @ u) / size[1]
-    depth = rel @ fwd
-    c = at.NRM[sub].astype(np.float64) @ fwd
+    s, t, ok = pj.visible(at.P[sub], at.TEXC[sub])
+    c = at.NRM[sub].astype(np.float64) @ pj.fwd
     if two_sided:
         c = np.abs(c)
     g = _gate(c, max_angle)
-    ok = (s >= 0) & (s < 1) & (t >= 0) & (t < 1) & (g > 0)
-    ok &= np.abs(depth) < max(size) * 0.5
+    ok &= g > 0
     sub, s, t, g = sub[ok], s[ok], t[ok], g[ok]
     x = np.clip(s * W - 0.5, 0, W - 1)
     y = np.clip(t * H - 0.5, 0, H - 1)
@@ -597,8 +753,9 @@ def noise(at: Atlas, scale: float = 20.0, octaves: int = 4, seed: int = 0, stret
     return at.image(noise_v(at, None, scale, octaves, seed, stretch))
 
 
-def decal(at: Atlas, image, center, right, up, size, max_angle: float = 70.0, two_sided: bool = False):
-    cov, rgb = decal_v(at, None, image, center, right, up, size, max_angle, two_sided)
+def decal(at: Atlas, image, center, right, up, size, max_angle: float = 70.0, two_sided: bool = False,
+          depth: float | None = None):
+    cov, rgb = decal_v(at, None, image, center, right, up, size, max_angle, two_sided, depth)
     if rgb is not None:
         out = np.zeros((at.res * at.res, rgb.shape[1]), np.float32)
         out[at.vflat] = rgb

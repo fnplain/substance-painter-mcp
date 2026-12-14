@@ -906,23 +906,59 @@ def paint_path(params: dict[str, Any]) -> dict[str, Any]:
     return {"vertices": len(pts), "mode": params.get("mode", "path")}
 
 
+def lookup_points(points: Any, space: str) -> list[tuple[float, ...]]:
+    """Strictly parsed points for surface_lookup: exactly 2 numbers per uv point, 3 per world
+    point ([a, b(, c)] or {"uv": [u, v]} / {"position": [x, y, z]}). Strokes accept a trailing
+    pressure value; a lookup has none, so a 4th number used to be taken as pressure and
+    dropped without a word."""
+    space = str(space).lower()
+    if space not in ("uv", "world"):
+        raise NativeError("space must be 'uv' or 'world'", "bad_params")
+    dims, key = (2, "uv") if space == "uv" else (3, "position")
+    shape = "[u, v] with u, v in 0..1" if dims == 2 else "[x, y, z] in scene units"
+    if not isinstance(points, (list, tuple)) or not points:
+        raise NativeError(f"points must be a non-empty list of {space} points, each {shape}", "bad_params")
+    if all(isinstance(c, (int, float)) and not isinstance(c, bool) for c in points):
+        raise NativeError(f"points must be a list of points: wrap a single point as [{shape.split(' ')[0]}]",
+                          "bad_params")
+    out = []
+    for i, raw in enumerate(points):
+        coords = raw.get(key) if isinstance(raw, dict) else raw
+        if (not isinstance(coords, (list, tuple)) or len(coords) != dims
+                or not all(isinstance(c, (int, float)) and not isinstance(c, bool) for c in coords)):
+            got = f"{len(coords)} values" if isinstance(coords, (list, tuple)) else repr(raw)[:60]
+            raise NativeError(f"point {i}: a {space} point is exactly {dims} numbers, {shape} "
+                              f"(or {{\"{key}\": [...]}}); got {got}", "bad_params")
+        out.append(tuple(float(c) for c in coords))
+    return out
+
+
 def surface_lookup(params: dict[str, Any]) -> dict[str, Any]:
+    space = str(params.get("space", "uv")).lower()
+    raw = lookup_points(params.get("points"), space)
     idx = mesh_index(bool(params.get("refresh")))
-    pts, _ = _resolve_points(
-        params.get("points", []), params.get("space", "uv"), params.get("texture_set"), resample=0
-    )
-    return {
-        "mesh": idx.summary(),
-        "points": [
-            None
-            if q is None
-            else {
-                "position": [round(c, 6) for c in q["pos"]],
-                "normal": [round(c, 6) for c in q["normal"]],
-            }
-            for q in pts
-        ],
-    }
+    pts, _ = _resolve_points(raw, space, params.get("texture_set"), resample=0)
+    rows: list[dict[str, Any] | None] = []
+    far = []
+    # off the mesh: the nearest surface point is still returned, so say how far it is
+    tol = 0.02 * 2 * idx.radius
+    for i, (p, q) in enumerate(zip(raw, pts)):
+        if q is None:
+            rows.append(None)
+            continue
+        row = {"position": [round(c, 6) for c in q["pos"]], "normal": [round(c, 6) for c in q["normal"]]}
+        if space == "world":
+            d = mi.distance(p[:3], q["pos"])
+            row["distance"] = round(d, 6)
+            if d > tol:
+                far.append(i)
+        rows.append(row)
+    out = {"mesh": idx.summary(), "points": rows}
+    if far:
+        out["warning"] = (f"points {far} lie off the mesh (more than {tol:.3g} from it): each answer is the "
+                          "nearest surface point, not a point at that position. Check the units (scene units, "
+                          "cm for FBX) and axes against the mesh bounding box.")
+    return out
 
 
 def viewport_info() -> dict[str, Any]:

@@ -62,6 +62,7 @@ class Session:
         self.baked_health: dict[str, dict] = {}
         self.painter: dict[str, dict] = {}    # map spec -> {texture set: image read back from Painter}
         self.layer_uids: dict[str, dict] = {}  # layer name -> {texture set: uid}
+        self.painted: set[tuple[str, str]] = set()  # (layer name, texture set) installed in Painter
         self.n = 0
         self.mask_cache: dict = {}
         self.shared_cache: dict = {}
@@ -69,13 +70,16 @@ class Session:
     # -- geometry ---------------------------------------------------------------
     def load(self, obj: str, resolutions: dict[str, int] | None = None, pad: int = 6,
              material_map: dict[str, str] | None = None,
-             unmapped_materials: dict[str, str] | None = None) -> dict:
+             unmapped_materials: dict[str, str] | None = None,
+             baked_mesh_maps: dict[str, list[str]] | None = None) -> dict:
         """Build the atlases. ``resolutions`` is keyed by Painter texture-set name;
         ``material_map`` renames the OBJ's materials to those names first (the OBJ keeps the
         material a mesh was imported with, e.g. "DefaultMaterial", whatever the set is called
         now), so every later name the engine uses is one Painter knows."""
         mt = os.path.getmtime(obj)
         t = time.time()
+        # texture set -> baked mesh maps Painter has (None: the plugin did not say)
+        self.baked_mesh_maps = baked_mesh_maps
         if self.mesh is None or obj != self.obj or mt != self.obj_mtime:
             self.mesh = load_obj(obj)
             self.obj, self.obj_mtime = obj, mt
@@ -154,15 +158,45 @@ class Session:
         self.views[vid] = (cam, gb)
         path = os.path.join(tempfile.gettempdir(), "substance_painter_mcp_surface", f"view_{vid}.jpg")
         R.save(img, path)
-        return {"view_id": vid, "image": path, "camera": cam.describe(),
-                "how_to_point": "give pixel coordinates [x, y] measured on this image (top-left origin)"}
+        out = {"view_id": vid, "image": path, "camera": cam.describe(),
+               "how_to_point": "give pixel coordinates [x, y] measured on this image (top-left origin)"}
+        hint = self._baked_detail_hint() if mode in ("clay", "parts") else None
+        if hint:
+            out["baked_detail"] = hint
+        return out
+
+    #: baked maps that carry detail the low-poly mesh does not have
+    _DETAIL_MAPS = ("curvature", "normal_base", "ambient_occlusion", "height")
+
+    def _baked_detail_hint(self) -> str | None:
+        """clay / parts views render the low-poly mesh only: detail that exists only in the
+        baked maps (pockets, holes, parting lines) is invisible, so text placed from them can
+        cross a pocket. Point at the view that shows it, when the project has such a bake."""
+        lead = ("this view shows the low-poly mesh only: pockets, holes and parting lines that exist only "
+                "in the baked maps are invisible here. ")
+        if "mesh:curvature" in self.painter:
+            return lead + ('Check placements on painter_surface_view(mode="painter", '
+                           'channel="mesh:curvature") before painting text or decals.')
+        baked = getattr(self, "baked_mesh_maps", None) or {}
+        sets = sorted(ts for ts, maps in baked.items() if set(maps or ()) & set(self._DETAIL_MAPS))
+        if not sets:
+            return None
+        if any("curvature" in (baked.get(ts) or ()) for ts in sets):
+            how = ('painter_surface_readback(maps_json=["mesh:curvature"]), then painter_surface_view('
+                   'mode="painter", channel="mesh:curvature")')
+        else:
+            how = ("bake curvature (painter_bake), then painter_surface_readback(maps_json=[\"mesh:curvature\"]) "
+                   "and painter_surface_view(mode=\"painter\", channel=\"mesh:curvature\")")
+        return lead + f"{', '.join(sets)} {'has' if len(sets) == 1 else 'have'} baked maps; to see that detail: {how}."
 
     # -- what Painter really shows ---------------------------------------------
-    def readback(self, maps: list[dict]) -> dict:
+    def readback(self, maps: list[dict], gone: dict[str, list[str]] | None = None) -> dict:
         """Take in maps exported from Painter (bridge op export.maps): they become viewable
         (view mode "painter"), comparable with the engine's preview (``compare``), and baked
         mesh maps feed the engine: {"baked": "curvature"} masks, and Painter's own ambient
-        occlusion / curvature replace the engine's approximations in dirt, cavity, ao, curvature."""
+        occlusion / curvature replace the engine's approximations in dirt, cavity, ao, curvature.
+        ``gone``: {layer name: [texture sets]} of painted layers no longer in Painter, left out
+        of ``compare``."""
         from PIL import Image
 
         self.need()
@@ -239,7 +273,7 @@ class Session:
                 an[spec] = {k: {"count": v["count"], "look_at": v["where"][:4]} for k, v in r["issues"].items()}
         out["anomalies"] = an or "none"
         if self.preview and "basecolor" in self.painter:
-            out["compare"] = self.compare()
+            out["compare"] = self.compare(gone=gone)
         return out
 
     def _seam_health(self, key, img) -> dict:
@@ -311,18 +345,27 @@ class Session:
         y, x = np.divmod(at.vflat, at.res)
         return R._bilinear(img, (x + 0.5) / at.res, 1.0 - (y + 0.5) / at.res)
 
-    def compare(self, tol: float = 0.08, min_cover: float = 0.98) -> dict:
+    def compare(self, tol: float = 0.08, min_cover: float = 0.98,
+                gone: dict[str, list[str]] | None = None) -> dict:
         """Where does Painter's base colour differ from the engine's preview of the last paint
         document? Only texels fully covered by the document's layers are compared (anything
         below them in Painter's stack is unknown here). Catches masks Painter did not refresh,
-        layers hidden or reordered, and layers above ours."""
+        layers hidden or reordered, and layers above ours. Layers in ``gone`` ({name: [texture
+        sets]}: deleted in Painter since they were painted) are left out of the preview and
+        listed as "deleted_since_painted" instead of showing as differences."""
         self.need()
         if not self.preview or "basecolor" not in self.painter:
             raise RuntimeError("need a paint document (painter_surface_paint) and a read-back of basecolor")
         out = {}
         self._diff = {}
+        last = getattr(self, "_last", None) or {"layers": []}
         for key, at in self.atlases.items():
             pv, pt = self.preview.get(key), self.painter["basecolor"].get(key)
+            deleted = [L["name"] for L in last["layers"]
+                       if key in L.get("masks", {}) and key in (gone or {}).get(L["name"], ())]
+            if deleted and pv is not None:
+                keep = {"layers": [L for L in last["layers"] if L["name"] not in deleted]}
+                pv = C.flatten(keep, {key: at}, alpha=True)[key]
             if pv is None or pt is None or pv.shape[2] < 4 or pt.ndim != 3:
                 continue
             # compare at the read-back's resolution, tolerating a one-texel shift, so thin
@@ -355,9 +398,11 @@ class Session:
             r = {"compared_share": round(n / max(int(at.INS.sum()), 1), 4),
                  "mean_abs_diff": round(float(d[sel].mean()), 4) if n else None,
                  "share_off": round(float(off.sum()) / max(n, 1), 5)}
-            bad = self._layers_off(key, at, off, sel)
+            bad = self._layers_off(key, at, off, sel, skip=deleted)
             if bad:
                 r["layers_not_showing_as_planned"] = bad
+            if deleted:
+                r["deleted_since_painted"] = deleted
             if off.sum() > max(20, 0.0002 * n):
                 parts, cnt = np.unique(at.PART[off], return_counts=True)
                 top = parts[np.argsort(-cnt)[:3]]
@@ -367,10 +412,11 @@ class Session:
             out[key] = r
         return out
 
-    def _layers_off(self, key, at, off, sel, flag: float = 0.25):
+    def _layers_off(self, key, at, off, sel, flag: float = 0.25, skip=()):
         """Layers of the last document whose visible texels mostly disagree with Painter."""
         layers = [L for L in (getattr(self, "_last", None) or {}).get("layers", [])
-                  if (L.get("fill") or {}).get("basecolor") is not None and key in L.get("masks", {})]
+                  if (L.get("fill") or {}).get("basecolor") is not None and key in L.get("masks", {})
+                  and L["name"] not in skip]
         above = np.ones(at.N, np.float32)
         out = []
         for L in reversed(layers):
@@ -607,6 +653,8 @@ class Session:
         masks_by_name = {L.get("name"): L.get("mask", "all") for L in doc.get("layers", [])}
         for L in res["layers"]:
             L["_mask_expr"] = masks_by_name.get(L["name"], "all")
+            # the mask effect in Painter is named after what it holds: "text 'SAFE' (bitmap)"
+            L["effect_name"] = C.effect_name(L["_mask_expr"])
         if doc.get("preview", True):
             self.preview = C.flatten(res, self.atlases, alpha=True)
             self._diff = None
@@ -634,19 +682,52 @@ class Session:
             uids = L.get("layer_uids") or {}
             fill = json.dumps(L.get("fill"), sort_keys=True)
             same, fill_changed = [], False
+            update = {}
             for ts_name, png in (L.get("masks") or {}).items():
                 prev = installed.get((L["name"], ts_name))
-                if prev and ts_name in uids and prev[0] == self._digest(png):
+                known = prev is not None and ts_name in uids
+                new_fill = known and prev[1] != fill
+                if known and prev[0] == self._digest(png):
                     same.append(ts_name)
-                    fill_changed |= prev[1] != fill
+                    fill_changed |= new_fill
+                    update[ts_name] = ("fill updated, mask image unchanged (not re-imported)" if new_fill
+                                       else "unchanged (same mask image and fill)")
+                elif known:
+                    update[ts_name] = "mask image replaced" + (", fill updated" if new_fill else "")
+                else:
+                    update[ts_name] = "installed"
             if same:
                 L["unchanged"] = same
                 L["fill_changed"] = fill_changed
+            L["update"] = update
         return res
+
+    def layer_changes(self, deleted=(), moved=None) -> list[str]:
+        """Layers deleted (uids) or moved ({old uid: new uid}, a move re-creates a layer) in
+        Painter by another tool: keep the layer per name current. Returns the names of layers
+        that now have no layer left in any texture set."""
+        gone, moved = {int(u) for u in deleted}, {int(k): int(v) for k, v in (moved or {}).items()}
+        emptied = []
+        for name, per in list(self.layer_uids.items()):
+            hit = False
+            for ts_name, uid in list(per.items()):
+                if uid is None:
+                    continue
+                if int(uid) in moved:
+                    per[ts_name] = moved[int(uid)]
+                elif int(uid) in gone:
+                    del per[ts_name]
+                    getattr(self, "installed", {}).pop((name, ts_name), None)
+                    hit = True
+            if hit and not per:
+                del self.layer_uids[name]
+                emptied.append(name)
+        return emptied
 
     def remember(self, applied: dict, res: dict | None = None):
         for L in applied.get("layers", []):
             self.layer_uids.setdefault(L["name"], {}).update(L.get("texture_sets", {}))
+            self.painted |= {(L["name"], k) for k, v in (L.get("texture_sets") or {}).items() if v is not None}
         if res is not None:
             installed = self.__dict__.setdefault("installed", {})
             for L in res["layers"]:
@@ -656,6 +737,42 @@ class Session:
 
 
 SESSION = Session()
+
+
+def layer_report(L: dict, applied: bool, painter: dict | None = None) -> dict:
+    """What happened to one document layer, in words that keep the two caches apart: "mask"
+    says whether the mask was compiled or reused from the compile cache; "painter" (after an
+    install) says what changed in Painter, per texture set when they differ. A re-send that
+    changes only the fill reuses the mask and updates the fill: it is not "nothing changed".
+
+    ``painter`` is the plugin's answer for this layer (surface.apply): a layer it had to make
+    anew (deleted in Painter, or several of that name) or found under another uid (moved in
+    Painter) is reported as such, not as the "unchanged" planned from the session's records."""
+    out = {"name": L["name"], "coverage": L["coverage"],
+           "mask": "reused (same mask as before, not recompiled)" if L.get("cached") else "compiled"}
+    if applied:
+        upd = dict(L.get("update") or {})
+        p = painter if isinstance(painter, dict) and painter.get("name") == L["name"] else {}
+        recreated = p.get("recreated") if isinstance(p.get("recreated"), dict) else {}
+        relinked = p.get("relinked") if isinstance(p.get("relinked"), dict) else {}
+        kept = set(p.get("mask_image_kept") or ())
+        for ts_name in list(upd):
+            if ts_name in recreated:
+                upd[ts_name] = f"installed anew ({recreated[ts_name]})"
+            elif p and ts_name in (L.get("unchanged") or ()) and ts_name not in kept:
+                # planned as unchanged, but the plugin found no layer to keep and made one
+                upd[ts_name] = "installed anew (the layer was no longer in Painter)"
+            if ts_name in relinked:
+                r = relinked[ts_name] if isinstance(relinked[ts_name], dict) else {}
+                upd[ts_name] += (f"; relinked: layer {r.get('from')} is now layer {r.get('to')} "
+                                 "(moved or re-made in Painter)")
+        if not upd:
+            out["painter"] = "nothing installed (the mask covers nothing)"
+        elif len(set(upd.values())) == 1:
+            out["painter"] = next(iter(upd.values()))
+        else:
+            out["painter"] = upd
+    return out
 
 
 def _leaves(expr, ops):
@@ -676,7 +793,7 @@ def warnings(session: Session, result: dict) -> list[str]:
     stacked UVs (they would show mirrored on every copy)."""
     out = []
     for L in result["layers"]:
-        out += L.get("warnings", [])          # layers that paint nothing, and why
+        out += L.get("warnings", [])          # terms (or whole layers) that paint nothing, and why
         for ts_name, h in (L.get("stacked_uvs") or {}).items():
             out.append(f"'{L['name']}' ({ts_name}): {h['texels']} texels of it lie on the hidden copy of stacked UV "
                        f"islands ({', '.join(h['hidden_parts'])} around {h['hidden_center']}); those texels also show "

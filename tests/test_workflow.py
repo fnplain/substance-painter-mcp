@@ -237,13 +237,14 @@ def test_read_only_classification():
 
 def test_layer_exports_and_mask_probes_are_not_plain_reads():
     """painter_export_layer writes files; probe_mask makes temporary edits, writes files and
-    marks the project modified: a trial run skips both, and a probe is recorded."""
+    marks the project modified: a trial run skips both. A probe is a check, not part of the
+    work: a recording leaves it out like a read."""
     assert "writes image files" in W.outside_history({"tool": "painter_export_layer"})
     assert W.outside_history({"op": "export.layer"})
     assert W.is_read_only("painter_inspect_layer", {"uid": 3})
     assert not W.outside_history({"tool": "painter_inspect_layer"}, {"uid": 3})
     probe = {"uid": 3, "probe_mask": True}
-    assert not W.is_read_only("painter_inspect_layer", probe)
+    assert not W.is_read_only("painter_inspect_layer", probe) and W.is_look("painter_inspect_layer", probe)
     assert "temporary edits" in W.outside_history({"tool": "painter_inspect_layer"}, probe)
 
 

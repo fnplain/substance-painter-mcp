@@ -111,7 +111,7 @@ def build(params: dict[str, Any]) -> dict[str, Any]:
                                                            group="claude_masks")
                             eff = ls.insert_fill(mpos)
                             eff.set_source(None, r.identifier())
-                            eff.set_name("shape (bitmap)")
+                            eff.set_name(e.get("name") or "shape (build bitmap)")
                         elif k == "generator":
                             eff = ls.insert_generator_effect(mpos, _res("generator", e["resource"]))
                             skipped.update(f"{e['resource']}.{k}" for k in _set_params(

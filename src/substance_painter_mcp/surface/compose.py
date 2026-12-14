@@ -29,11 +29,12 @@ Mask operators (each value is the argument):
   {"curves": {"chains": path|list, "width": 1.5}}        list items: {"points":[[x,y,z]..], "closed":bool}
   {"band": {"chains": ..., "radius": 4, "power": 1}}      soft falloff around curves
   {"edges": {"kind": "convex|concave|any", "min_angle": 40, "radius": 2, "power": 1.5, "parts": [..]}}
-  {"decal": {"image": path, "center": [..], "right": [..], "up": [..], "size": [w,h], "max_angle": 70}}
-                                   paints the image's alpha if it has transparency, else its
-                                   brightness (white paints); see fields.decal_coverage
+  {"decal": {"image": path, "center": [..], "right": [..], "up": [..], "size": [w,h], "max_angle": 70,
+             "depth": null}}       paints the image's alpha if it has transparency, else its
+                                   brightness (white paints); see fields.decal_coverage. Projects
+                                   along -(right x up) onto the first surface, see fields.Projector
   {"disc": {"center": [..], "radius": r, "normal": [..] optional, "max_angle": 60}}  (roundels, rivets)
-  {"text": {"text": "XZ123", "center":.., "right":.., "up":.., "height": 20, "font": null}}
+  {"text": {"text": "XZ123", "center":.., "right":.., "up":.., "height": 20, "font": null, "depth": null}}
   {"rivets": {"chains": .., "pitch": 4, "offset": 1.2, "radius": 0.25, "sides": "both"}}  rows beside seams
   generator previews (Painter builds these natively, see native.py / generators.py):
   {"edge_wear": {..}} {"dirt": {..}} {"cavity": {..}} {"ao": {}} {"curvature": {..}} {"sphere": {..}}
@@ -46,6 +47,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -58,7 +60,7 @@ from .atlas import Atlas
 
 _TS_POOL = ThreadPoolExecutor(4)
 _LAYER_POOL = ThreadPoolExecutor(int(os.environ.get("SPMCP_LAYER_THREADS", str(min(8, (os.cpu_count() or 4))))))
-_CHAIN_LOCK = __import__("threading").RLock()
+_CHAIN_LOCK = threading.RLock()
 
 
 class _LRU:
@@ -199,7 +201,7 @@ def _layer_disk(at, key: str):
     return os.path.join(os.path.dirname(cp), "layers", h)
 
 
-def _save_layer(disk: str, png: str, compact, cov: float, hidden=None) -> None:
+def _save_layer(disk: str, png: str, compact, cov: float, hidden=None, terms=None) -> None:
     import shutil
 
     try:
@@ -208,7 +210,7 @@ def _save_layer(disk: str, png: str, compact, cov: float, hidden=None) -> None:
         os.replace(disk + ".png.tmp", disk + ".png")
         np.save(disk + ".tmp.npy", compact)
         os.replace(disk + ".tmp.npy", disk + ".npy")
-        _write_json(disk + ".json", {"coverage": cov, "hidden": hidden})
+        _write_json(disk + ".json", {"coverage": cov, "hidden": hidden, "terms": terms})
     except OSError:
         pass
 
@@ -250,6 +252,9 @@ class Compiler:
         self.anchors = {}      # (anchor name, texture set) -> mask vector, filled by compile()
         self.linework = {}     # chain source -> audit of its line work (free ends, doubles...)
         self.log = []
+        # per thread: (id(node) -> index, stats) of the layer mask being evaluated, so every
+        # term that covers nothing can be named (see _term_warnings)
+        self._tl = threading.local()
 
     # -- shared inputs ----------------------------------------------------------
     def _chains(self, spec, split=True, prune=0.0, repair=True):
@@ -484,6 +489,18 @@ class Compiler:
 
     def ev(self, expr, at: Atlas, dom) -> np.ndarray:
         """Values of a mask expression for the texel subset ``dom`` (sorted index array)."""
+        v = self._ev_expr(expr, at, dom)
+        track = getattr(self._tl, "track", None)
+        if track is not None and len(dom) and isinstance(expr, dict):
+            i = track[0].get(id(expr))
+            if i is not None:
+                st = track[1][i]
+                st[0] = True
+                st[1] = st[1] or bool(v.max(initial=0.0) > 0)
+                st[2] = st[2] or dom is at.ALL
+        return v
+
+    def _ev_expr(self, expr, at: Atlas, dom) -> np.ndarray:
         n = len(dom)
         if expr == "all" or expr is None:
             return np.ones(n, np.float32)
@@ -659,59 +676,106 @@ class Compiler:
         if op == "edges":
             r = float(a.get("radius", 2.0))
             return F.band_v(at, dom, self._edges(a, F.band_spacing(r, self.mesh.diag)), r, float(a.get("power", 1.0)))
-        if op == "decal":
-            from PIL import Image
-
-            with Image.open(self._path(a["image"])) as im:
-                img, _rule = F.decal_coverage(im)
-            cov, _ = F.decal_v(at, dom, img, a["center"], a["right"], a["up"], a["size"],
-                               float(a.get("max_angle", 70)))
-            return cov
-        if op == "text":
-            img = _text_image(a["text"], a.get("font"))
-            h = float(a["height"])
-            w = h * img.shape[1] / img.shape[0]
-            cov, _ = F.decal_v(at, dom, img, a["center"], a["right"], a["up"], (w, h), float(a.get("max_angle", 70)))
+        if op in ("decal", "text"):
+            img, size = self._projected_image(op, a)
+            cov, _ = F.decal_v(at, dom, img, a["center"], a["right"], a["up"], size, float(a.get("max_angle", 70)),
+                               depth=_depth_arg(a))
             return cov
         if op == "project":
             return self._project(a, at, dom)
         raise DocError(f"unknown mask operator '{op}'")
 
-    def _why_empty(self, name, expr, atlases) -> list[str]:
-        """Plain-words reasons a layer painted nothing, so an empty layer is never silent."""
+    def _projected_image(self, op, a):
+        """(image, size) of a decal or text term: what the projector paints, and its rectangle."""
+        if op == "text":
+            img = _text_image(a["text"], a.get("font"))
+            h = float(a["height"])
+            return img, (h * img.shape[1] / img.shape[0], h)
         from PIL import Image
 
-        out = []
-        for a in _terms(expr, "decal"):
-            what = f"'{name}': decal {os.path.basename(str(a.get('image')))}"
+        with Image.open(self._path(a["image"])) as im:
+            img, _rule = F.decal_coverage(im)
+        return img, tuple(float(x) for x in a["size"])
+
+    def _projector_reason(self, op, a, narrowed: bool) -> str:
+        """Why a decal or text term painted nothing, in plain words."""
+        from PIL import Image
+
+        rule = "alpha"
+        if op == "decal":
             try:
                 with Image.open(self._path(a["image"])) as im:
                     img, rule = F.decal_coverage(im)
-            except Exception as exc:  # noqa: BLE001 - reported, the layer is empty anyway
-                out.append(f"{what} could not be read: {exc}")
-                continue
+            except Exception as exc:  # noqa: BLE001 - reported, the term is empty anyway
+                return f"the image could not be read: {exc}"
             if img.max(initial=0) <= 0:
-                out.append(f"{what} has nothing to paint: " + (
+                return ("the image has nothing to paint: " + (
                     "its alpha is 0 everywhere" if rule == "alpha" else
-                    "it is black everywhere (images without transparency paint their brightness: white paints, "
-                    "black does not)"))
+                    "it is black everywhere (images without transparency paint their brightness: white "
+                    "paints, black does not)"))
+            size = tuple(float(x) for x in a["size"])
+        else:
+            if not str(a.get("text", "")).strip():
+                return "the text is empty"
+            img, size = self._projected_image(op, a)
+        pj = F.projector(self.mesh, a["center"], a["right"], a["up"], size, float(a.get("max_angle", 70)),
+                         depth=_depth_arg(a))
+        look = np.round(-pj.fwd, 3).tolist()
+        dims = f"{size[0]:.3g} x {size[1]:.3g}"
+        if pj.d0 is None:
+            return (f"it lands on no surface: nothing inside its {dims} rectangle around {a['center']} faces the "
+                    f"projector (it looks along {look}, -(right x up), and paints surfaces within "
+                    f"{float(a.get('max_angle', 70)):g} degrees of facing it). Check center, right and up "
+                    f"against painter_surface_pick (the surface normal there should be about {np.round(pj.fwd, 3).tolist()})")
+        if narrowed:
+            return ("it reaches the surface, but the rest of the mask removes it (the other factors of its "
+                    "mul/intersect, or the first operand of its sub, leave no texel where it paints)")
+        snap = np.round(pj.c0 + pj.d0 * pj.fwd, 3).tolist()
+        return (f"it reaches the surface at {snap}, but the part of the image that paints ({rule}) falls "
+                f"where no surface faces the projector first (holes, edges, or hidden behind nearer "
+                f"surfaces within depth {pj.reach:.3g}), or on a texture set this layer leaves out: "
+                f"move or resize it")
+
+    def _term_reason(self, op, a, narrowed: bool) -> str:
+        if op in ("decal", "text") and isinstance(a, dict):
+            try:
+                return self._projector_reason(op, a, narrowed)
+            except Exception as exc:  # noqa: BLE001 - a diagnosis must never fail the compile
+                return f"could not be diagnosed: {exc}"
+        if narrowed:
+            return ("the rest of the mask removes it (the other factors of its mul/intersect, or the "
+                    "first operand of its sub, leave no texel where it paints)")
+        if op in ("parts", "not_parts"):
+            names = a if isinstance(a, list) else [a]
+            unknown = [n for n in names if n not in self.mesh.parts]
+            if unknown:
+                return f"no part is named {unknown} (parts: {self.mesh.parts[:40]})"
+        return "it paints nothing on any texture set: check its coordinates and part names"
+
+    def _term_warnings(self, name, expr, stats, empty: bool) -> list[str]:
+        """One warning for every term of a mask that covered nothing (with the likely cause), so a
+        text dropped from a union is never silent. ``stats``: per node (walk order) [evaluated,
+        painted, evaluated on every texel]. Only the deepest empty terms are named (a product
+        that is empty because one factor is says so once, at the factor); the whole mask is named
+        only when the layer painted nothing."""
+        nodes = _walk(expr)
+        if not nodes or not stats or len(stats) != len(nodes):
+            return [f"'{name}' paints nothing on any texture set (coverage 0): check the mask's coordinates "
+                    f"and part names"] if empty else []
+        bad = [i for i, (ev, hit, _full) in enumerate(stats) if ev and not hit]
+        bad_set = set(bad)
+        out = []
+        for i in bad:
+            node, label, _ = nodes[i]
+            if any(j in bad_set for j in _descendants(nodes, i)):
                 continue
-            args = (a["center"], a["right"], a["up"], a["size"], float(a.get("max_angle", 70)))
-            reach = sum(float(F.decal_v(at, at.ALL, np.ones((2, 2), np.float32), *args)[0].sum()) for at in atlases)
-            if reach <= 0:
-                r, u = np.asarray(a["right"], float), np.asarray(a["up"], float)
-                f = np.cross(r, u)
-                f /= max(np.linalg.norm(f), 1e-12)
-                out.append(f"{what} lands on no surface: nothing inside its {a['size']} rectangle at {a['center']} "
-                           f"faces the projector (it looks along {np.round(-f, 3).tolist()}, -(right x up), and "
-                           f"takes surfaces within {args[-1]:g} degrees of facing it). Check center, right, up and "
-                           f"size against painter_surface_pick.")
-            elif sum(float(F.decal_v(at, at.ALL, img, *args)[0].sum()) for at in atlases) <= 0:
-                out.append(f"{what} reaches the surface, but the part of the image that paints ({rule}) "
-                           f"falls outside it: move or resize the decal")
-            else:
-                out.append(f"{what} paints on its own ({rule} of the image); the rest of the mask removes it")
-        if not out:
+            if i == 0 and not empty:
+                continue
+            (op, a), = node.items()
+            narrowed = not stats[i][2]
+            where = "its mask" if i == 0 else label
+            out.append(f"'{name}': {where} ({describe_mask(node)}) covers nothing: {self._term_reason(op, a, narrowed)}")
+        if empty and not out:
             out.append(f"'{name}' paints nothing on any texture set (coverage 0): check the mask's coordinates "
                        f"and part names")
         return out
@@ -790,7 +854,7 @@ class Compiler:
                 live = bool(layer.get("anchor")) or '"anchor"' in key or '"ref"' in key or '"baked"' in key
                 hit = None if live else self.mask_cache.get(key)
                 if hit and os.path.exists(hit[0]):
-                    return hit[0], hit[1], True, (hit[2] if len(hit) > 2 else None)
+                    return hit[0], hit[1], True, (hit[2] if len(hit) > 2 else None), (hit[3] if len(hit) > 3 else None)
                 disk = None if live else _layer_disk(at, key)
                 if disk is not None and os.path.exists(disk + ".json"):
                     meta = _read_json(disk + ".json")
@@ -802,17 +866,24 @@ class Compiler:
                         shutil.copyfile(disk + ".png", path)
                         if os.path.exists(disk + ".npy"):
                             MASKS.put(path, np.load(disk + ".npy"))
-                        self.mask_cache[key] = (path, meta["coverage"], meta.get("hidden"))
-                        return path, meta["coverage"], True, meta.get("hidden")
-                v = self.ev(layer.get("mask", "all"), at, at.ALL)
-                hidden = None
-                sh = at.shadow
-                if sh is not None:
-                    # stacked UVs: a texel shows every copy; it takes the larger of their values
-                    vs = self.ev(layer.get("mask", "all"), sh, sh.ALL)
-                    vh = v[sh.host]
-                    hidden = at.hidden_report(vs, vh)
-                    v[sh.host] = np.maximum(vh, vs)
+                        self.mask_cache[key] = (path, meta["coverage"], meta.get("hidden"), meta.get("terms"))
+                        return path, meta["coverage"], True, meta.get("hidden"), meta.get("terms")
+                mask = layer.get("mask", "all")
+                nodes = _walk(mask)
+                stats = [[False, False, False] for _ in nodes]
+                self._tl.track = ({id(nd): i for i, (nd, _, _) in reversed(list(enumerate(nodes)))}, stats)
+                try:
+                    v = self.ev(mask, at, at.ALL)
+                    hidden = None
+                    sh = at.shadow
+                    if sh is not None:
+                        # stacked UVs: a texel shows every copy; it takes the larger of their values
+                        vs = self.ev(mask, sh, sh.ALL)
+                        vh = v[sh.host]
+                        hidden = at.hidden_report(vs, vh)
+                        v[sh.host] = np.maximum(vh, vs)
+                finally:
+                    self._tl.track = None
                 if layer.get("anchor"):
                     self.anchors[(layer["anchor"], ts_name)] = v.copy()
                 v = v * float(layer.get("opacity", 1.0))
@@ -825,9 +896,9 @@ class Compiler:
                     compact = np.clip(v * 255 + 0.5, 0, 255).astype(np.uint8)
                     MASKS.put(path, compact)
                     if disk is not None:
-                        _save_layer(disk, path, compact, cov, hidden)
-                self.mask_cache[key] = (path, cov, hidden)
-                return path, cov, False, hidden
+                        _save_layer(disk, path, compact, cov, hidden, stats)
+                self.mask_cache[key] = (path, cov, hidden, stats)
+                return path, cov, False, hidden, stats
 
             def timed(job, run=run):
                 t0 = time.time()
@@ -844,9 +915,14 @@ class Compiler:
                 pending.append((entry, layer, jobs, [_LAYER_POOL.submit(timed, j) for j in jobs]))
         for entry, layer, jobs, outs in pending:
             outs = [o.result() if hasattr(o, "result") else o for o in outs]
-            for (ts_name, _), (path, cov, cached, hidden, sec) in zip(jobs, outs):
+            terms = None
+            for (ts_name, _), (path, cov, cached, hidden, stats, sec) in zip(jobs, outs):
                 if cached:
                     entry["cached"] = True
+                if stats is not None:
+                    # a term counts as painting if it paints on any texture set of the layer
+                    terms = [list(x) for x in stats] if terms is None else \
+                        [[p or q for p, q in zip(t, u)] for t, u in zip(terms, stats)]
                 entry["seconds"] = round(entry.get("seconds", 0.0) + sec, 2)
                 if cov <= 0 and not layer.get("keep_empty"):
                     continue
@@ -854,9 +930,11 @@ class Compiler:
                     entry.setdefault("stacked_uvs", {})[ts_name] = hidden
                 entry["masks"][ts_name] = path
                 entry["coverage"][ts_name] = round(cov, 5)
-            if not entry["masks"] and jobs and not layer.get("keep_empty"):
-                entry["warnings"] = self._why_empty(entry["name"], layer.get("mask", "all"),
-                                                    [at for _, at in jobs])
+            if jobs:
+                empty = not entry["masks"] and not layer.get("keep_empty")
+                w = self._term_warnings(entry["name"], layer.get("mask", "all"), terms, empty)
+                if w:
+                    entry["warnings"] = w
         out = {"layers": res}
         if self.linework:
             out["linework"] = self.linework
@@ -865,17 +943,105 @@ class Compiler:
         return out
 
 
-def _terms(expr, op):
-    """Arguments of every ``op`` term in a mask expression."""
-    if isinstance(expr, dict):
-        for k, v in expr.items():
-            if k == op and isinstance(v, dict):
-                yield v
-            else:
-                yield from _terms(v, op)
-    elif isinstance(expr, list):
-        for v in expr:
-            yield from _terms(v, op)
+# combinators whose arguments hold sub-expressions: op -> which list items are expressions
+_SUBEXPR = {"union": None, "intersect": None, "mul": None, "add": None, "sub": (0, 1),
+            "levels": (0,), "scale": (0,), "threshold": (0,)}
+
+
+def _walk(expr):
+    """Every expression node of a mask, pre-order: [(node, label, parent index)]. The root is
+    index 0; labels say where a term sits, e.g. "union item 3 > mul item 2"."""
+    out = []
+
+    def go(node, label, parent):
+        if not isinstance(node, dict) or len(node) != 1:
+            return
+        me = len(out)
+        out.append((node, label, parent))
+        (op, a), = node.items()
+        kids = []
+        if op == "invert":
+            kids = [(a, "invert")]
+        elif op in _SUBEXPR and isinstance(a, list):
+            which = _SUBEXPR[op]
+            kids = [(x, f"{op} item {k + 1}") for k, x in enumerate(a) if which is None or k in which]
+        for x, lab in kids:
+            go(x, f"{label} > {lab}" if label else lab, me)
+
+    go(expr, "", -1)
+    return out
+
+
+def _descendants(nodes, i):
+    """Indices of every node below node i (nodes from _walk)."""
+    out, frontier = [], {i}
+    for j in range(i + 1, len(nodes)):
+        if nodes[j][2] in frontier:
+            frontier.add(j)
+            out.append(j)
+    return out
+
+
+def _short(x, n=40) -> str:
+    x = str(x)
+    return x if len(x) <= n else x[:n - 1] + "\u2026"
+
+
+def describe_mask(expr) -> str:
+    """A short name for a mask expression: "text 'SAFE'", "decal logo.png", "parts [Rail]",
+    "union of text 'A', text 'B'". Used in warnings and as the name of the mask effect."""
+    if expr == "all" or expr is None:
+        return "all"
+    if not isinstance(expr, dict) or len(expr) != 1:
+        return "mask"
+    (op, a), = expr.items()
+    if op == "text" and isinstance(a, dict):
+        return f"text '{_short(a.get('text', ''), 32)}'"
+    if op == "decal" and isinstance(a, dict):
+        return f"decal {_short(os.path.basename(str(a.get('image', ''))), 32)}"
+    if op in ("parts", "not_parts"):
+        names = a if isinstance(a, list) else [a]
+        return f"{op} [{_short(', '.join(map(str, names)), 32)}]"
+    if op in ("curves", "band", "rivets") and isinstance(a, dict):
+        src = a.get("chains", a.get("trace"))
+        what = os.path.basename(src) if isinstance(src, str) else f"{len(src or [])} chains"
+        return f"{op} ({_short(what, 28)})"
+    if op == "edges" and isinstance(a, dict):
+        return f"edges ({a.get('kind', 'convex')})"
+    if op in ("disc", "sphere") and isinstance(a, dict):
+        return f"{op} at {np.round(np.asarray(a.get('center', [0, 0, 0]), float), 3).tolist()}"
+    if op in ("anchor",):
+        return f"anchor '{a}'"
+    if op == "baked":
+        return f"baked {a if isinstance(a, str) else (a or {}).get('map')}"
+    if op == "invert":
+        return f"invert of {describe_mask(a)}"
+    if op in _SUBEXPR and isinstance(a, list):
+        kids = [x for x in a if isinstance(x, (dict, str))]
+        if op in ("levels", "scale", "threshold") and kids:
+            return f"{op} of {describe_mask(kids[0])}"
+        names = [describe_mask(x) for x in kids]
+        joined = ", ".join(names)
+        return f"{op} of {_short(joined, 60)}"
+    return op
+
+
+def effect_name(expr) -> str:
+    """Name of the mask effect that holds a compiled mask in Painter: what it shows, then
+    " (bitmap)" (the plugin recognises the layers it made by that suffix)."""
+    return f"{describe_mask(expr)} (bitmap)"
+
+
+def build_effect_name(expr) -> str:
+    """Name of the bitmap effect painter_surface_build installs for the part of a mask that has
+    no native effect: what it shows, then " (build bitmap)". The different suffix keeps build
+    layers apart from painter_surface_paint's: the plugin never relinks to or overwrites them."""
+    return f"{describe_mask(expr)} (build bitmap)"
+
+
+def _depth_arg(a) -> float | None:
+    d = a.get("depth") if isinstance(a, dict) else None
+    return None if d is None else float(d)
 
 
 def _jsonable(o):

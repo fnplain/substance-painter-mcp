@@ -51,10 +51,58 @@ def _project_dir() -> str | None:
 safety.P.project_dir_lookup = _project_dir  # for the "<project>" folder, asked only when set
 
 
+def _layer_changes(op: str, params: dict[str, Any], result: Any) -> list[tuple[str, dict, Any]]:
+    """(op, params, result) of the deletes and edits in a call (the calls of a batch included)."""
+    if op == "bridge.batch" and isinstance(result, dict) and isinstance(result.get("results"), list):
+        if result.get("dry_run"):          # undone again: nothing was kept
+            return []
+        calls = params.get("calls") if isinstance(params.get("calls"), list) else []
+        out = []
+        for call, res in zip(calls, result["results"]):
+            if isinstance(call, dict):
+                sub = call.get("params") if isinstance(call.get("params"), dict) else {}
+                out += _layer_changes(str(call.get("op")), sub, res)
+        return out
+    if op in ("layers.delete", "layers.edit") and isinstance(result, dict):
+        return [(op, params if isinstance(params, dict) else {}, result)]
+    return []
+
+
+def _track_layers(op: str, params: dict[str, Any], result: Any) -> None:
+    """Keep the surface engine's layer per name current when a layer it made is deleted or
+    moved (a move re-creates the layer under a new uid) by any other tool. A copy also comes
+    back with a new uid, but the original stays: the layer per name keeps the original.
+
+    The paint document kept in the project is left as it is: a delete can be undone
+    (painter_undo, a workflow trial) and the server may not know the layer at all after a
+    restart. Deleted layers are handled when read: the read-back's compare leaves them out,
+    painter_surface_document lists them as "not_in_painter", remove_json drops them."""
+    import sys
+
+    service = sys.modules.get(__name__.rsplit(".", 1)[0] + ".surface.service")
+    if service is None:            # the engine was never used: nothing to keep current
+        return
+    try:
+        deleted, moved = [], {}
+        for name, call_params, res in _layer_changes(op, params, result):
+            if name == "layers.delete":
+                for d in res.get("deleted") or []:
+                    if isinstance(d, dict):
+                        deleted += [d.get("uid"), *(d.get("layers_inside") or [])]
+            elif call_params.get("move") and not call_params.get("copy"):
+                moved.update({e["uid"]: e["new_uid"] for e in res.get("edited") or []
+                              if isinstance(e, dict) and e.get("new_uid") is not None and e.get("uid") is not None})
+        if deleted or moved:
+            service.SESSION.layer_changes([u for u in deleted if u is not None], moved)
+    except Exception:  # noqa: BLE001 - bookkeeping must never fail the call it follows
+        pass
+
+
 def _call(op: str, params: dict[str, Any] | None = None, timeout: float | None = None) -> str:
     """Run an op and render the result as JSON text for the model."""
     try:
         result = _bridge.call(op, params or {}, timeout=timeout)
+        _track_layers(op, params or {}, result)
     except BridgeError as exc:
         payload: dict[str, Any] = {"error": str(exc), "kind": exc.kind}
         if exc.traceback_text:
@@ -74,7 +122,9 @@ def painter_status() -> str:
 
     Call this first if anything else fails — it distinguishes "Painter isn't
     running" from "the operation was invalid". Also reports the safety settings (exec mode,
-    allowed folders) and whether the Painter plugin enforces them.
+    allowed folders) and whether the Painter plugin enforces them, and recent_warnings:
+    Painter's own warnings and errors since the project began opening (read from Painter's
+    log file; each message once with its count, the newest 20).
     """
     text = _call("app.info", timeout=10)
     try:
@@ -130,7 +180,9 @@ def painter_project_info() -> str:
     """Report the open project: its .spp, mesh, texture sets and resolutions.
 
     file_path is null (never_saved: true) until the project is saved; a project made from a
-    template then reports the template separately and has no name yet.
+    template then reports the template separately and has no name yet. recent_warnings:
+    Painter's own warnings and errors since the project began opening, e.g. a mesh polygon
+    it could not triangulate (see painter_status).
     """
     return _call("project.info")
 
@@ -683,7 +735,10 @@ def painter_add_mask(uid: int, background: str = "Black") -> str:
 
 @mcp.tool()
 def painter_delete_layer(uid: int) -> str:
-    """Delete a layer or effect node. Deleting a group also removes its contents."""
+    """Delete a layer or effect node. Deleting a group also removes its contents. A layer
+    painter_surface_paint made stays in the paint document kept in the project (painter_undo
+    can bring the layer back): painter_surface_document lists it as "not_in_painter", and its
+    remove_json drops it from the document."""
     return _call("layers.delete", {"uid": uid})
 
 
@@ -1076,16 +1131,45 @@ def painter_get_brush() -> str:
     return _call("paint.get_brush")
 
 
+def _check_lookup_points(points: Any, space: str) -> None:
+    """Refuse lookup points of the wrong shape before asking Painter (the plugin checks too):
+    a 4th number used to pass silently as stroke pressure."""
+    sp = str(space).lower()
+    if sp not in ("uv", "world"):
+        raise ValueError(f"space must be 'uv' or 'world', got {space!r}")
+    dims, key = (2, "uv") if sp == "uv" else (3, "position")
+    shape = "[u, v]" if dims == 2 else "[x, y, z]"
+
+    def num(c: Any) -> bool:
+        return isinstance(c, (int, float)) and not isinstance(c, bool)
+
+    if not isinstance(points, list) or not points:
+        raise ValueError(f"points_json must be a non-empty list of {sp} points, each {shape}")
+    if all(num(c) for c in points):
+        raise ValueError(f"points_json is a list of points: wrap a single point as [{shape}]")
+    for i, raw in enumerate(points):
+        coords = raw.get(key) if isinstance(raw, dict) else raw
+        if not isinstance(coords, list) or len(coords) != dims or not all(num(c) for c in coords):
+            got = f"{len(coords)} values" if isinstance(coords, list) else repr(raw)[:60]
+            raise ValueError(f"point {i}: a {sp} point is exactly {dims} numbers {shape} "
+                             f"(or {{\"{key}\": {shape}}}); got {got}")
+
+
 @mcp.tool()
 def painter_surface_lookup(points_json: str | list[Any], space: str = "uv", refresh_mesh: bool = False) -> str:
     """Map UV or world points to surface positions and normals (no painting).
 
-    Useful to check that UV coordinates land on an island before painting, or to
-    get world positions for painter_set_camera. refresh_mesh re-reads the mesh
-    after it was reloaded.
+    points_json: a list of points. space="uv": [u, v] each (0..1, active texture set);
+    space="world": [x, y, z] each, in scene units (cm for FBX), e.g. [[1.5, 20, -3]].
+    Exactly 2 or 3 numbers per point ({"uv": [..]} / {"position": [..]} also work); anything
+    else is refused. World points return the nearest surface point and its "distance";
+    a "warning" lists points that lie off the mesh. A UV point off every island gives null.
+    Useful to check that UV coordinates land on an island before painting, or to get world
+    positions for painter_set_camera. refresh_mesh re-reads the mesh after it was reloaded.
     """
     try:
         points = _json_arg(points_json, "points_json")
+        _check_lookup_points(points, space)
     except ValueError as exc:
         return json.dumps({"error": str(exc)})
     return _call(
@@ -1228,6 +1312,7 @@ def painter_line_mask(
 def _call_raw(op: str, params: dict[str, Any], timeout: float | None = None) -> tuple[dict | None, str]:
     try:
         result = _bridge.call(op, params, timeout=timeout)
+        _track_layers(op, params, result)
     except BridgeError as exc:
         payload: dict[str, Any] = {"error": str(exc), "kind": exc.kind}
         if exc.traceback_text:
@@ -1274,11 +1359,15 @@ def painter_capture_views(
             (screen right = -X), "top" looks down -Y (screen right = +X, front at the
             bottom), "bottom" looks up +Y. painter_surface_view uses the same views.
             Object form: {"name": "right", "id": "nose_side", "dir": [x,y,z]
-            (towards the camera), "center": [x,y,z], "world_height": 400
-            (zoom: visible height), "parts": ["Fuselage"],
+            (towards the camera), "center": [x,y,z], "world_height": 400,
+            "world_width": 600 (zoom: the area to show, whole; a side not given equals
+            the other, and the image's aspect decides which side is exact: Painter's
+            viewport may be portrait), "parts": ["Fuselage"],
             "hide": ["Landing Gear*"], "source": "viewport"|"mesh", "size": 1000}.
-            Default: front_right, right, top, front.
-            center and world_height are in Painter's scene units, the units the mesh
+            Default: front_right, right, top, front. Each view reports visible_world
+            (the width, height and centre it shows) and visible_parts (share of the
+            image per part, from the mesh seen by the same camera).
+            center and world sizes are in Painter's scene units, the units the mesh
             was imported in: centimetres for FBX, so 100 x Blender's metres (a 2 m wide
             wing is 200 across). painter_get_camera gives the mesh's bbox_min / bbox_max.
         source: "viewport" = Painter's real render (textures, current layers);
@@ -1484,7 +1573,8 @@ def painter_surface_load(refresh: bool = False) -> str:
     try:
         return json.dumps(_surface().load(info["obj"], info.get("texture_sets"),
                                           material_map=info.get("material_map"),
-                                          unmapped_materials=info.get("unmapped_materials")), indent=2)
+                                          unmapped_materials=info.get("unmapped_materials"),
+                                          baked_mesh_maps=info.get("baked_mesh_maps")), indent=2)
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"error": str(exc)})
 
@@ -1511,7 +1601,10 @@ def painter_surface_view(view: str = "top", mode: str = "parts", fit_json: str |
         mode: parts (colour per part), clay, painted (preview of the last
             painter_surface_paint document), painter (what Painter really shows, after
             painter_surface_readback) or difference (white where Painter's base colour
-            differs from the preview).
+            differs from the preview). parts and clay show only the low-poly mesh: pockets,
+            holes and parting lines that exist only in the baked normal map are invisible.
+            Before placing text or decals, read back "mesh:curvature" and look with
+            mode="painter", channel="mesh:curvature" (the result's "baked_detail" says so).
         channel: for mode painter: any map that was read back ("basecolor", "roughness",
             "mesh:curvature", ...). Maps other than basecolor are shown unlit.
         fit_json: zoom: a part name, list of part names, or [[x,y,z lo], [x,y,z hi]] box.
@@ -1553,10 +1646,14 @@ def painter_surface_readback(maps_json: str | list[Any] | None = None, size: int
             normal_base) and converted maps as "virtual:<name>" (Normal_OpenGL, AO_Mixed).
             Default: basecolor, roughness, metallic, height, baked AO and curvature.
             Maps a texture set does not have are skipped and listed.
-        size: export resolution (power of two). 1024 is enough to judge a result.
+        size: export resolution, a power of two from 16 to 8192 (it need not match the
+            texture set's or the engine's resolution). 1024 is enough to judge a result.
         view: render this view of the real base colour straight away (null to skip).
     """
     try:
+        if isinstance(size, bool) or not isinstance(size, int) or not 16 <= size <= 8192 \
+                or size & (size - 1):
+            raise ValueError(f"size must be a power of two from 16 to 8192, not {size!r}")
         S = _surface()
         S.need()
         params: dict[str, Any] = {"size": size}
@@ -1573,7 +1670,7 @@ def painter_surface_readback(maps_json: str | list[Any] | None = None, size: int
         return [err]
     out: list = []
     try:
-        summary = S.readback(got.get("maps") or [])
+        summary = S.readback(got.get("maps") or [], gone=_painted_layers_gone(S))
         summary.update({k: got[k] for k in ("skipped", "failed", "seconds") if got.get(k)})
         if got.get("status") and "success" not in str(got["status"]).lower():
             summary["export_status"] = [got["status"], got.get("message")]
@@ -1792,7 +1889,9 @@ def painter_audit() -> str:
     """Tidy-up report before hand-off or export: default-named layers ("Fill layer 3"),
     hidden and zero-opacity layers, empty groups, duplicate names, project resources no
     layer uses (including mask images replaced by repaints, which bloat the .spp), and per
-    texture set the resolution, channel count and baked maps."""
+    texture set the resolution, channel count and baked maps. Each example layer comes as
+    {uid, texture_set, path: "Group > Layer"} (as painter_find_layers gives it; a name may
+    hold "/"), duplicates as {texture_set, group, name, uids}."""
     return _call("project.audit", {}, timeout=120)
 
 
@@ -1876,6 +1975,50 @@ def painter_surface_reference_lines(ref_id: str, threshold: float = 0.25, width_
     return out
 
 
+def _painted_layers_gone(S) -> dict[str, list[str]]:
+    """{layer name: [texture sets]} of the last paint document's layers that were installed in
+    Painter and are no longer there (deleted since painted). Moves are followed and the engine's
+    layer per name updated. Empty if the plugin cannot tell (it predates surface.find)."""
+    last = getattr(S, "_last", None) or {}
+    painted = getattr(S, "painted", set())
+    ask = []
+    for L in last.get("layers", []):
+        sets = sorted(k for k in L.get("masks") or {} if (L["name"], k) in painted)
+        if sets:
+            ask.append({"name": L["name"], "texture_sets": sets,
+                        "layer_uids": {k: v for k, v in S.layer_uids.get(L["name"], {}).items() if k in sets}})
+    if not ask:
+        return {}
+    got, _ = _call_raw("surface.find", {"layers": ask}, timeout=60)
+    gone: dict[str, list[str]] = {}
+    for e in (got or {}).get("layers") or []:
+        if e.get("found"):
+            S.layer_uids.setdefault(e["name"], {}).update(e["found"])
+        if e.get("missing"):
+            gone[e["name"]] = list(e["missing"])
+    return gone
+
+
+def _remove_from_surface_document(kind: str, names: list[str]) -> dict:
+    """Drop layers by name from the layer document kept in the project's metadata."""
+    from .surface import saved as SV
+
+    key = f"{kind}_document"
+    cur, err = _call_raw("project.metadata", {"context": SV.CONTEXT, "keys": [key]}, timeout=60)
+    if cur is None:
+        return {"removed": [], "why": json.loads(err).get("error", err) if err else "no project"}
+    txt = (cur.get("metadata") or {}).get(key)
+    if not isinstance(txt, str):
+        return {"removed": [], "why": f"no saved {kind} document in this project"}
+    doc, removed = SV.remove(json.loads(txt), names)
+    if removed:
+        res, err = _call_raw("project.metadata", {"context": SV.CONTEXT, "set": {key: SV.dumps(doc)},
+                                                  "list_only": True}, timeout=120)
+        if res is None:
+            return {"removed": [], "why": err}
+    return {"removed": removed}
+
+
 def _save_surface_document(kind: str, doc: dict | None, base_dir: str = ".") -> dict:
     """Merge ``doc`` into the layer document kept in the project's metadata (saved with the
     .spp), so its layers can be read back and edited after a restart."""
@@ -1908,7 +2051,7 @@ def _save_surface_document(kind: str, doc: dict | None, base_dir: str = ".") -> 
 
 
 @mcp.tool()
-def painter_surface_document(kind: str = "paint") -> str:
+def painter_surface_document(kind: str = "paint", remove_json: str | list[str] | None = None) -> str:
     """READ BACK the layer document kept in the open project, to edit and re-send it.
 
     Every painter_surface_paint (kind="paint") and painter_surface_build (kind="build") call
@@ -1916,10 +2059,29 @@ def painter_surface_document(kind: str = "paint") -> str:
     and wear settings stay editable after the MCP server or Painter restarts (save the
     project). Lines once drawn on views come back as their 3D chains; files the document
     used (chains JSON, decal images) are restored to disk and the paths point at them.
-    Edit a layer and send the document (or just that layer) to the same tool again."""
+    Edit a layer and send the document (or just that layer) to the same tool again.
+
+    Deleting a paint layer in Painter (painter_delete_layer or by hand) leaves it in the
+    document, as a delete can be undone; layers with no layer in Painter (deleted there, or
+    painting nothing) are listed as "not_in_painter". remove_json: ["<layer name>", ...]
+    drops layers from the kept document (their Painter layers stay; delete those with
+    painter_delete_layer)."""
     from .surface import saved as SV
 
     key = f"{kind}_document"
+    removed = None
+    if remove_json is not None:
+        try:
+            names = _json_or_word(remove_json, "remove_json")
+        except ValueError as exc:
+            return json.dumps({"error": str(exc)})
+        names = [str(names)] if isinstance(names, (str, int, float)) else names
+        if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+            return json.dumps({"error": "remove_json: a list of layer names"})
+        r = _remove_from_surface_document(kind, names)
+        if r.get("why"):
+            return json.dumps({"error": r["why"]})
+        removed = {"removed": r["removed"], "not_in_document": [n for n in names if n not in r["removed"]]}
     got, err = _call_raw("project.metadata", {"context": SV.CONTEXT, "keys": [key]}, timeout=120)
     if got is None:
         return err
@@ -1936,9 +2098,18 @@ def painter_surface_document(kind: str = "paint") -> str:
                           timeout=120)
         files = {k[len(SV.FILE_PREFIX):]: v for k, v in ((fs or {}).get("metadata") or {}).items()}
     doc, missing = SV.restore(doc, files)
-    out = {"document": doc, "layers": [L.get("name") for L in doc.get("layers", [])]}
+    out: dict[str, Any] = {"document": doc, "layers": [L.get("name") for L in doc.get("layers", [])]}
     if missing:
         out["missing_files"] = missing
+    if removed is not None:
+        out.update(removed)
+    if kind == "paint" and out["layers"]:
+        found, _ = _call_raw("surface.find", {"layers": [{"name": n} for n in out["layers"]]}, timeout=60)
+        absent = [e["name"] for e in (found or {}).get("layers") or [] if not e.get("found")]
+        if absent:
+            out["not_in_painter"] = absent
+            out["not_in_painter_note"] = ("no Painter layer has these names: deleted since painted (or they paint "
+                                          "nothing). Re-sending the document makes them again; remove_json drops them")
     return json.dumps(out, default=str)
 
 
@@ -1950,11 +2121,14 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
     document: {"layers": [{"name", "fill": {"basecolor": "#rrggbb", "roughness": 0.5,
     "metallic": 0, "height": ..}, "opacity": 1, "texture_sets": [optional filter],
     "mask": <expression>}, ...]}, bottom layer first. Re-sending a layer with the
-    same name updates it in place; the document is kept in the project (painter_surface_document
-    reads it back after a restart). Optional document keys: "mask_bits": 8|16|"auto"
+    same name updates it in place, also after it was moved (a deleted one is made anew; the
+    result says "relinked" / "recreated"). Each result layer says whether its "mask" was
+    compiled or reused, and what changed in "painter"; the document is kept in the project
+    (painter_surface_document reads it back after a restart). Optional document keys: "mask_bits": 8|16|"auto"
     (soft masks are 16-bit by default), "expect_symmetry": true.
 
-    Every call also self-checks each layer: parts it lands on (catch overspill), anomalies
+    Every call also self-checks each layer: every term that covers nothing (named, with
+    the likely cause), parts it lands on (catch overspill), anomalies
     the result would show (breaks across UV seams, lines too thin for the texel grid,
     beading, pinholes, stray specks, sub-texel dots, island-gutter faults, posterised
     gradients), and (with "expect_symmetry": true in the document) left/right symmetry.
@@ -1978,8 +2152,12 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
       {"disc": {"center", "radius", "normal"}}   (roundels, single rivets, bolt heads)
       {"text": {"text", "center", "right", "up", "height", "font"}}  (serials, stencils)
       {"decal": {"image": path, "center", "right", "up", "size": [w, h], "max_angle": 70}}
-          (paints the image's alpha if it has transparency, else its brightness: white paints;
-           projects along -(right x up) onto surfaces facing it)
+          (paints the image's alpha if it has transparency, else its brightness: white paints)
+          text and decal project along -(right x up) onto the surface nearest to center along
+          that axis (center may sit off the surface, in front or behind), painting only the
+          first surface each ray meets within "depth" of it (default: half the rectangle's
+          diagonal) and facing within max_angle. Place them on baked-detail views (see
+          painter_surface_view) so they miss pockets and holes the low-poly does not show.
       {"reference": {"ref_id": "r1", "mode": "color|dark_lines|luma", "color": "#rrggbb", "tol": 0.15}}
           (values taken from a reference picture registered with painter_surface_reference)
       Wear and grime (seam-free; painter_surface_build turns them into Painter's own generators):
@@ -2005,9 +2183,10 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
         checks = check(S, res, symmetric=bool(doc.get("expect_symmetry", False)))
     except Exception as exc:  # noqa: BLE001
         return [json.dumps({"error": str(exc)})]
+    from .surface.service import layer_report
+
     summary: dict[str, Any] = {"compile_seconds": res["seconds"],
-                               "layers": [{"name": L["name"], "coverage": L["coverage"],
-                                           "cached": L.get("cached", False)} for L in res["layers"]],
+                               "layers": [layer_report(L, False) for L in res["layers"]],
                                "self_check": checks}
     if res.get("adjusted"):
         summary["adjusted"] = res["adjusted"]
@@ -2017,6 +2196,10 @@ def painter_surface_paint(document_json: str | dict[str, Any], apply: bool = Tru
         if applied is None:
             summary["apply_error"] = json.loads(err)
         else:
+            # the plugin answers one entry per layer sent, in order (layer_report checks the name)
+            got = applied.get("layers") if isinstance(applied.get("layers"), list) else []
+            got = got if len(got) == len(res["layers"]) else [None] * len(res["layers"])
+            summary["layers"] = [layer_report(L, True, e) for L, e in zip(res["layers"], got, strict=True)]
             S.remember(applied, res)
             summary["painter"] = applied
             summary["kept_in_project"] = _save_surface_document(
