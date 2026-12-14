@@ -39,14 +39,9 @@ exports/
 # Local machine-specific config
 .env
 local.config.json
-__pycache__/
-.pytest_cache/
-.ruff_cache/
-*.spp
-*.png
-*.jpg
+
+# Packed plugin archives
 *.tgz
-.venv/
 
 # README pictures
 !docs/img/**/*.jpg
