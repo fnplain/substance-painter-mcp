@@ -27,6 +27,11 @@ dev = [
     "ruff>=0.6",
 ]
 
+[project.urls]
+Homepage = "https://github.com/fnplain/substance-painter-mcp"
+Issues = "https://github.com/fnplain/substance-painter-mcp/issues"
+Security = "https://github.com/fnplain/substance-painter-mcp/security/policy"
+
 [project.scripts]
 substance-painter-mcp = "substance_painter_mcp.server:main"
 painter-cli = "substance_painter_mcp.cli:main"
